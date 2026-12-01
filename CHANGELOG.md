@@ -6,14 +6,14 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
-## [2026.11.27] - 2026-11-27
+## [2026.12.01] - 2026-12-01
 
 ### Added
 - `anofox_decide_ep_path`: the directory the GPU plugins are installed in and loaded from (default: `plugins` inside
   the cache directory), the same name as in anofox-tabfm.
 
 ### Changed
-- The engine and the GPU plugins come from anofox-ggml-adapter v2026.11.27 (MLX: faster and lighter; Apple CPU: performance cores
+- The engine and the GPU plugins come from anofox-ggml-adapter v2026.12.01 (MLX: faster and lighter; Apple CPU: performance cores
   and Accelerate; CPU: RMSNorm, GELU and matmul fusions). The 200-ticket evaluation on a 12-core CPU: 4 / 10 / 24 s, 0 flips.
 - **The in-process models run on the ggml engine** (vendor/anofox-ggml-adapter, shared with anofox-tabfm) instead of ONNX Runtime.
   Same answers (0 label flips on the 200-ticket evaluation against ONNX Runtime, on every platform and GPU path), faster and with
