@@ -17,7 +17,9 @@ extension reads from the downloaded safetensors file; nothing is staged to disk.
 different model. The local end-to-end suite (`test/sql/decide_local_e2e_gpu.test`: 40 tickets, all three catalog
 models) passes on every verified device with every probability within 1e-3 of the CPU reference, the labels exact
 (where the reference is not a near tie), and every block served by the plugin: `__anofox_decide_local_sessions()`
-reports the engine `plugin:cuda`, `plugin:rocm` or `plugin:mlx` for a GPU session.
+reports the engine `plugin:cuda`, `plugin:rocm` or `plugin:mlx` for a GPU session. `test/sql/decide_local_e2e_julia_gpu.test` does
+the same for `julia-1.5` and `julia-2` against upstream's own runtimes. The MLX plugin cannot run `julia-2`: it lacks `GatedDeltaRule`,
+the linear attention of that model, which ggml has for the CPU, CUDA and ROCm.
 
 ## Turning it on
 

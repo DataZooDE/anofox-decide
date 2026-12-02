@@ -7,6 +7,15 @@ All notable changes to `anofox_decide` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **`julia-2`** (Supersonic Labs, Apache-2.0, multilingual, 753 M text parameters) in the local catalog: `CALL decide_download('julia-2');`. The best
+  average of the in-process models in the evaluation (85.2% over five tasks), 2 to 4 times slower than Laya, 2.2 GB to download and 4.6 GB in memory.
+  Up to 255 options. Runs on the CPU, CUDA and ROCm. The Apple MLX plugin lacks its linear attention, so `'auto'` scores it on the CPU there.
+
+### Changed
+- `anofox_decide_device = 'auto'` scores a catalog model on the CPU when the installed GPU plugin lacks an operation the model needs (an older
+  plugin, or MLX and `julia-2`). `decide_models()` and `decide_backends()` say so. An explicit device is still an error, which now names the fix.
+
+### Added
 - **`julia-1.5`** (Supersonic Labs, Apache-2.0, 144 M parameters) in the local catalog: `CALL decide_download('julia-1.5');`. Much better than
   `julia-1` at yes/no questions (refund 80.0% against 29.5% on the 200 tickets) and worse at choosing between options (routing 25.5%
   against 37.5%), so `julia-1` stays. It reads at most 1,024 tokens; a longer text is an error that says so.

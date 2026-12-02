@@ -91,6 +91,13 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const string &sta
 // `state_ids`, when given, is `state` already encoded (DecideEncodeState): a text asked several questions is tokenised once.
 std::vector<int32_t> DecideEncodeState(const DecideTokenizer &tok, const string &state);
 
+//! One row for Julia-2 (runtime/julia2/prompt.py): a plain-text prompt, answered at its last token. `options` are the choice options, the
+//! score levels, or empty for yes/no (the model then reads "A. true: Yes", "B. false: No", so option 0 is yes). Every marker points at
+//! the last token; the graph reads option m from column m. `max_length` limits the prompt; what does not fit is cut at the end of the text.
+DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const string &state, const string &question, const string &kind,
+                                         const vector<string> &options, int64_t max_length, const string &function = "decide",
+                                         const string &question_id = "");
+
 // The project-style error for a row that collation had to cut ("" when nothing was cut). `laya` selects
 // the wording for models whose limits come from rl_agent_config.json instead of the settings.
 string DecideTruncationMessage(const DecideTruncation &t, const string &function, const string &question_id,

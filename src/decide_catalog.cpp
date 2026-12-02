@@ -54,6 +54,8 @@ const char *kJuliaRepo = "SupersonicLabs/Julia-1";
 const char *kJuliaRevision = "a85b127321d580d65176c89ced8273f305745d85";
 const char *kJulia15Repo = "SupersonicLabs/Julia-1.5";
 const char *kJulia15Revision = "2b15c0ad9829a21d3bef81e349e17baa0c4471e8";
+const char *kJulia2Repo = "SupersonicLabs/Julia-2";
+const char *kJulia2Revision = "b3e610b47d140cc4fcbd00d7b58b86184a13bcff";
 const char *kLayaMultilingualTokenizerSha = "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f";
 
 vector<DecideCatalogEntry> BuiltinCatalog() {
@@ -93,6 +95,25 @@ vector<DecideCatalogEntry> BuiltinCatalog() {
 		e.license = "Apache-2.0";
 		e.attribution = "Julia-1.5 by Supersonic Labs (https://huggingface.co/SupersonicLabs/Julia-1.5)";
 		e.note = "small and fast; for yes/no questions (weaker than julia-1 at choosing between options)";
+		out.push_back(std::move(e));
+	}
+	{
+		// Another architecture: a causal Qwen3.5-style network that reads the question as a prompt (tools/export_julia/julia2.py).
+		// The checkpoint also holds the vision and audio towers, which the graph does not use.
+		DecideCatalogEntry e;
+		e.id = "julia-2";
+		e.repo = kJulia2Repo;
+		e.revision = kJulia2Revision;
+		e.files = {{"model.safetensors", "model.safetensors", 2139582620,
+		            "c3ca206b91e7e490221ee85b098141e26f89ded2987510c82aeb84d6821994a2"},
+		           {"tokenizer/tokenizer.json", "tokenizer.json", 12807196,
+		            "fe000e3ed39ed12b8d2481d527d44f93c65d37e87645d2dcc80d1bf9d50d2927"}};
+		e.graph_id = "graph_julia-2";
+		e.map_id = "tensor_map_julia-2.json";
+		e.profile = "julia-2";
+		e.license = "Apache-2.0";
+		e.attribution = "Julia-2 by Supersonic Labs (https://huggingface.co/SupersonicLabs/Julia-2)";
+		e.note = "753 M parameters; the best average in the project's evaluation, the slowest and the largest";
 		out.push_back(std::move(e));
 	}
 	{
@@ -658,7 +679,7 @@ void RegisterDecideCatalog(ExtensionLoader &loader) {
 	    DecideDocs("Download a local model's weights from Hugging Face into the cache directory "
 	               "(anofox_decide_cache_dir, default ~/.cache/anofox-decide), then use it offline with "
 	               "model := '<name>'. Models: julia-1 and julia-1.5 (0.6 GB each), laya-multilingual (0.7 GB), laya-typed-decisions "
-	               "(0.85 GB). Files are verified (size, sha256) and a partial download resumes. Columns: model, file, "
+	               "(0.85 GB), julia-2 (2.2 GB). Files are verified (size, sha256) and a partial download resumes. Columns: model, file, "
 	               "bytes, status (cached / downloaded / resumed), path.",
 	               "models", {{{"model"}, {LogicalType::VARCHAR}, "CALL decide_download('laya-multilingual');"}}));
 }

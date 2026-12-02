@@ -317,6 +317,8 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	const string key = device.backend == "cpu" ? EngineKey(context, SessionKey(base, device, precision, plugin_path))
 	                                           : SessionKey(base, device, precision, plugin_path);
 	auto cache = LocalCache(context);
+	bool graph_refused = false;
+	try {
 	return cache->sessions.GetOrBuild(key, base, [&]() -> SessionBuilt {
 	auto graph = DecideLookupResource(entry.bundled_graph);
 	auto map_resource = DecideLookupResource(entry.bundled_map);
@@ -351,7 +353,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 		request.device_ordinal = device.ordinal;
 		auto handle = shared_ptr<DecideLocalSession>(new DecideLocalSession(base, "plugin:" + device.backend));
 		handle->impl = make_shared_ptr<Impl>();
-		handle->impl->plugin = DecideLoadPlugin(plugin_path, std::move(request), function);
+		handle->impl->plugin = DecideLoadPlugin(plugin_path, std::move(request), function, &graph_refused);
 		return {handle, host_bytes};
 	}
 	auto map = DecideParseTensorMap(map_resource.data, map_resource.size,
@@ -363,6 +365,19 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	                                        EngineThreads(context), function);
 	return {handle, bytes};
 	});
+	} catch (const std::exception &e) {
+		// Only a plugin that lacks an op of this graph (an older plugin, or MLX and julia-2) lets 'auto' use the CPU. Every other failure to
+		// create a session for a catalog graph is the device's and is raised.
+		const auto message = ErrorData(e).RawMessage();
+		if (!graph_refused || !StringUtil::Contains(message, "plugin cannot run this model's graph")) {
+			throw;
+		}
+		DecideRememberPluginRefusal(plugin_path, entry.bundled_graph, message);
+		if (DecideDeviceSetting(context) != "auto") {
+			throw;
+		}
+	}
+	return Open(context, entry, function_name); // the refusal is remembered, so this device is not chosen again
 }
 
 void DecideLocalSession::Precompile(int64_t batch, int64_t seq, int64_t markers, const char *function_name) {
@@ -560,6 +575,79 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
 	return row;
 }
 
+DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const string &state, const string &question, const string &kind,
+                                         const vector<string> &options, int64_t max_length, const string &function,
+                                         const string &question_id) {
+	const auto label = QuestionLabel(question_id);
+	const string subject = label.empty() ? string("the question") : label;
+	if (question.empty()) {
+		throw InvalidInputException(
+		    DecideMsg(function, subject + " has an empty instruction", "give the question a non-empty instruction text"));
+	}
+	vector<string> lines;
+	if (kind == "noul") {
+		lines = {"true: Yes", "false: No"};
+	} else {
+		constexpr size_t kCodes = 255; // the read-out's width
+		if (options.size() < 2 || options.size() > kCodes) {
+			throw InvalidInputException(DecideMsg(function,
+			                                      subject + " has " + std::to_string(options.size()) + " option" +
+			                                          (options.size() == 1 ? "" : "s") + ", but this model needs 2 to 255",
+			                                      "give the question between 2 and 255 options"));
+		}
+		for (size_t i = 0; i < options.size(); i++) {
+			if (options[i].empty()) {
+				throw InvalidInputException(DecideMsg(function, "option " + std::to_string(i + 1) + " of " + subject + " is an empty string",
+				                                      "give every option a non-empty text"));
+			}
+			lines.push_back(kind == "score" ? std::to_string(i) + ": " + options[i] : options[i]);
+		}
+	}
+	string tail = "\n\n### Question (" + kind + ")\n" + question + "\n\n### Options\n";
+	for (size_t i = 0; i < lines.size(); i++) {
+		string code;
+		if (i >= 26) {
+			code.push_back((char)('A' + (i - 26) / 26)); // A..Z, AA, AB, ...
+		}
+		code.push_back((char)('A' + (i < 26 ? i : (i - 26) % 26)));
+		tail += (i ? "\n" : "") + code + ". " + lines[i];
+	}
+	tail += "\n\n### Answer:";
+	const string head = "### State\n";
+	auto ids = tok.Encode(head + state + tail); // as one text: the pieces at the seams depend on both sides
+	DecideCollatedRow row;
+	auto &trunc = row.truncation;
+	trunc.max_length = trunc.head_length = max_length;
+	const auto total = (int64_t)ids.size();
+	trunc.state_tokens = trunc.state_kept = total; // replaced below when the prompt does not fit
+	if (total > max_length) {
+		const auto frame = (int64_t)tok.Encode(head + tail).size();
+		if (frame >= max_length) {
+			throw InvalidInputException(DecideMsg(
+			    function,
+			    "the question and options use " + std::to_string(frame) + " tokens, which leaves no room for the text within the limit of " +
+			        std::to_string(max_length) + " tokens" + QuestionSuffix(question_id),
+			    "shorten the question or the options, or raise anofox_decide_max_length"));
+		}
+		trunc.state_tokens = std::max<int64_t>(total - frame, 1);
+		trunc.state_kept = std::min<int64_t>(max_length - frame, trunc.state_tokens - 1);
+		// Cut the text, not the tokens: shrink it in proportion until the whole prompt fits.
+		size_t keep = state.size();
+		while ((int64_t)ids.size() > max_length && keep > 0) {
+			const double share = (double)(max_length - frame) / (double)std::max<int64_t>((int64_t)ids.size() - frame, 1);
+			keep = std::min<size_t>(keep - 1, (size_t)((double)keep * std::min(share, 0.999)));
+			while (keep > 0 && (static_cast<unsigned char>(state[keep]) & 0xC0) == 0x80) {
+				keep--; // do not split a UTF-8 sequence
+			}
+			ids = tok.Encode(head + state.substr(0, keep) + tail);
+		}
+	}
+	row.ids.assign(ids.begin(), ids.end());
+	row.markers.assign(lines.size(), (int64_t)row.ids.size() - 1);
+	row.qtype = kind == "noul" ? 2 : (kind == "score" ? 1 : 0);
+	return row;
+}
+
 string DecideTruncationMessage(const DecideTruncation &t, const string &function, const string &question_id,
                                const vector<string> &options, bool laya) {
 	const string suffix = QuestionSuffix(question_id);
@@ -628,6 +716,7 @@ namespace {
 //! Everything one scoring call resolves once: the model profile limits, the truncation policy and the tokenizer.
 struct LocalSettings {
 	bool laya = false;
+	bool julia2 = false;
 	shared_ptr<LayaConfig> laya_cfg;
 	int64_t max_length = 8192;
 	int64_t head_length = 512;
@@ -639,6 +728,7 @@ struct LocalSettings {
 LocalSettings ResolveLocalSettings(ClientContext &context, const DecideModelEntry &entry, const string &function) {
 	LocalSettings st;
 	st.laya = entry.profile == "laya";
+	st.julia2 = entry.profile == "julia-2";
 	Value max_v, head_v;
 	if (st.laya) {
 		// The laya profile fixes its limits from rl_agent_config.json (the
@@ -682,6 +772,24 @@ vector<LocalRow> CollateQuestions(const LocalSettings &st, const string &state, 
 	}
 	const bool laya = st.laya;
 	vector<LocalRow> rows;
+	if (st.julia2) {
+		for (auto &q : questions) {
+			if (q.kind == "score") {
+				DecideValidateScoreLevels(function, q.id, q.options);
+			} else if (q.kind != "noul" && q.kind != "choice") {
+				throw InvalidInputException(DecideMsg(
+				    function, "question '" + q.id + "' has the kind '" + q.kind + "', which local models do not support",
+				    "use 'binary', 'choice' or 'score'"));
+			}
+			rows.push_back({DecideCollateJulia2Row(*st.tok, state, q.instruction, q.kind, q.kind == "noul" ? vector<string>() : q.options,
+			                                       st.max_length, function, q.id),
+			                &q});
+			if (st.fail_on_truncate && rows.back().c.truncation.Any()) {
+				throw InvalidInputException(DecideTruncationMessage(rows.back().c.truncation, function, q.id, q.options, false));
+			}
+		}
+		return rows;
+	}
 	const auto state_ids = DecideEncodeState(*st.tok, state); // once for all of this text's questions
 	for (auto &q : questions) {
 		vector<string> options;
@@ -795,7 +903,7 @@ DecideAnswer BuildLocalAnswer(const LocalSettings &st, const DecideModelEntry &e
 		tot += probs.back();
 	}
 	if (q->kind == "noul") {
-		a.probability = probs.size() > 1 ? probs[1] / tot : 0.0;
+		a.probability = probs.size() > 1 ? probs[st.julia2 ? 0 : 1] / tot : 0.0; // julia-2 reads yes first, the others no first
 	} else {
 		size_t best = 0;
 		double expected = 0.0;

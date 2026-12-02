@@ -289,6 +289,12 @@ TEST_CASE("plugin failures are mapped into the project's error shape", "[anofox_
 	REQUIRE(kind == "memory");
 	REQUIRE_THAT(msg, Contains("decide_probability: the 'rocm' backend ran out of device memory"));
 
+	msg = DecidePluginErrorMessage("rocm", "the ggml GPU backend cannot run this graph: this graph needs ONNX ops the ggml CPU engine does not implement "
+	                                       "(GatedDeltaRule).", "decide_probability", DecidePluginStage::CREATE, kind);
+	REQUIRE_THAT(msg, Contains("the 'rocm' plugin cannot run this model's graph"));
+	REQUIRE_THAT(msg, Contains("Fix: CALL decide_accelerate();"));
+	REQUIRE_THAT(msg, Contains("SET anofox_decide_device = 'cpu'"));
+	REQUIRE_THAT(msg, !Contains("report it"));
 	msg = DecidePluginErrorMessage("cuda", "CUDA error: an illegal memory access was encountered", "decide_choice",
 	                               DecidePluginStage::RUN, kind);
 	REQUIRE(kind == "plugin");
@@ -1206,6 +1212,28 @@ TEST_CASE("a plugin that fails after it was chosen always throws, auto included"
 	// ... and the way out works.
 	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'cpu'"));
 	REQUIRE_NO_FAIL(con.Query(kQuestion));
+}
+
+// julia-2 on MLX, or on a plugin released before its op existed: 'auto' answers on the CPU and says so, an explicit device is an error.
+TEST_CASE("a plugin without an op of a catalog model's graph sends auto to the CPU", "[anofox_decide][plugin][sql]") {
+	DeviceGuard devices({Dev("cuda:0", "Fake RTX", "missing-op", true)});
+	TinyCatalog catalog;
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_cache_dir = '" + catalog.cache + "'"));
+	InstallPlugin(kFakePlugin, catalog.cache + "/plugins", "cuda");
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'cuda'"));
+	auto r = con.Query(kQuestion);
+	REQUIRE(r->HasError());
+	REQUIRE_THAT(r->GetError(), Contains("the 'cuda' plugin cannot run this model's graph"));
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'auto'"));
+	REQUIRE_NO_FAIL(con.Query(kQuestion));
+	REQUIRE(duckdb_compat::ResultValue(*con.Query("SELECT device FROM decide_models() WHERE model = 'test-tiny'"), 0, 0).ToString() == "cpu");
+	auto b = con.Query("SELECT supported, reason FROM decide_backends() WHERE model = 'test-tiny' AND device = 'cuda:0'");
+	REQUIRE(duckdb_compat::ResultValue(*b, 0, 0) == Value::BOOLEAN(false));
+	REQUIRE_THAT(duckdb_compat::ResultValue(*b, 1, 0).ToString(),
+	             Contains("the 'cuda' plugin cannot run this model's graph (this graph needs ONNX ops the fake backend does not implement (MissingOp))"));
 }
 
 TEST_CASE("a plugin of another ABI is never used, and every surface says why", "[anofox_decide][plugin][sql]") {

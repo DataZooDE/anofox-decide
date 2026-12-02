@@ -251,11 +251,16 @@ and Rotten Tomatoes ("The review is positive."). Accuracy; yes/no at the 0.5 cut
 
 | Model | Refund | Routing, names | Routing, descriptions | AG News | Rotten Tomatoes |
 |---|---|---|---|---|---|
+| Julia-2 | 84.5% | 78.0% | 90.0% | 84.5% | 89.0% |
 | Laya typed-decisions | 88.5% | 76.0% | 82.0% | 90.5% | 80.0% |
 | Laya multilingual | 92.0% | 62.0% | 87.5% | 89.5% | 55.5% |
 | Julia-1 | 29.5% | 37.5% | 65.0% | 83.5% | 56.5% |
 | Julia-1.5 | 80.0% | 25.5% | 28.5% | 69.5% | 75.0% |
 
+- **Julia-2 has the best average** (85.2%, Laya typed-decisions 83.4%, Laya multilingual 77.3%) and no weak task. It is not significantly
+  different from Laya typed-decisions on refund or routing (exact McNemar p = 0.229 and 0.716). The price: 55 s for the two questions on the
+  200 tickets where typed-decisions needs 30 s (16-core Ryzen 9 3950X), and 4.6 GB peak memory. On an AMD RX 9070 XT one question takes 6.5 s,
+  or 2 s with `anofox_decide_batch_tokens = 16384`.
 - **Julia-1.5 is not a drop-in replacement for Julia-1**: much better at yes/no questions, worse at choosing (it sends most tickets to
   "account"). Both stay in the catalog.
 - **Describing the options helps more than switching models** for routing with Laya multilingual (+25.5 points) and Julia-1.

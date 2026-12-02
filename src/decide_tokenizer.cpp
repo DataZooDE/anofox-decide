@@ -137,11 +137,13 @@ bool IsNumberCp(char32_t c) {
 	return cat >= UTF8PROC_CATEGORY_ND && cat <= UTF8PROC_CATEGORY_NO;
 }
 
-// GPT-2 pre-tokenizer (HF ByteLevel use_regex):
-//   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-std::vector<std::string> Gpt2Split(const std::string &text) {
-	std::vector<char32_t> cps;
-	std::vector<size_t> off; // byte offset of each codepoint, plus end
+bool IsMarkCp(char32_t c) {
+	auto cat = utf8proc_category((utf8proc_int32_t)c);
+	return cat >= UTF8PROC_CATEGORY_MN && cat <= UTF8PROC_CATEGORY_ME;
+}
+
+//! Codepoints of `text` and their byte offsets (plus the end); a malformed byte counts as one codepoint of its value.
+void DecodeCodepoints(const std::string &text, std::vector<char32_t> &cps, std::vector<size_t> &off) {
 	for (size_t i = 0; i < text.size();) {
 		char32_t cp = 0;
 		size_t n = Utf8DecodeOne(text.c_str() + i, text.size() - i, cp);
@@ -154,6 +156,17 @@ std::vector<std::string> Gpt2Split(const std::string &text) {
 		i += n;
 	}
 	off.push_back(text.size());
+}
+
+const char *const kQwenPattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+                                 "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+// GPT-2 pre-tokenizer (HF ByteLevel use_regex):
+//   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+std::vector<std::string> Gpt2Split(const std::string &text) {
+	std::vector<char32_t> cps;
+	std::vector<size_t> off; // byte offset of each codepoint, plus end
+	DecodeCodepoints(text, cps, off);
 	const size_t n = cps.size();
 	std::vector<std::string> out;
 	auto emit = [&](size_t from, size_t to) { out.push_back(text.substr(off[from], off[to] - off[from])); };
@@ -223,6 +236,69 @@ std::string ToUtf8Str(yyjson_val *v) {
 }
 
 } // namespace
+
+std::vector<std::string> DecideQwenSplit(const std::string &text) {
+	std::vector<char32_t> cps;
+	std::vector<size_t> off;
+	DecodeCodepoints(text, cps, off);
+	const size_t n = cps.size();
+	std::vector<std::string> out;
+	auto newline = [&](size_t i) { return cps[i] == '\r' || cps[i] == '\n'; };
+	auto word = [&](size_t i) { return i < n && (IsLetterCp(cps[i]) || IsMarkCp(cps[i])); };
+	auto symbol = [&](size_t i) { return i < n && !IsSpaceCp(cps[i]) && !IsLetterCp(cps[i]) && !IsMarkCp(cps[i]) && !IsNumberCp(cps[i]); };
+	// the contractions ignore case, and U+017F (long s) is a case variant of s
+	auto fold = [&](size_t i) -> char32_t {
+		const char32_t c = i < n ? cps[i] : 0;
+		return c == 0x17F ? U's' : (c >= 'A' && c <= 'Z') ? c + 32 : c;
+	};
+	for (size_t i = 0; i < n;) {
+		size_t end = i;
+		if (cps[i] == '\'') {
+			const char32_t a = fold(i + 1), b = fold(i + 2);
+			if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+				end = i + 2;
+			} else if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+				end = i + 3;
+			}
+		}
+		if (end == i) { // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+			const bool prefix = !newline(i) && !IsLetterCp(cps[i]) && !IsNumberCp(cps[i]);
+			size_t k = prefix && word(i + 1) ? i + 1 : i;
+			while (word(k)) {
+				k++;
+			}
+			end = k;
+		}
+		if (end == i && IsNumberCp(cps[i])) {
+			end = i + 1;
+		}
+		if (end == i) { // " ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+			size_t k = cps[i] == ' ' && symbol(i + 1) ? i + 1 : i;
+			if (symbol(k)) {
+				while (symbol(k)) {
+					k++;
+				}
+				while (k < n && newline(k)) {
+					k++;
+				}
+				end = k;
+			}
+		}
+		if (end == i) { // white space: up to the last newline of the run, else all but the space before the next word
+			size_t run = i, last_newline = n;
+			while (run < n && IsSpaceCp(cps[run])) {
+				if (newline(run)) {
+					last_newline = run;
+				}
+				run++;
+			}
+			end = last_newline != n ? last_newline + 1 : (run == n || run - i == 1) ? run : run - 1;
+		}
+		out.push_back(text.substr(off[i], off[end] - off[i]));
+		i = end;
+	}
+	return out;
+}
 
 void DecideTokenizer::Load(const std::string &tokenizer_json_path, const std::string &cls_content,
                            const std::string &sep_content, const std::string &mask_content,
@@ -342,10 +418,21 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 	byte_fallback = !bf_v || !yyjson_is_bool(bf_v) || yyjson_get_bool(bf_v);
 	// ByteLevel pre-tokenizer => GPT-2 family (no byte fallback tokens).
 	byte_level = false;
+	qwen_split = false;
 	auto pre_v = yyjson_obj_get(root, "pre_tokenizer");
 	if (pre_v && yyjson_is_obj(pre_v)) {
 		auto pt = yyjson_obj_get(pre_v, "type");
 		byte_level = pt && yyjson_is_str(pt) && ToUtf8Str(pt) == "ByteLevel";
+		// Qwen: Sequence[Split(the pattern above), ByteLevel without its own regex]. Any other sequence is not supported.
+		auto steps = yyjson_obj_get(pre_v, "pretokenizers");
+		if (steps && yyjson_is_arr(steps) && yyjson_arr_size(steps) == 2) {
+			auto first = yyjson_arr_get(steps, 0), second = yyjson_arr_get(steps, 1);
+			auto pattern = yyjson_obj_get(yyjson_obj_get(first, "pattern"), "Regex");
+			auto bytes = yyjson_obj_get(second, "type");
+			qwen_split = pattern && yyjson_is_str(pattern) && ToUtf8Str(pattern) == kQwenPattern && bytes && yyjson_is_str(bytes) &&
+			             ToUtf8Str(bytes) == "ByteLevel";
+			byte_level = byte_level || qwen_split;
+		}
 	}
 	if (byte_level) {
 		byte_fallback = false;
@@ -409,6 +496,11 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 	};
 	// ByteLevel tokenizers name their specials [CLS]/[SEP]/...: swap in
 	// those names when the caller kept the Gemma-style defaults.
+	if (qwen_split) { // no classifier tokens: the prompt is plain text, and <|endoftext|> pads
+		specials.cls = specials.sep = specials.mask = specials.pad = specials.unk = resolve("<|endoftext|>", "pad");
+		specials.mask_token = "";
+		return;
+	}
 	const bool gemma_defaults = cls_content == "<bos>" && sep_content == "<eos>" && mask_content == "<mask>" &&
 	                            pad_content == "<pad>" && unk_content == "<unk>";
 	const std::string cls_n = (byte_level && gemma_defaults) ? "[CLS]" : cls_content;
@@ -510,7 +602,7 @@ std::vector<int32_t> DecideTokenizer::EncodeByteLevel(const std::string &text) c
 		}
 	};
 	auto encode_plain = [&](const std::string &seg) {
-		for (auto &piece : Gpt2Split(seg)) {
+		for (auto &piece : qwen_split ? DecideQwenSplit(seg) : Gpt2Split(seg)) {
 			std::vector<std::string> chars;
 			for (unsigned char b : piece) {
 				chars.push_back(byte_to_token[b]);

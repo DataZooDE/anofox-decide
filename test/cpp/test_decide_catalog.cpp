@@ -323,7 +323,7 @@ TEST_CASE("safetensors reader upcasts float16 and rejects damaged files", "[anof
 
 TEST_CASE("the built-in catalog is complete and its graphs are embedded", "[anofox_decide][catalog]") {
 	auto catalog = DecideCatalog();
-	REQUIRE(catalog.size() == 4);
+	REQUIRE(catalog.size() == 5);
 	// Julia-1.5 runs on Julia-1's graph; what differs is in its entry: the 1024-token limit and the checkpoint's temperatures.
 	DecideCatalogEntry j1, j15;
 	REQUIRE(DecideCatalogFind("julia-1", j1));
@@ -764,10 +764,10 @@ TEST_CASE("the built-in catalog lists its models in decide_models", "[anofox_dec
 	auto cache = TempDir("builtin");
 	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_cache_dir = '" + cache + "'"));
 	auto r = con.Query("SELECT model, ready, hint FROM decide_models() WHERE model IN "
-	                   "('julia-1', 'julia-1.5', 'laya-multilingual', 'laya-typed-decisions') ORDER BY model");
+	                   "('julia-1', 'julia-1.5', 'julia-2', 'laya-multilingual', 'laya-typed-decisions') ORDER BY model");
 	REQUIRE_NO_FAIL(*r);
-	REQUIRE(r->RowCount() == 4);
-	for (idx_t i = 0; i < 4; i++) {
+	REQUIRE(r->RowCount() == 5);
+	for (idx_t i = 0; i < 5; i++) {
 		REQUIRE(duckdb_compat::ResultValue(*r, 1, i) == Value::BOOLEAN(false));
 		REQUIRE_THAT(duckdb_compat::ResultValue(*r, 2, i).ToString(), Contains("CALL decide_download('" + duckdb_compat::ResultValue(*r, 0, i).ToString() + "');"));
 	}

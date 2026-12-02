@@ -38,6 +38,18 @@ it). For a Laya checkpoint, use the snapshot subfolder that holds its encoder an
 `rl_agent_config.json` next to the graph: the `laya` profile reads its sequence limits and calibration
 temperatures from it.
 
+## Julia-2
+
+Julia-2 is another architecture with its own exporter, `export_julia/julia2.py` (text part only, always weight-free):
+
+```bash
+uv run python -m export_julia.julia2 export --weights <snapshot of SupersonicLabs/Julia-2> --out ./out
+JULIA2_SNAPSHOT=<snapshot> uv run python -m pytest tests/test_julia2.py     # also compares the network with upstream's runtime
+```
+
+Its linear-attention recurrence is the ONNX function `anofox.GatedDeltaRule` from `vendor/anofox-ggml-adapter/tools/ggml_parity`.
+`scripts/make_julia2_fixture.py` and `scripts/make_qwen_split_goldens.py` write the test fixtures.
+
 ## Weight-free graphs (what the extension embeds)
 
 `export_julia export ... --weight-free --arch <julia-1|laya-multilingual|laya-typed-decisions>` writes

@@ -37,7 +37,7 @@ FROM tickets;
 ### Hosted or on your machine
 - **Hosted**: TypeSafe **Jev**, Liquid AI **D1**, Cloudflare **Clef**, OpenAI **gpt-6-luna**, Google **gemini-decision-1**, **Microsoft Decision**
 - **Local servers**: **strands-decider**, **Kev** (or any System One compatible server)
-- **In-process, fully offline**: **Julia-1**, **Julia-1.5** and **Laya** on a built-in engine (ggml), optional GPU (CUDA, ROCm, Apple MLX)
+- **In-process, fully offline**: **Julia-1**, **Julia-1.5**, **Julia-2** and **Laya** on a built-in engine (ggml), optional GPU (CUDA, ROCm, Apple MLX)
 - **One SQL surface**: swap the model without touching the query, compare models on your own data in one statement
 
 ### Measure and calibrate
@@ -138,7 +138,7 @@ with real output and metrics: [Getting Started](docs/guides/01-getting-started.m
 | Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | the deployment's endpoint and key |
 | strands-decider 2B | `strands` | local server | no key |
 | Kev, or any System One server | `systemone` | your server | a key: required (any value for keyless servers such as Kev; or use provider `strands`) |
-| Julia-1, Julia-1.5, Laya multilingual, Laya typed-decisions | `local` | in-process, offline | `decide_download` once |
+| Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions | `local` | in-process, offline | `decide_download` once |
 | built-in test model | `stub` | in-process | nothing |
 
 Which one to pick, and how they did on a 200-ticket evaluation: [Choosing a model](docs/guides/02-choosing-a-model.md).
@@ -243,7 +243,7 @@ Prerequisites, faster local builds, live tests and tests that need weights: [doc
 | Microsoft Decision | Microsoft | the provider's terms | your Foundry deployment; receives the text you score |
 | strands-decider | Strands Labs | Apache 2.0 | your machine, as a local server |
 | Kev | Jared Palmer | Apache 2.0 | your machine, as a local server |
-| Julia-1, Julia-1.5 | SupersonicLabs ([Julia-1](https://huggingface.co/SupersonicLabs/Julia-1), [Julia-1.5](https://huggingface.co/SupersonicLabs/Julia-1.5)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |
+| Julia-1, Julia-1.5, Julia-2 | SupersonicLabs ([Julia-1](https://huggingface.co/SupersonicLabs/Julia-1), [Julia-1.5](https://huggingface.co/SupersonicLabs/Julia-1.5), [Julia-2](https://huggingface.co/SupersonicLabs/Julia-2)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |
 | Laya multilingual, Laya typed-decisions | ConvAI Innovations ([convaiinnovations/laya](https://huggingface.co/convaiinnovations/laya)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |
 
 Licenses are as published by each project at the time of writing.

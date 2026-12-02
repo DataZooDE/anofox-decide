@@ -178,8 +178,12 @@ std::pair<string, string> RefusalKey(const string &plugin_path, const string &gr
 
 void DecideRememberPluginRefusal(const string &plugin_path, const string &graph_key, const string &reason) {
 	const auto key = RefusalKey(plugin_path, graph_key);
+	// Keep the plugin's own words: the messages built from a refusal say "cannot run this model's graph" and the fix themselves.
+	const string lead = "plugin cannot run this model's graph (";
+	const auto from = reason.find(lead), to = reason.rfind("). Fix:");
+	const bool wrapped = from != string::npos && to != string::npos && to > from + lead.size();
 	std::lock_guard<std::mutex> guard(refusal_lock);
-	refusals[key] = reason;
+	refusals[key] = wrapped ? reason.substr(from + lead.size(), to - from - lead.size()) : reason;
 }
 
 string DecidePluginRefusal(const string &plugin_path, const string &graph_key) {
@@ -216,7 +220,8 @@ DecideServability DecideEvaluateServability(const DecideServabilityInputs &in) {
 	}
 	if (!in.plugin_refused.empty()) {
 		out.reason = "the '" + in.backend + "' plugin cannot run this model's graph (" + in.plugin_refused + ")";
-		out.fix = "SET anofox_decide_device = 'cpu'; (or 'auto', which then uses the CPU for this model)";
+		out.fix = "CALL decide_accelerate(); if the plugin is older than the extension, or SET anofox_decide_device = 'cpu'; (or 'auto', which then uses the "
+		          "CPU for this model)";
 		return out;
 	}
 	if (!in.weights_present && !in.catalog_model) {
@@ -423,9 +428,7 @@ DecideServabilityInputs ServabilityFor(ClientContext &context, const DecideModel
 		if (state.exists && !state.loadable) {
 			in.plugin_problem = state.problem;
 		}
-		if (!in.catalog_model) {
-			in.plugin_refused = DecidePluginRefusal(DecidePluginPath(plugin_dir, in.backend), entry.graph_path);
-		}
+		in.plugin_refused = DecidePluginRefusal(DecidePluginPath(plugin_dir, in.backend), in.catalog_model ? entry.bundled_graph : entry.graph_path);
 	}
 	return in;
 }
