@@ -6,6 +6,10 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.02] - 2026-12-02
+
+The GPU plugins are unchanged (anofox-ggml-adapter v2026.12.01).
+
 ### Added
 - **`julia-1.5`** (Supersonic Labs, Apache-2.0, 144 M parameters) in the local catalog: `CALL decide_download('julia-1.5');`. Much better than
   `julia-1` at yes/no questions (refund 80.0% against 29.5% on the 200 tickets) and worse at choosing between options (routing 25.5%
