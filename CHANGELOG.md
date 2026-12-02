@@ -6,6 +6,8 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.03] - 2026-12-03
+
 ### Added
 - **`julia-2`** (Supersonic Labs, Apache-2.0, multilingual, 753 M text parameters) in the local catalog: `CALL decide_download('julia-2');`. The best
   average of the in-process models in the evaluation (85.2% over five tasks), 2 to 4 times slower than Laya, 2.2 GB to download and 4.6 GB in memory.
