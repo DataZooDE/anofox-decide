@@ -658,7 +658,10 @@ TEST_CASE("the probe of a plugin file is memoised per file identity", "[anofox_d
 	fs::copy_file(kFakePlugin, path); // unlink, never truncate: a library mapped into this process would crash it
 	// The memo is keyed by the file's identity (path, size, mtime), so a plugin copied over by hand is probed
 	// afresh without any bump; the bump only drops what is memoised.
-	REQUIRE(DecideProbePlugin(path).loadable);
+	REQUIRE(fs::file_size(kFakePlugin) != fs::file_size(kBadAbiPlugin));
+	state = DecideProbePlugin(path);
+	INFO("problem: " << state.problem);
+	REQUIRE(state.loadable);
 	DecideBumpPluginProbeGeneration();
 	state = DecideProbePlugin(path);
 	REQUIRE(state.exists);

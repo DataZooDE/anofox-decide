@@ -21,6 +21,16 @@
 #include <cstring>
 #include <string>
 
+#ifdef DECIDE_FAKE_PLUGIN_BAD_ABI
+// The two fixtures must not look alike as files: linked in the same instant on Windows they had one size and one build timestamp, and the test
+// that replaces this one by the good one failed there twice. 64 KB of data the linker cannot drop make the sizes differ.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) char decide_fake_plugin_padding[65536] = {1};
+#else
+extern "C" __attribute__((visibility("default"))) char decide_fake_plugin_padding[65536] = {1};
+#endif
+#endif
+
 namespace {
 
 struct FakeBackend {
