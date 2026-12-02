@@ -35,7 +35,7 @@ FROM tickets;
 - **Many at once**: several questions about one text in one request (`decide_table`, `decide_answers`, `decide_many`)
 
 ### Hosted or on your machine
-- **Hosted**: TypeSafe **Jev**, Liquid AI **D1**, Cloudflare **Clef**, OpenAI **gpt-6-luna**, Google **gemini-decision-1**
+- **Hosted**: TypeSafe **Jev**, Liquid AI **D1**, Cloudflare **Clef**, OpenAI **gpt-6-luna**, Google **gemini-decision-1**, **Microsoft Decision**
 - **Local servers**: **strands-decider**, **Kev** (or any System One compatible server)
 - **In-process, fully offline**: **Julia-1** and **Laya** on a built-in engine (ggml), optional GPU (CUDA, ROCm, Apple MLX)
 - **One SQL surface**: swap the model without touching the query, compare models on your own data in one statement
@@ -98,8 +98,8 @@ SELECT decide_probability('I want my money back.', 'A refund is requested.', mod
 
 -- 3a. A hosted model: Liquid D1 (export LIQUID_API_KEY=... before starting DuckDB)
 SET anofox_decide_allow_remote = true;                 -- explicit opt-in: the text goes to the provider
-SELECT decide_register_model('d1', 'liquid');     -- registrations last for this process only
-SET anofox_decide_model = 'd1';                   -- the default for calls that name no model
+SELECT decide_register_model('d1.2', 'liquid');     -- registrations last for this process only
+SET anofox_decide_model = 'd1.2';                   -- the default for calls that name no model
 
 -- 3b. Or, with no key: a model that runs inside DuckDB, offline after a 0.7 GB download
 -- CALL decide_download('laya-multilingual');
@@ -131,10 +131,11 @@ with real output and metrics: [Getting Started](docs/guides/01-getting-started.m
 | Model | Provider | Runs | Needs |
 |---|---|---|---|
 | TypeSafe Jev | `typesafe` | hosted API | `TYPESAFE_API_KEY` |
-| Liquid AI D1 | `liquid` | hosted API | `LIQUID_API_KEY` |
-| Cloudflare Clef, Clef-flash | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
+| Liquid AI D1 (`d1.2`, `d1.2-ultra`) | `liquid` | hosted API | `LIQUID_API_KEY` |
+| Cloudflare Clef, Clef-flash, Clef-omni | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
 | OpenAI gpt-6-luna | `openai` | hosted API (OpenAI Decisions) | `OPENAI_API_KEY` |
 | Google gemini-decision-1 | `gemini` | hosted API (Gemini Decisions) | `GEMINI_API_KEY` |
+| Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | the deployment's endpoint and key |
 | strands-decider 2B | `strands` | local server | no key |
 | Kev, or any System One server | `systemone` | your server | a key: required (any value for keyless servers such as Kev; or use provider `strands`) |
 | Julia-1, Laya multilingual, Laya typed-decisions | `local` | in-process, offline | `decide_download` once |
@@ -236,9 +237,10 @@ Prerequisites, faster local builds, live tests and tests that need weights: [doc
 |---|---|---|---|
 | Jev | TypeSafe | the provider's API terms | hosted; receives the text you score |
 | D1 | Liquid AI | the provider's API terms | hosted; receives the text you score |
-| Clef, Clef-flash | Cloudflare | Apache 2.0 weights; the hosted service under Cloudflare's terms | hosted on Workers AI; receives the text you score |
+| Clef, Clef-flash, Clef-omni | Cloudflare | Apache 2.0 weights (Clef, Clef-flash); the hosted service under Cloudflare's terms | hosted on Workers AI; receives the text you score |
 | gpt-6-luna | OpenAI | the provider's API terms | hosted; receives the text you score |
 | gemini-decision-1 | Google | the provider's API terms | hosted; receives the text you score |
+| Microsoft Decision | Microsoft | the provider's terms | your Foundry deployment; receives the text you score |
 | strands-decider | Strands Labs | Apache 2.0 | your machine, as a local server |
 | Kev | Jared Palmer | Apache 2.0 | your machine, as a local server |
 | Julia-1 | SupersonicLabs ([SupersonicLabs/Julia-1](https://huggingface.co/SupersonicLabs/Julia-1)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |

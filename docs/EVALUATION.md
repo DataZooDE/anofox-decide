@@ -160,7 +160,7 @@ Reproduce from the results of `run_eval.py`: `python3 tools/eval/crossfit_calibr
 python3 tools/eval/make_sample.py --out /tmp/eval            # downloads Bitext, writes /tmp/eval/tickets.csv
 # local models need exported graphs (see tools/export_julia/README.md); hosted need LIQUID_API_KEY / TYPESAFE_API_KEY / CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID / OPENAI_API_KEY / GEMINI_API_KEY
 export JULIA_ONNX=... JULIA_WEIGHTS_DIR=... LAYA_ML_ONNX=... LAYA_ML_DIR=... LAYA_TD_ONNX=... LAYA_TD_DIR=...
-python3 tools/eval/run_eval.py --tickets /tmp/eval/tickets.csv --out /tmp/eval/out --models d1,jev,clef,clef-flash,laya-ml,laya-td,julia
+python3 tools/eval/run_eval.py --tickets /tmp/eval/tickets.csv --out /tmp/eval/out --models d1.2,jev,clef,clef-flash,laya-ml,laya-td,julia
 python3 tools/eval/run_eval.py --tickets /tmp/eval/tickets.csv --out /tmp/eval/out --models kev       # needs a running Kev server
 python3 tools/eval/run_eval.py --tickets /tmp/eval/tickets.csv --out /tmp/eval/out --models strands   # needs a running strands-decider server
 ```
@@ -223,3 +223,22 @@ within one ticket.
   (p = 0.180). It routes billing (99%) and account tickets (85%) better than Jev and order tickets worse (80% vs 88%).
 - No refusals and no safety blocks on these tickets.
 - Wall time for the 200 tickets with the default concurrency (8): 8 s (Jev: 5 s).
+
+## Liquid D1.2 and Cloudflare Clef-omni (2 Dec 2026)
+
+The same 200 tickets and the same two questions (`run_eval.py --models d1.2,d1.2-ultra,clef-omni,clef,jev`). Jev's and Clef's numbers
+match the earlier runs within a few tickets.
+
+| Model | Refund accuracy [95% CI] | Balanced acc | Recall | Specificity | AUROC | Brier | ECE | Routing accuracy [95% CI] | Routing macro recall |
+|---|---|---|---|---|---|---|---|---|---|
+| TypeSafe Jev | 96.5% [93-98] | 96.1% | 95% | 97% | 0.992 | 0.053 | 0.133 | 91.0% [86-94] | 90.1% |
+| Liquid D1.2 Ultra | 94.0% [90-97] | 95.7% | 100% | 91% | 0.992 | 0.041 | 0.059 | 91.0% [86-94] | 89.6% |
+| Liquid D1.2 | 95.5% [92-98] | 95.4% | 95% | 96% | 0.985 | 0.037 | 0.056 | 85.0% [79-89] | 88.2% |
+| Cloudflare Clef-omni | 80.5% [74-85] | 83.7% | 92% | 76% | 0.860 | 0.155 | 0.133 | 78.5% [72-84] | 77.3% |
+| Cloudflare Clef | 84.5% [79-89] | 78.5% | 63% | 94% | 0.951 | 0.113 | 0.109 | 86.0% [81-90] | 85.6% |
+
+- **D1.2 fixes what we reported for `d1:free`** (77.0% refund accuracy, too many false refunds): it is not significantly different from Jev
+  on refund (exact McNemar p = 0.774) and the best calibrated of the five. On routing it is behind Jev (p = 0.036).
+- **D1.2 Ultra** is not significantly different from Jev on either question (p = 0.267 and 1.000) and finds every refund request.
+- **Clef-omni** is significantly behind Jev on both. It takes images, audio and video, which the functions here do not use, so for text
+  `clef` is the better choice.

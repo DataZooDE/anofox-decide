@@ -6,6 +6,22 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Provider `microsoft`**: Microsoft Decision (`Microsoft-Decision-1.1`) as a deployment in your own Foundry resource, with the key from a
+  secret or `key_env`. Written from Microsoft's documentation and not verified against a live deployment yet.
+- Cloudflare's **`clef-omni`** is documented, tested live and named by the "unknown model" message.
+
+### Fixed
+- **`decide_register_model` failed in the DuckDB 2.0 command line's agent mode** ("model ... is already registered"), which DuckDB turns on by
+  itself inside Claude Code and similar tools. `EXPLAIN SELECT decide_register_model(...)` registered the model, and
+  `decide_unregister_model` had the same fault. Both now run only when the query runs.
+
+### Changed
+- Docs, examples and the "unknown model" message use Liquid's current ids, **`d1.2`** and **`d1.2-ultra`**. Liquid has deprecated `d1`, `d1.1` and
+  `d1-ultra` but still serves them, so registered models keep working.
+- The evaluation covers `d1.2`, `d1.2-ultra` and `clef-omni` (200 tickets): D1.2 Ultra is level with Jev, D1.2 on yes/no questions
+  (docs/EVALUATION.md).
+
 ## [2026.12.01] - 2026-12-01
 
 ### Added

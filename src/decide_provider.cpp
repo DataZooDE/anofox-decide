@@ -265,6 +265,12 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 			throw InvalidInputException(DecideMsg(fn, "option 'path' must start with '/', got '" + options.path + "'",
 			                                      "e.g. MAP {'path': '/v1/systemone'}"));
 		}
+		if (provider == "microsoft" && options.endpoint.empty()) {
+			throw InvalidInputException(DecideMsg(
+			    fn, "provider 'microsoft' needs the host of your Foundry resource",
+			    "SELECT decide_register_model('<deployment name>', 'microsoft', MAP {'endpoint': 'https://<resource host>'}); "
+			    "(copy the host from the deployment's details page, without the path)"));
+		}
 		if (!*remote_profile->default_endpoint && options.endpoint.empty()) {
 			throw InvalidInputException(DecideMsg(
 			    fn, "provider '" + provider + "' needs the address of your server",

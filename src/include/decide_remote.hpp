@@ -103,7 +103,7 @@ struct DecideRemoteProfile {
 const DecideRemoteProfile *DecideFindRemoteProfile(const string &provider);
 // Comma-separated remote provider ids, for error messages.
 string DecideRemoteProviderList();
-// The remote provider ids (typesafe, liquid, cloudflare, openai, systemone, strands).
+// The remote provider ids (typesafe, liquid, cloudflare, openai, gemini, microsoft, systemone, strands).
 vector<string> DecideRemoteProviderNames();
 
 // An online service that takes a credential: every remote provider, plus Hugging Face for decide_download.

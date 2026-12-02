@@ -82,12 +82,12 @@ and `SET anofox_decide_model = 'laya-multilingual';` instead of the three statem
 
 A hosted model sends the text you score to the provider, so it sits behind an explicit opt-in that is off
 by default. Register it once per database instance (registrations and settings are not stored: repeat them
-in each new process), then name it per call (`model := 'd1'`) or make it the default:
+in each new process), then name it per call (`model := 'd1.2'`) or make it the default:
 
 ```sql
 SET anofox_decide_allow_remote = true;                 -- explicit opt-in: the text goes to the provider
-SELECT decide_register_model('d1', 'liquid');     -- the id is the model name on the wire
-SET anofox_decide_model = 'd1';                   -- the default for calls that name no model
+SELECT decide_register_model('d1.2', 'liquid');     -- the id is the model name on the wire
+SET anofox_decide_model = 'd1.2';                   -- the default for calls that name no model
 ```
 
 A call that names no model, with no default set, fails and says how to choose one; it never quietly
@@ -96,7 +96,7 @@ returns a constant.
 ## 3. Decide
 
 Eight support tickets with known answers, scored for three questions at once. This is real output from
-Liquid D1, so it needs the model from step 2 (`SET anofox_decide_model = 'd1'`); on Laya the numbers
+Liquid D1.2, so it needs the model from step 2 (`SET anofox_decide_model = 'd1.2'`); on Laya the numbers
 differ, and on the `stub` you get the same columns filled with constants.
 
 ```sql
@@ -125,14 +125,14 @@ FROM scored ORDER BY id;
 ┌───────┬──────────┬─────────┬─────────────┬──────────────────────────────────────────────┐
 │  id   │ p_refund │  team   │ frustration │                     text                     │
 ├───────┼──────────┼─────────┼─────────────┼──────────────────────────────────────────────┤
-│     1 │    0.998 │ billing │         0.2 │ I was charged twice for my March invoice, pl │
-│     2 │    0.321 │ defect  │        0.94 │ The app crashes every time I open the export │
-│     3 │    0.107 │ other   │         0.0 │ Thanks for the quick help yesterday, everyth │
-│     4 │    0.998 │ billing │         1.2 │ I want my money back, this product does not  │
-│     5 │    0.033 │ defect  │        0.64 │ Login button does nothing on Safari, error 5 │
-│     6 │    0.002 │ billing │        0.06 │ Our invoice shows the wrong VAT rate; please │
-│     7 │    0.064 │ other   │        0.01 │ Do you have an office in Munich? We would li │
-│     8 │    0.995 │ billing │        0.39 │ Cancel my subscription and reimburse the unu │
+│     1 │    0.992 │ billing │        0.18 │ I was charged twice for my March invoice, pl │
+│     2 │    0.036 │ defect  │        0.79 │ The app crashes every time I open the export │
+│     3 │    0.012 │ other   │        0.04 │ Thanks for the quick help yesterday, everyth │
+│     4 │    0.992 │ billing │        1.15 │ I want my money back, this product does not  │
+│     5 │     0.03 │ defect  │        0.44 │ Login button does nothing on Safari, error 5 │
+│     6 │    0.045 │ billing │        0.06 │ Our invoice shows the wrong VAT rate; please │
+│     7 │    0.007 │ other   │        0.06 │ Do you have an office in Munich? We would li │
+│     8 │    0.982 │ billing │         0.3 │ Cancel my subscription and reimburse the unu │
 └───────┴──────────┴─────────┴─────────────┴──────────────────────────────────────────────┘
 ```
 
@@ -141,9 +141,9 @@ Probabilities become actions with a threshold *you* pick, and the same table say
 ```sql
 SELECT id FROM scored WHERE p_refund >= 0.7;                       -- escalate to the refunds team
 
-SELECT decide_accuracy(p_refund, refund)    AS accuracy,           -- 1.0     (with D1)
-       decide_brier_score(p_refund, refund) AS brier,              -- 0.015   (lower is better)
-       decide_ece(p_refund, refund)         AS calibration_error   -- 0.067
+SELECT decide_accuracy(p_refund, refund)    AS accuracy,           -- 1.0     (with D1.2)
+       decide_brier_score(p_refund, refund) AS brier,              -- 0.001   (lower is better)
+       decide_ece(p_refund, refund)         AS calibration_error   -- 0.021
 FROM scored;
 ```
 

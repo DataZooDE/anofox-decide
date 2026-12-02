@@ -9,7 +9,8 @@ run concurrently, see --concurrency):
 Results are written to <out>/results_<model>.csv; metrics to <out>/report.md/json.
 
 Models (all optional, pick with --models):
-  d1, jev, clef, clef-flash,   hosted APIs (LIQUID_API_KEY / TYPESAFE_API_KEY / CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID /
+  d1.2, d1.2-ultra, d1, jev,
+  clef, clef-flash, clef-omni, hosted APIs (LIQUID_API_KEY / TYPESAFE_API_KEY / CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID /
   luna, gemini                 OPENAI_API_KEY / GEMINI_API_KEY;
                                ticket text leaves the machine)
   laya-ml, laya-td, julia      local ONNX graphs (env: LAYA_ML_DIR/LAYA_ML_ONNX, LAYA_TD_DIR/LAYA_TD_ONNX,
@@ -84,7 +85,10 @@ def models(env, kev_url, strands_url):
         return missing
 
     return {
-        "d1": ("Liquid D1", "SELECT decide_register_model('d1', 'liquid');", "d1", ["LIQUID_API_KEY"]),
+        "d1": ("Liquid D1 (deprecated id d1)", "SELECT decide_register_model('d1', 'liquid');", "d1", ["LIQUID_API_KEY"]),
+        "d1.2": ("Liquid D1.2", "SELECT decide_register_model('d1.2', 'liquid');", "d1.2", ["LIQUID_API_KEY"]),
+        "d1.2-ultra": ("Liquid D1.2 Ultra", "SELECT decide_register_model('d1.2-ultra', 'liquid');", "d1.2-ultra",
+                       ["LIQUID_API_KEY"]),
         "luna": ("OpenAI gpt-6-luna", "SELECT decide_register_model('gpt-6-luna', 'openai');", "gpt-6-luna",
                  ["OPENAI_API_KEY"]),
         "gemini": ("Gemini gemini-decision-1", "SELECT decide_register_model('gemini-decision-1', 'gemini');",
@@ -93,6 +97,8 @@ def models(env, kev_url, strands_url):
                  ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]),
         "clef-flash": ("Cloudflare Clef-flash", "SELECT decide_register_model('clef-flash', 'cloudflare');", "clef-flash",
                        ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]),
+        "clef-omni": ("Cloudflare Clef-omni", "SELECT decide_register_model('clef-omni', 'cloudflare');", "clef-omni",
+                      ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]),
         "jev": ("TypeSafe Jev", "SELECT decide_register_model('jev-latest', 'typesafe');", "jev-latest",
                 ["TYPESAFE_API_KEY"]),
         "laya-ml": ("Laya multilingual",
@@ -371,7 +377,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tickets", required=True, help="tickets.csv from make_sample.py")
     ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--models", default="d1,jev,clef,clef-flash,laya-ml,laya-td,julia,kev,strands")
+    ap.add_argument("--models", default="d1.2,jev,clef,clef-flash,laya-ml,laya-td,julia,kev,strands")
     ap.add_argument("--duckdb", default=str(ROOT / "build/release/duckdb"))
     ap.add_argument("--extension", default=str(ROOT / "build/release/extension/anofox_decide/anofox_decide.duckdb_extension"))
     ap.add_argument("--kev-url", default="http://127.0.0.1:8009")

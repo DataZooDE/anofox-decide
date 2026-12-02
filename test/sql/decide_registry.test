@@ -8,6 +8,27 @@ require anofox_decide
 statement ok
 LOAD anofox_decide
 
+# Planning a registration must not run it: EXPLAIN leaves the registry alone, and a statement that is planned twice (the
+# DuckDB CLI in agent mode) registers once.
+statement ok
+EXPLAIN SELECT decide_register_model('planned-only', 'stub')
+
+query I
+SELECT count(*) FROM decide_models() WHERE model = 'planned-only'
+----
+0
+
+statement ok
+SELECT decide_register_model('planned-only', 'stub')
+
+statement ok
+EXPLAIN SELECT decide_unregister_model('planned-only')
+
+query I
+SELECT decide_unregister_model('planned-only')
+----
+true
+
 # an empty cache, so the answer does not depend on which models this machine has downloaded
 statement ok
 SET anofox_decide_cache_dir = '__TEST_DIR__/decide_registry_empty_cache'

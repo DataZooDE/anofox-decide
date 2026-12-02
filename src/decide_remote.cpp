@@ -158,6 +158,11 @@ const DecideRemoteProfile kRemoteProfiles[] = {
     // x-goog-api-key; at most 1000 questions per request.
     {"gemini", "Gemini", "https://generativelanguage.googleapis.com", "/v1beta/decisions", "GEMINI_API_KEY", true,
      false, 8, 1000, DecideWire::GEMINI_DECISIONS},
+    // Microsoft Decision in Foundry: System One shapes at the customer's own resource host (so no default endpoint and
+    // no default env var), the deployment name as the model, the key in the api-key header. Microsoft documents choice
+    // criteria only as name -> description strings, so every option is sent as its own description. Written from the
+    // documentation (learn.microsoft.com, 2026-10-07); not verified against a live deployment.
+    {"microsoft", "Microsoft Decision", "", "/providers/microsoft/v1/systemone", "", true, true, 8, 0, S1},
     // Generic System One-compatible server (e.g. Kev): the model supplies the endpoint.
     {"systemone", "System One endpoint", "", "/v1/systemone", "", true, false, 8, 0, S1},
     // strands-decider (`strands-decider serve`): a local, keyless server on loopback whose schema
@@ -1865,9 +1870,9 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		// {"error": {"message": "The model `d1:free` does not exist.", "type": "not_found_error"}}
 		what = who + " does not know the model '" + cfg.model + "' (HTTP 404)" + srv;
 		// Registered under the wire name: register the right name. Under an own id: keep the id, fix the name.
-		fix = string("Liquid serves 'd1', 'd1.1' and 'd1-ultra' (d1:free was renamed to d1 in October 2026): ") +
-		      (cfg.model == id ? string("SELECT decide_register_model('d1', 'liquid');")
-		                       : "SELECT decide_register_model('" + id + "', 'liquid', MAP {'model': 'd1'});");
+		fix = string("Liquid serves 'd1.2' and 'd1.2-ultra' (they replace 'd1', 'd1.1' and 'd1-ultra'): ") +
+		      (cfg.model == id ? string("SELECT decide_register_model('d1.2', 'liquid');")
+		                       : "SELECT decide_register_model('" + id + "', 'liquid', MAP {'model': 'd1.2'});");
 	} else if (cfg.wire == DecideWire::OPENAI_DECISIONS && status == 404 &&
 	           server.find("does not exist or you do not have access") != string::npos) {
 		// {"error": {"message": "The model `x` does not exist or you do not have access to it.", "code":
@@ -1892,8 +1897,15 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		      "'gemini'); (use MAP {'model': 'gemini-decision-1'} to give the model another id)";
 	} else if (cloudflare_route) {
 		what = who + " does not know the model '" + cfg.model + "' (HTTP " + std::to_string(status) + ")" + srv;
-		fix = "Cloudflare serves the models 'clef' and 'clef-flash': SELECT decide_register_model('clef', 'cloudflare'); "
+		fix = "Cloudflare serves the models 'clef', 'clef-flash' and 'clef-omni': SELECT decide_register_model('clef', 'cloudflare'); "
 		      "(use MAP {'model': 'clef-flash'} to give the model another id)";
+	} else if (cfg.provider == "microsoft" && (status == 404 || status == 422)) {
+		what = who + " did not accept the deployment '" + cfg.model + "', the address or a question (HTTP " +
+		       std::to_string(status) + ")" + srv;
+		fix = "the model name is your deployment's name in Foundry, not 'Microsoft-Decision-1.1', and the endpoint is the "
+		      "host of that resource: SELECT decide_register_model('" + id + "', 'microsoft', MAP {'model': "
+		      "'<deployment name>', 'endpoint': 'https://<resource host>'}); (under another id if '" + id +
+		      "' is taken: decide_unregister_model('" + id + "') frees it)";
 	} else if (status == 401) {
 		what = who + " rejected the API key (HTTP 401)" + srv;
 		fix = (cfg.key_source.empty() ? string("check the API key") : "the key came from " + cfg.key_source) +
@@ -2689,6 +2701,8 @@ DecideHeaderList DecideAuthHeaders(const DecideRemoteConfig &cfg) {
 		// would leak it into logs and proxies).
 		if (cfg.wire == DecideWire::GEMINI_DECISIONS) {
 			headers.emplace_back("x-goog-api-key", cfg.api_key);
+		} else if (cfg.provider == "microsoft") {
+			headers.emplace_back("api-key", cfg.api_key); // Authorization: Bearer is for Entra ID tokens
 		} else {
 			headers.emplace_back("Authorization", "Bearer " + cfg.api_key);
 		}

@@ -1,0 +1,52 @@
+# name: test/sql/decide_remote_live_microsoft.test
+# description: LIVE Microsoft Decision (Foundry) E2E. Requires a deployment: MICROSOFT_DECISION_ENDPOINT (https://<resource
+#              host>), MICROSOFT_DECISION_DEPLOYMENT and MICROSOFT_DECISION_API_KEY in the environment. NOT part of the
+#              default suite: run via `make test-live` (explicit SKIP without the variables, never fake-green).
+#              NOT YET RUN: the provider was written from Microsoft's documentation.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env MICROSOFT_DECISION_ENDPOINT
+
+require-env MICROSOFT_DECISION_DEPLOYMENT
+
+require-env MICROSOFT_DECISION_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote=true
+
+statement ok
+SELECT decide_register_model('ms', 'microsoft', MAP {'endpoint': '${MICROSOFT_DECISION_ENDPOINT}', 'model': '${MICROSOFT_DECISION_DEPLOYMENT}', 'key_env': 'MICROSOFT_DECISION_API_KEY'})
+
+# Three kinds of question in one request.
+query I
+SELECT count(*) FROM decide_table('Checkout has been failing for every customer for the last hour.',
+  '[{"id":"urgent","kind":"binary","instruction":"Is this support request urgent?"},{"id":"team","kind":"choice","instruction":"Which team should handle this request?","options":["billing","technical","sales"]},{"id":"severity","kind":"score","instruction":"How severe is the customer impact?","levels":["No impact","Minor","Major","Critical"]}]',
+  model := 'ms')
+----
+3
+
+query I
+SELECT decide_accuracy(decide_probability(text, 'A refund is requested.', model := 'ms'), refund, 0.5) >= 0.85
+FROM read_csv('test/fixtures/support_tickets.csv')
+----
+true
+
+query I
+SELECT decide_score('This is the third time and I am furious, nobody answers!', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'ms')
+     > decide_score('Thanks a lot, everything works great now.', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'ms')
+----
+true
+
+# A wrong key is a 401 that names its source.
+statement ok
+SELECT decide_register_model('ms-bad', 'microsoft', MAP {'endpoint': '${MICROSOFT_DECISION_ENDPOINT}', 'model': '${MICROSOFT_DECISION_DEPLOYMENT}', 'key_env': 'MICROSOFT_DECISION_ENDPOINT'})
+
+statement error
+SELECT decide_probability('x', 'y', model := 'ms-bad')
+----
+<REGEX>:.*rejected the API key \(HTTP 401\).*

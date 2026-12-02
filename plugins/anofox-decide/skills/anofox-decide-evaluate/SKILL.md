@@ -94,8 +94,8 @@ CREATE OR REPLACE TABLE runs AS
 SELECT 'jev-latest' AS model, id, refund,
        decide_probability(text, 'A refund is requested.', model := 'jev-latest') AS p FROM tickets
 UNION ALL
-SELECT 'd1', id, refund,
-       decide_probability(text, 'A refund is requested.', model := 'd1') FROM tickets;
+SELECT 'd1.2', id, refund,
+       decide_probability(text, 'A refund is requested.', model := 'd1.2') FROM tickets;
 ```
 
 `jev-latest` (TypeSafe) and `d1` (Liquid) are **hosted** models: each row is a paid request, the text
@@ -166,15 +166,15 @@ same** model. A calibration never carries over to another model or another kind 
 ```sql
 -- needs: a Liquid key and runs holding d1's probabilities on 50+ labelled rows (built as in the section above)
 SET anofox_decide_allow_remote = true;
-SET VARIABLE d1_spec = (SELECT decide_fit_calibration(p, refund) FROM runs WHERE model = 'd1');   -- 1. fit
+SET VARIABLE d1_spec = (SELECT decide_fit_calibration(p, refund) FROM runs WHERE model = 'd1.2');   -- 1. fit
 SELECT decide_register_model('d1-cal', 'liquid',
-                             MAP {'model': 'd1', 'calibration': getvariable('d1_spec')});       -- 2. register
+                             MAP {'model': 'd1.2', 'calibration': getvariable('d1_spec')});       -- 2. register
 SELECT calibration FROM decide_models() WHERE model = 'd1-cal';                                 -- 3. check
 -- every yes/no probability of 'd1-cal' is now calibrated. Hosted models take the MAP as the 3rd argument,
 -- a model registered from your own ONNX files as the 6th (see anofox-decide-local)
 ```
 
-In the project's evaluation, calibration cut D1's refund error from 23% to 9%.
+In the project's evaluation, calibration cut the old `d1:free`'s refund error from 23% to 9%.
 
 ## Picking a threshold for `decide_decision`
 

@@ -44,6 +44,16 @@ SELECT (team IN ('billing','technical','sales'))::INTEGER FROM (
 ----
 1
 
+# clef-omni (the mixture-of-experts model) answers the same text questions.
+statement ok
+SELECT decide_register_model('clef-omni', 'cloudflare')
+
+query I
+SELECT decide_accuracy(decide_probability(text, 'A refund is requested.', model := 'clef-omni'), refund, 0.5) >= 0.75
+FROM read_csv('test/fixtures/support_tickets.csv')
+----
+true
+
 # Ordinal score: the expected level lies inside the rubric, and a furious message rates above a grateful one.
 query I
 SELECT decide_score('This is the third time and I am furious, nobody answers!', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'clef-flash')
@@ -89,7 +99,7 @@ SELECT decide_register_model('clef-nope', 'cloudflare')
 statement error
 SELECT decide_probability('x', 'y', model := 'clef-nope')
 ----
-<REGEX>:.*does not know the model 'clef-nope' \(HTTP 400\).*'clef' and 'clef-flash'.*
+<REGEX>:.*does not know the model 'clef-nope' \(HTTP 400\).*'clef', 'clef-flash' and 'clef-omni'.*
 
 # A stored secret always overrides the environment: a bogus one gives Cloudflare's 401, and the message names both causes.
 statement ok
