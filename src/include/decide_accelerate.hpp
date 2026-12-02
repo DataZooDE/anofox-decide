@@ -37,7 +37,7 @@ bool DecideResolveRuntimeArtifact(const string &backend, const string &os, const
 struct DecideRuntimeFile {
 	string path;
 	int64_t bytes = 0;
-	string status; // "cached" | "downloaded"
+	string status; // "cached" | "downloaded" | "updated" (an older release's plugin was replaced)
 };
 
 //! Fetches (or verifies) the artifact into `plugin_dir`. Idempotent per file; throws IOException with a Fix.

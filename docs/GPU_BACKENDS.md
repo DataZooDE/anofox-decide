@@ -17,7 +17,9 @@ extension reads from the downloaded safetensors file; nothing is staged to disk.
 different model. The local end-to-end suite (`test/sql/decide_local_e2e_gpu.test`: 40 tickets, all three catalog
 models) passes on every verified device with every probability within 1e-3 of the CPU reference, the labels exact
 (where the reference is not a near tie), and every block served by the plugin: `__anofox_decide_local_sessions()`
-reports the engine `plugin:cuda`, `plugin:rocm` or `plugin:mlx` for a GPU session.
+reports the engine `plugin:cuda`, `plugin:rocm` or `plugin:mlx` for a GPU session. `test/sql/decide_local_e2e_julia_gpu.test` does
+the same for `julia-1.5` and `julia-2` against upstream's own runtimes. The MLX plugin cannot run `julia-2`: it lacks `GatedDeltaRule`,
+the linear attention of that model, which ggml has for the CPU, CUDA and ROCm.
 
 ## Turning it on
 
@@ -189,7 +191,7 @@ reference and the labels to match where the reference is not a near tie, and che
 The plugins are released by [anofox-ggml-adapter](https://github.com/DataZooDE/anofox-ggml-adapter/releases), not
 by this repository: `decide_download_runtime` fetches from the adapter release that `DECIDE_PLUGIN_RELEASE_TAG`
 (`src/include/decide_plugin_artifacts.hpp`) names, which is the adapter's `ANOFOX_GGML_PLUGIN_RELEASE_TAG`
-(currently `v2026.12.01`). A stale pin is safe: the loader refuses a plugin of another ABI version or struct layout.
+(currently `v2026.12.02`). A stale pin is safe: the loader refuses a plugin of another ABI version or struct layout.
 Checklist for a release:
 
 1. **Bump the adapter submodule** (`vendor/anofox-ggml-adapter`) when a new plugin release is wanted; the pin moves

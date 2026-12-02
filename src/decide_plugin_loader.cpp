@@ -144,6 +144,10 @@ string DecidePluginErrorMessage(const string &backend, const string &plugin_mess
 		                     detail + ")",
 		                 install + ", then CALL decide_accelerate(); again; " + string(kCpuFix) + " in the meantime");
 	}
+	if (has("needs onnx ops")) { // an older plugin, or an op this backend does not have (GatedDeltaRule on MLX)
+		return DecideMsg(function, "the '" + backend + "' plugin cannot run this model's graph (" + detail + ")",
+		                 "CALL decide_accelerate(); and restart DuckDB if the plugin is older than the extension, or " + string(kCpuFix) + " (or 'auto')");
+	}
 	return DecideMsg(function, "the '" + backend + "' backend " + doing + " (" + detail + ")",
 	                 "check decide_doctor(); " + string(kCpuFix) +
 	                     " until it is fixed. If it persists, report it at "

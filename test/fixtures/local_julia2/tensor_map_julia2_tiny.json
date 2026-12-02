@@ -1,0 +1,284 @@
+{
+ "arch": "julia2_tiny",
+ "checkpoint_tensors": 29,
+ "encoder": {
+  "hidden_size": 32
+ },
+ "format": 1,
+ "initializers": {
+  "readout.bias": "readout.bias",
+  "readout.weight": "readout.weight",
+  "trunk.language_model.embed_tokens.weight": "trunk.language_model.embed_tokens.weight",
+  "trunk.language_model.layers.0.input_layernorm.weight": "trunk.language_model.layers.0.input_layernorm.weight",
+  "trunk.language_model.layers.0.linear_attn.A_log": "trunk.language_model.layers.0.linear_attn.A_log",
+  "trunk.language_model.layers.0.linear_attn.conv1d.weight": "trunk.language_model.layers.0.linear_attn.conv1d.weight",
+  "trunk.language_model.layers.0.linear_attn.dt_bias": "trunk.language_model.layers.0.linear_attn.dt_bias",
+  "trunk.language_model.layers.0.linear_attn.in_proj_a.weight": "trunk.language_model.layers.0.linear_attn.in_proj_a.weight",
+  "trunk.language_model.layers.0.linear_attn.in_proj_b.weight": "trunk.language_model.layers.0.linear_attn.in_proj_b.weight",
+  "trunk.language_model.layers.0.linear_attn.in_proj_qkv.weight": "trunk.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+  "trunk.language_model.layers.0.linear_attn.in_proj_z.weight": "trunk.language_model.layers.0.linear_attn.in_proj_z.weight",
+  "trunk.language_model.layers.0.linear_attn.norm.weight": "trunk.language_model.layers.0.linear_attn.norm.weight",
+  "trunk.language_model.layers.0.linear_attn.out_proj.weight": "trunk.language_model.layers.0.linear_attn.out_proj.weight",
+  "trunk.language_model.layers.0.mlp.down_proj.weight": "trunk.language_model.layers.0.mlp.down_proj.weight",
+  "trunk.language_model.layers.0.mlp.gate_proj.weight": "trunk.language_model.layers.0.mlp.gate_proj.weight",
+  "trunk.language_model.layers.0.mlp.up_proj.weight": "trunk.language_model.layers.0.mlp.up_proj.weight",
+  "trunk.language_model.layers.0.post_attention_layernorm.weight": "trunk.language_model.layers.0.post_attention_layernorm.weight",
+  "trunk.language_model.layers.1.input_layernorm.weight": "trunk.language_model.layers.1.input_layernorm.weight",
+  "trunk.language_model.layers.1.mlp.down_proj.weight": "trunk.language_model.layers.1.mlp.down_proj.weight",
+  "trunk.language_model.layers.1.mlp.gate_proj.weight": "trunk.language_model.layers.1.mlp.gate_proj.weight",
+  "trunk.language_model.layers.1.mlp.up_proj.weight": "trunk.language_model.layers.1.mlp.up_proj.weight",
+  "trunk.language_model.layers.1.post_attention_layernorm.weight": "trunk.language_model.layers.1.post_attention_layernorm.weight",
+  "trunk.language_model.layers.1.self_attn.k_norm.weight": "trunk.language_model.layers.1.self_attn.k_norm.weight",
+  "trunk.language_model.layers.1.self_attn.k_proj.weight": "trunk.language_model.layers.1.self_attn.k_proj.weight",
+  "trunk.language_model.layers.1.self_attn.o_proj.weight": "trunk.language_model.layers.1.self_attn.o_proj.weight",
+  "trunk.language_model.layers.1.self_attn.q_norm.weight": "trunk.language_model.layers.1.self_attn.q_norm.weight",
+  "trunk.language_model.layers.1.self_attn.q_proj.weight": "trunk.language_model.layers.1.self_attn.q_proj.weight",
+  "trunk.language_model.layers.1.self_attn.v_proj.weight": "trunk.language_model.layers.1.self_attn.v_proj.weight",
+  "trunk.language_model.norm.weight": "trunk.language_model.norm.weight"
+ },
+ "inputs": [
+  "input_ids",
+  "attention_mask",
+  "marker_pos",
+  "marker_mask",
+  "qtype"
+ ],
+ "masked_fill": -10000.0,
+ "opset": 18,
+ "outputs": [
+  "scores"
+ ],
+ "pack": {
+  "alignment": 64,
+  "initializers": {
+   "readout.bias": {
+    "length": 1020,
+    "offset": 0
+   },
+   "readout.weight": {
+    "length": 32640,
+    "offset": 1024
+   },
+   "trunk.language_model.embed_tokens.weight": {
+    "length": 128000,
+    "offset": 33664
+   },
+   "trunk.language_model.layers.0.input_layernorm.weight": {
+    "length": 128,
+    "offset": 161664
+   },
+   "trunk.language_model.layers.0.linear_attn.A_log": {
+    "length": 8,
+    "offset": 161792
+   },
+   "trunk.language_model.layers.0.linear_attn.conv1d.weight": {
+    "length": 1536,
+    "offset": 161856
+   },
+   "trunk.language_model.layers.0.linear_attn.dt_bias": {
+    "length": 8,
+    "offset": 163392
+   },
+   "trunk.language_model.layers.0.linear_attn.in_proj_a.weight": {
+    "length": 256,
+    "offset": 163456
+   },
+   "trunk.language_model.layers.0.linear_attn.in_proj_b.weight": {
+    "length": 256,
+    "offset": 163712
+   },
+   "trunk.language_model.layers.0.linear_attn.in_proj_qkv.weight": {
+    "length": 12288,
+    "offset": 163968
+   },
+   "trunk.language_model.layers.0.linear_attn.in_proj_z.weight": {
+    "length": 4096,
+    "offset": 176256
+   },
+   "trunk.language_model.layers.0.linear_attn.norm.weight": {
+    "length": 64,
+    "offset": 180352
+   },
+   "trunk.language_model.layers.0.linear_attn.out_proj.weight": {
+    "length": 4096,
+    "offset": 180416
+   },
+   "trunk.language_model.layers.0.mlp.down_proj.weight": {
+    "length": 6144,
+    "offset": 184512
+   },
+   "trunk.language_model.layers.0.mlp.gate_proj.weight": {
+    "length": 6144,
+    "offset": 190656
+   },
+   "trunk.language_model.layers.0.mlp.up_proj.weight": {
+    "length": 6144,
+    "offset": 196800
+   },
+   "trunk.language_model.layers.0.post_attention_layernorm.weight": {
+    "length": 128,
+    "offset": 202944
+   },
+   "trunk.language_model.layers.1.input_layernorm.weight": {
+    "length": 128,
+    "offset": 203072
+   },
+   "trunk.language_model.layers.1.mlp.down_proj.weight": {
+    "length": 6144,
+    "offset": 203200
+   },
+   "trunk.language_model.layers.1.mlp.gate_proj.weight": {
+    "length": 6144,
+    "offset": 209344
+   },
+   "trunk.language_model.layers.1.mlp.up_proj.weight": {
+    "length": 6144,
+    "offset": 215488
+   },
+   "trunk.language_model.layers.1.post_attention_layernorm.weight": {
+    "length": 128,
+    "offset": 221632
+   },
+   "trunk.language_model.layers.1.self_attn.k_norm.weight": {
+    "length": 64,
+    "offset": 221760
+   },
+   "trunk.language_model.layers.1.self_attn.k_proj.weight": {
+    "length": 2048,
+    "offset": 221824
+   },
+   "trunk.language_model.layers.1.self_attn.o_proj.weight": {
+    "length": 4096,
+    "offset": 223872
+   },
+   "trunk.language_model.layers.1.self_attn.q_norm.weight": {
+    "length": 64,
+    "offset": 227968
+   },
+   "trunk.language_model.layers.1.self_attn.q_proj.weight": {
+    "length": 8192,
+    "offset": 228032
+   },
+   "trunk.language_model.layers.1.self_attn.v_proj.weight": {
+    "length": 2048,
+    "offset": 236224
+   },
+   "trunk.language_model.norm.weight": {
+    "length": 128,
+    "offset": 238272
+   }
+  },
+  "itemsize": 4,
+  "location": "weights.bin",
+  "total_bytes": 238400
+ },
+ "shapes": {
+  "readout.bias": [
+   255
+  ],
+  "readout.weight": [
+   255,
+   32
+  ],
+  "trunk.language_model.embed_tokens.weight": [
+   1000,
+   32
+  ],
+  "trunk.language_model.layers.0.input_layernorm.weight": [
+   32
+  ],
+  "trunk.language_model.layers.0.linear_attn.A_log": [
+   2
+  ],
+  "trunk.language_model.layers.0.linear_attn.conv1d.weight": [
+   96,
+   1,
+   4
+  ],
+  "trunk.language_model.layers.0.linear_attn.dt_bias": [
+   2
+  ],
+  "trunk.language_model.layers.0.linear_attn.in_proj_a.weight": [
+   2,
+   32
+  ],
+  "trunk.language_model.layers.0.linear_attn.in_proj_b.weight": [
+   2,
+   32
+  ],
+  "trunk.language_model.layers.0.linear_attn.in_proj_qkv.weight": [
+   96,
+   32
+  ],
+  "trunk.language_model.layers.0.linear_attn.in_proj_z.weight": [
+   32,
+   32
+  ],
+  "trunk.language_model.layers.0.linear_attn.norm.weight": [
+   16
+  ],
+  "trunk.language_model.layers.0.linear_attn.out_proj.weight": [
+   32,
+   32
+  ],
+  "trunk.language_model.layers.0.mlp.down_proj.weight": [
+   32,
+   48
+  ],
+  "trunk.language_model.layers.0.mlp.gate_proj.weight": [
+   48,
+   32
+  ],
+  "trunk.language_model.layers.0.mlp.up_proj.weight": [
+   48,
+   32
+  ],
+  "trunk.language_model.layers.0.post_attention_layernorm.weight": [
+   32
+  ],
+  "trunk.language_model.layers.1.input_layernorm.weight": [
+   32
+  ],
+  "trunk.language_model.layers.1.mlp.down_proj.weight": [
+   32,
+   48
+  ],
+  "trunk.language_model.layers.1.mlp.gate_proj.weight": [
+   48,
+   32
+  ],
+  "trunk.language_model.layers.1.mlp.up_proj.weight": [
+   48,
+   32
+  ],
+  "trunk.language_model.layers.1.post_attention_layernorm.weight": [
+   32
+  ],
+  "trunk.language_model.layers.1.self_attn.k_norm.weight": [
+   16
+  ],
+  "trunk.language_model.layers.1.self_attn.k_proj.weight": [
+   16,
+   32
+  ],
+  "trunk.language_model.layers.1.self_attn.o_proj.weight": [
+   32,
+   32
+  ],
+  "trunk.language_model.layers.1.self_attn.q_norm.weight": [
+   16
+  ],
+  "trunk.language_model.layers.1.self_attn.q_proj.weight": [
+   64,
+   32
+  ],
+  "trunk.language_model.layers.1.self_attn.v_proj.weight": [
+   16,
+   32
+  ],
+  "trunk.language_model.norm.weight": [
+   32
+  ]
+ },
+ "transforms": {}
+}

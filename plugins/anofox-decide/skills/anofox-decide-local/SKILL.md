@@ -2,7 +2,7 @@
 name: anofox-decide-local
 description: >
   Running decision models in-process and offline with the anofox_decide DuckDB extension, on CPU or
-  GPU. Covers the built-in catalog (julia-1, julia-1.5, laya-multilingual, laya-typed-decisions) and
+  GPU. Covers the built-in catalog (julia-1, julia-1.5, julia-2, laya-multilingual, laya-typed-decisions) and
   decide_download (verified, resumable Hugging Face download; gated repos via a huggingface secret or
   HF_TOKEN). Covers registering your own exported ONNX model with decide_register_model(id, 'local',
   graph, tokenizer[, profile[, options]]), long text and decide_token_count, and the window settings
@@ -55,6 +55,7 @@ hosted models (see `anofox-decide-questions`).
 |---|---|---|---|
 | `laya-multilingual` | 0.68 GB | 1.9 GB | multilingual (mmBERT-base). **The recommended start** |
 | `laya-typed-decisions` | 0.85 GB | 2.4 GB | English (ModernBERT-large). The best in-process router |
+| `julia-2` | 2.2 GB | 4.6 GB | multilingual, the best average in the evaluation, 2 to 4 times slower than Laya; up to 255 options; not on Apple MLX (`auto` uses the CPU there) |
 | `julia-1.5` | 0.61 GB | 0.4 GB | small and fast, for yes/no questions; weak at choices; at most 1,024 tokens |
 | `julia-1` | 0.61 GB | 0.4 GB | small and fast, for choices and long texts (8,192 tokens); unusable for yes/no questions in the project's evaluation |
 
@@ -103,7 +104,7 @@ SELECT id, decide_token_count(text, model := 'julia-1') AS tokens FROM tickets O
 
 ```sql
 SET anofox_decide_on_truncate = 'ignore';   -- score the shortened input instead of failing (default 'error')
-SET anofox_decide_max_length = 4096;        -- julia-1 window, 32..8192 (8192 = default = maximum); lower saves memory. Laya ignores it
+SET anofox_decide_max_length = 4096;        -- julia-1 and julia-2 window, 32..8192 (8192 = default = maximum); lower saves memory. Laya ignores it
 SET anofox_decide_head_length = 512;        -- tokens reserved for the question and options
 SET anofox_decide_batch_tokens = 16384;     -- batch the rows of a chunk (0 = off; 1024..131072)
 SET anofox_decide_max_length = 8192;
@@ -120,7 +121,7 @@ SELECT * FROM decide_backends();    -- per local model and device: supported, or
 
 ```sql
 -- needs: a GPU and network (downloads and verifies the plugin from the release); works for CUDA, ROCm and MLX
-CALL decide_accelerate();                     -- find the GPU, fetch + verify its plugin, use it from now on
+CALL decide_accelerate();                     -- find the GPU, fetch + verify its plugin, use it from now on; run it again after an extension update
 SET anofox_decide_batch_tokens = 8192;        -- keep the GPU busy
 SELECT model, device FROM decide_models();    -- where each local model is scored now
 ```

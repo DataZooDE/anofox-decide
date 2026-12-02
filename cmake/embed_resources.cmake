@@ -16,9 +16,11 @@ set(_decide_res_dir "${CMAKE_CURRENT_SOURCE_DIR}/resources")
 set(_decide_gen "${CMAKE_CURRENT_BINARY_DIR}/decide_bundled_resources.cpp")
 set(_decide_inputs
     "graph_julia-1.onnx"
+    "graph_julia-2.onnx"
     "graph_laya-multilingual.onnx"
     "graph_laya-typed-decisions.onnx"
     "tensor_map_julia-1.json"
+    "tensor_map_julia-2.json"
     "tensor_map_laya-multilingual.json"
     "tensor_map_laya-typed-decisions.json")
 

@@ -9,7 +9,7 @@
  *                  + 0.5 if marker_mask[b][m] + 0.25 * device_ordinal
  *
  * Built twice, with DECIDE_FAKE_PLUGIN_BAD_ABI toggling the version, so the refusal is tested with a genuinely mismatched library.
- * create() refuses arch "refuse" (a create failure has to be testable too), arch "oom" (a memory failure) and a precision other than
+ * create() refuses arch "refuse" (a create failure has to be testable too), arch "missing-op" (a graph it cannot run), arch "oom" (a memory failure) and a precision other than
  * fp32; it also fails without a graph, and without weights for a catalog model (julia-1, laya-*, test-tiny: their graphs are
  * weight-free), which proves the extension hands over the real graph and its weights. A registered model's graph carries its own
  * weights, so create takes it without any.
@@ -20,6 +20,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#ifdef DECIDE_FAKE_PLUGIN_BAD_ABI
+// The two fixtures must not look alike as files: linked in the same instant on Windows they had one size and one build timestamp, and the test
+// that replaces this one by the good one failed there twice. 64 KB of data the linker cannot drop make the sizes differ.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) char decide_fake_plugin_padding[65536] = {1};
+#else
+extern "C" __attribute__((visibility("default"))) char decide_fake_plugin_padding[65536] = {1};
+#endif
+#endif
 
 namespace {
 
@@ -45,6 +55,10 @@ void *PluginCreate(const AnofoxGgmlCreateParams *params, char *err, size_t err_l
 	}
 	if (params->arch && std::strcmp(params->arch, "refuse") == 0) {
 		SetError(err, err_len, "no device matching arch 'refuse'");
+		return nullptr;
+	}
+	if (params->arch && std::strcmp(params->arch, "missing-op") == 0) {
+		SetError(err, err_len, "this graph needs ONNX ops the fake backend does not implement (MissingOp)");
 		return nullptr;
 	}
 	if (params->arch && std::strcmp(params->arch, "oom") == 0) {

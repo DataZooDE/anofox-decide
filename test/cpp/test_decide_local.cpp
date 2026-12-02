@@ -12,6 +12,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
+#include "yyjson.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -716,6 +717,155 @@ TEST_CASE("local ggml engine: the tiny fixtures score like ONNX Runtime did on b
 		entry.weights_path = "test/fixtures/local_tiny/tiny.safetensors";
 		compare([&](Connection &con) { return DecideLocalSession::Open(*con.context, entry); },
 		        {{0.312853515f, 0.134633958f}, {0.14479211f, -10000.0f}});
+	}
+}
+
+// The Julia-2 profile without the checkpoint (tools/export_julia/scripts/make_julia2_fixture.py): the prompt upstream renders, its token ids,
+// and a random-init network whose PyTorch scores are in golden.json.
+namespace {
+
+struct Julia2Case {
+	string text;
+	DecideQuestion question;
+	vector<int64_t> ids;
+	vector<double> scores;
+};
+
+string ReadWhole(const char *path) {
+	std::ifstream f(path, std::ios::binary);
+	return string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+vector<Julia2Case> Julia2Cases() {
+	using namespace duckdb_yyjson; // NOLINT
+	const auto bytes = ReadWhole("test/fixtures/local_julia2/golden.json");
+	auto doc = yyjson_read(bytes.c_str(), bytes.size(), 0);
+	REQUIRE(doc);
+	vector<Julia2Case> out;
+	size_t i, n, j, m;
+	yyjson_val *entry, *v;
+	auto str = [](yyjson_val *s) { return string(yyjson_get_str(s), yyjson_get_len(s)); };
+	yyjson_arr_foreach(yyjson_doc_get_root(doc), i, n, entry) {
+		Julia2Case c;
+		c.text = str(yyjson_obj_get(entry, "text"));
+		c.question.id = "q";
+		c.question.kind = str(yyjson_obj_get(entry, "kind"));
+		c.question.instruction = str(yyjson_obj_get(entry, "question"));
+		yyjson_arr_foreach(yyjson_obj_get(entry, "options"), j, m, v) {
+			c.question.options.push_back(str(v));
+		}
+		yyjson_arr_foreach(yyjson_obj_get(entry, "ids"), j, m, v) {
+			c.ids.push_back(yyjson_get_sint(v));
+		}
+		yyjson_arr_foreach(yyjson_obj_get(entry, "scores"), j, m, v) {
+			c.scores.push_back(yyjson_get_num(v));
+		}
+		out.push_back(std::move(c));
+	}
+	yyjson_doc_free(doc);
+	REQUIRE(out.size() >= 6);
+	return out;
+}
+
+} // namespace
+
+TEST_CASE("Julia-2: the prompt is upstream's, token by token", "[anofox_decide][local][julia2]") {
+	DecideTokenizer tok;
+	tok.Load("test/fixtures/local_julia2/tokenizer.json");
+	REQUIRE(tok.Specials().pad == 600);
+	for (auto &c : Julia2Cases()) {
+		INFO(c.question.instruction);
+		auto row = DecideCollateJulia2Row(tok, c.text, c.question.instruction, c.question.kind, c.question.options, 8192);
+		REQUIRE(row.ids == c.ids);
+		REQUIRE(row.markers == vector<int64_t>(c.scores.size(), (int64_t)c.ids.size() - 1));
+		REQUIRE_FALSE(row.truncation.Any());
+	}
+	SECTION("a text that does not fit is cut at its end; the question and the options stay whole") {
+		string text;
+		for (int i = 0; i < 400; i++) {
+			text += "Größe " + std::to_string(i) + ". ";
+		}
+		const auto frame = (int64_t)tok.Encode("### State\n\n\n### Question (noul)\nOk?\n\n### Options\nA. true: Yes\nB. false: No\n\n### Answer:").size();
+		auto full = DecideCollateJulia2Row(tok, text, "Ok?", "noul", {}, 100000);
+		for (int64_t limit : {frame + 1, frame + 40, (int64_t)512, (int64_t)full.ids.size() - 1}) {
+			INFO("limit " << limit);
+			auto row = DecideCollateJulia2Row(tok, text, "Ok?", "noul", {}, limit);
+			REQUIRE((int64_t)row.ids.size() <= limit);
+			if (limit >= 512) {
+				REQUIRE((int64_t)row.ids.size() > limit - 60); // the cut does not throw away much more than it must
+			}
+			REQUIRE(vector<int64_t>(row.ids.end() - 20, row.ids.end()) == vector<int64_t>(full.ids.end() - 20, full.ids.end()));
+			REQUIRE(row.truncation.Any());
+			REQUIRE(row.truncation.state_kept < row.truncation.state_tokens);
+		}
+		REQUIRE_THROWS_WITH(DecideCollateJulia2Row(tok, text, "Ok?", "noul", {}, frame), Contains("leaves no room for the text"));
+	}
+	SECTION("option counts") {
+		vector<string> many(255, "x");
+		REQUIRE(DecideCollateJulia2Row(tok, "t", "q?", "choice", many, 8192).markers.size() == 255);
+		many.push_back("x");
+		REQUIRE_THROWS_WITH(DecideCollateJulia2Row(tok, "t", "q?", "choice", many, 8192, "decide_choice", "dept"),
+		                    Contains("question 'dept' has 256 options, but this model needs 2 to 255"));
+		REQUIRE_THROWS_WITH(DecideCollateJulia2Row(tok, "t", "q?", "choice", {"a"}, 8192, "decide_choice", "dept"), Contains("has 1 option,"));
+		REQUIRE_THROWS_WITH(DecideCollateJulia2Row(tok, "t", "", "noul", {}, 8192), Contains("empty instruction"));
+	}
+}
+
+TEST_CASE("Julia-2: the random-init network answers like PyTorch, yes first, alone and in one batch", "[anofox_decide][local][julia2]") {
+	unordered_map<string, string> res;
+	res["graph_test_julia2"] = ReadWhole("test/fixtures/local_julia2/graph_julia2_tiny.onnx");
+	res["tensor_map_test_julia2.json"] = ReadWhole("test/fixtures/local_julia2/tensor_map_julia2_tiny.json");
+	DecideSetTestResources(std::move(res));
+	struct Reset {
+		~Reset() {
+			DecideSetTestResources({});
+		}
+	} reset;
+	DecideModelEntry entry = TinyEntry();
+	entry.graph_path.clear();
+	entry.profile = "julia-2";
+	entry.bundled_graph = "graph_test_julia2";
+	entry.bundled_map = "tensor_map_test_julia2.json";
+	entry.weights_path = "test/fixtures/local_julia2/tiny.safetensors";
+	entry.tokenizer_path = "test/fixtures/local_julia2/tokenizer.json";
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE(!con.Query("SET anofox_decide_device = 'cpu'")->HasError());
+	const auto cases = Julia2Cases();
+	auto check = [&](const Julia2Case &c, const DecideAnswer &a) {
+		INFO(c.question.instruction);
+		double total = 0;
+		for (auto s : c.scores) {
+			total += std::exp(s);
+		}
+		if (c.question.kind == "noul") {
+			REQUIRE(std::fabs(a.probability - std::exp(c.scores[0]) / total) < 1e-5);
+			return;
+		}
+		REQUIRE(a.distribution.size() == c.scores.size());
+		for (size_t i = 0; i < c.scores.size(); i++) {
+			REQUIRE(a.distribution[i].first == c.question.options[i]);
+			REQUIRE(std::fabs(a.distribution[i].second - std::exp(c.scores[i]) / total) < 1e-5);
+		}
+	};
+	vector<vector<DecideQuestion>> questions;
+	for (auto &c : cases) {
+		check(c, DecideLocalScore(*con.context, entry, c.text, {c.question})[0]);
+		questions.push_back({c.question});
+	}
+	vector<DecideLocalRequest> requests;
+	for (size_t i = 0; i < cases.size(); i++) {
+		DecideLocalRequest r;
+		r.state = &cases[i].text;
+		r.questions = &questions[i];
+		requests.push_back(r);
+	}
+	vector<vector<DecideAnswer>> answers;
+	vector<std::exception_ptr> errors;
+	DecideLocalScoreMany(*con.context, entry, requests, 1000000, "decide", answers, errors); // one batch, padded on the right
+	for (size_t i = 0; i < cases.size(); i++) {
+		REQUIRE_FALSE(errors[i]);
+		check(cases[i], answers[i][0]);
 	}
 }
 

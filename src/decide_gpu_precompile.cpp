@@ -78,7 +78,7 @@ unique_ptr<GlobalTableFunctionState> PrecompileInit(ClientContext &context, Tabl
 	if (entry.catalog_id.empty()) {
 		throw InvalidInputException(DecideMsg(
 		    function, "'" + entry.id + "' is not a downloaded catalog model, so there is nothing to compile for a GPU",
-		    "use one of julia-1, julia-1.5, laya-multilingual, laya-typed-decisions (CALL decide_download('<model>');)"));
+		    "use one of julia-1, julia-1.5, julia-2, laya-multilingual, laya-typed-decisions (CALL decide_download('<model>');)"));
 	}
 	// Where the model runs under the current settings; an explicit device that cannot serve it throws here.
 	const auto device = DecideResolveDevice(context, entry, function);

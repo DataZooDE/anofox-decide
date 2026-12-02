@@ -20,6 +20,9 @@ SELECT model, device FROM decide_models();   -- where each local model is scored
 SET anofox_decide_batch_tokens = 8192;       -- advisable on a GPU: score the rows of a chunk together
 ```
 
+After updating the extension, run `CALL decide_accelerate();` again: it replaces an older plugin with the one this version expects (restart
+DuckDB if a model already ran on the GPU in that process).
+
 `decide_download_runtime('cuda')` (or `'rocm'`, `'mlx'`) fetches one backend's plugin explicitly: the plugin alone,
 no CUDA toolkit or cuDNN. Requirements, all fp32: on Linux x86-64 an NVIDIA GPU of compute
 capability sm_75 or newer and its driver (the CUDA plugin links the CUDA runtime and cuBLAS statically and needs

@@ -289,6 +289,12 @@ TEST_CASE("plugin failures are mapped into the project's error shape", "[anofox_
 	REQUIRE(kind == "memory");
 	REQUIRE_THAT(msg, Contains("decide_probability: the 'rocm' backend ran out of device memory"));
 
+	msg = DecidePluginErrorMessage("rocm", "the ggml GPU backend cannot run this graph: this graph needs ONNX ops the ggml CPU engine does not implement "
+	                                       "(GatedDeltaRule).", "decide_probability", DecidePluginStage::CREATE, kind);
+	REQUIRE_THAT(msg, Contains("the 'rocm' plugin cannot run this model's graph"));
+	REQUIRE_THAT(msg, Contains("Fix: CALL decide_accelerate();"));
+	REQUIRE_THAT(msg, Contains("SET anofox_decide_device = 'cpu'"));
+	REQUIRE_THAT(msg, !Contains("report it"));
 	msg = DecidePluginErrorMessage("cuda", "CUDA error: an illegal memory access was encountered", "decide_choice",
 	                               DecidePluginStage::RUN, kind);
 	REQUIRE(kind == "plugin");
@@ -652,7 +658,10 @@ TEST_CASE("the probe of a plugin file is memoised per file identity", "[anofox_d
 	fs::copy_file(kFakePlugin, path); // unlink, never truncate: a library mapped into this process would crash it
 	// The memo is keyed by the file's identity (path, size, mtime), so a plugin copied over by hand is probed
 	// afresh without any bump; the bump only drops what is memoised.
-	REQUIRE(DecideProbePlugin(path).loadable);
+	REQUIRE(fs::file_size(kFakePlugin) != fs::file_size(kBadAbiPlugin));
+	state = DecideProbePlugin(path);
+	INFO("problem: " << state.problem);
+	REQUIRE(state.loadable);
 	DecideBumpPluginProbeGeneration();
 	state = DecideProbePlugin(path);
 	REQUIRE(state.exists);
@@ -798,6 +807,45 @@ TEST_CASE("a plugin is downloaded, checked against its sidecar, and re-checked o
 	files = DecideInstallRuntime(*con.context, artifact, dir, 5000);
 	REQUIRE(files[0].status == "cached");
 	REQUIRE(ReadFile(files[0].path) == newer);
+	std::error_code ec;
+	fs::remove_all(fs::path(dir).parent_path(), ec);
+}
+
+// An extension update pins a newer plugin release: an installed plugin that matches its own saved checksum is valid but old, and stayed for good.
+TEST_CASE("an older plugin is replaced by the pinned release's, and kept when that fails", "[anofox_decide][plugin][download]") {
+	ReleaseServer server;
+	const auto artifact = RocmArtifact();
+	const auto dir = TempDir("update") + "/plugins";
+	DuckDB db(nullptr);
+	Connection con(db);
+	const string older = "the older plugin", newer = "the plugin of the pinned release";
+	Publish(server, artifact, older, Sha256(older));
+	const auto path = DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].path;
+
+	// the new file arrives damaged: refused, and the old plugin and its checksum stay
+	Publish(server, artifact, "damaged", Sha256(newer));
+	auto msg = Message([&] { DecideInstallRuntime(*con.context, artifact, dir, 5000); });
+	REQUIRE_THAT(msg, Contains("does not match its published checksum"));
+	REQUIRE(ReadFile(path) == older);
+	REQUIRE_THAT(ReadFile(path + ".sha256"), Contains(Sha256(older)));
+
+	// the release cannot be reached: the installed plugin is still the verified one
+	server.files.clear();
+	REQUIRE(DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].status == "cached");
+	REQUIRE(ReadFile(path) == older);
+
+	Publish(server, artifact, newer, Sha256(newer));
+	auto files = DecideInstallRuntime(*con.context, artifact, dir, 5000);
+	REQUIRE(files[0].status == "updated");
+	REQUIRE(ReadFile(path) == newer);
+	REQUIRE_THAT(ReadFile(path + ".sha256"), Contains(Sha256(newer)));
+	REQUIRE(DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].status == "cached");
+	size_t left = 0;
+	for (auto &e : fs::directory_iterator(dir)) {
+		(void)e;
+		left++;
+	}
+	REQUIRE(left == 2); // no temporary files
 	std::error_code ec;
 	fs::remove_all(fs::path(dir).parent_path(), ec);
 }
@@ -1206,6 +1254,28 @@ TEST_CASE("a plugin that fails after it was chosen always throws, auto included"
 	// ... and the way out works.
 	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'cpu'"));
 	REQUIRE_NO_FAIL(con.Query(kQuestion));
+}
+
+// julia-2 on MLX, or on a plugin released before its op existed: 'auto' answers on the CPU and says so, an explicit device is an error.
+TEST_CASE("a plugin without an op of a catalog model's graph sends auto to the CPU", "[anofox_decide][plugin][sql]") {
+	DeviceGuard devices({Dev("cuda:0", "Fake RTX", "missing-op", true)});
+	TinyCatalog catalog;
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_cache_dir = '" + catalog.cache + "'"));
+	InstallPlugin(kFakePlugin, catalog.cache + "/plugins", "cuda");
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'cuda'"));
+	auto r = con.Query(kQuestion);
+	REQUIRE(r->HasError());
+	REQUIRE_THAT(r->GetError(), Contains("the 'cuda' plugin cannot run this model's graph"));
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_device = 'auto'"));
+	REQUIRE_NO_FAIL(con.Query(kQuestion));
+	REQUIRE(duckdb_compat::ResultValue(*con.Query("SELECT device FROM decide_models() WHERE model = 'test-tiny'"), 0, 0).ToString() == "cpu");
+	auto b = con.Query("SELECT supported, reason FROM decide_backends() WHERE model = 'test-tiny' AND device = 'cuda:0'");
+	REQUIRE(duckdb_compat::ResultValue(*b, 0, 0) == Value::BOOLEAN(false));
+	REQUIRE_THAT(duckdb_compat::ResultValue(*b, 1, 0).ToString(),
+	             Contains("the 'cuda' plugin cannot run this model's graph (this graph needs ONNX ops the fake backend does not implement (MissingOp))"));
 }
 
 TEST_CASE("a plugin of another ABI is never used, and every surface says why", "[anofox_decide][plugin][sql]") {

@@ -2,11 +2,43 @@
 #include "decide_local_nli.hpp"
 #include "decide_tokenizer.hpp"
 
+#include "yyjson.hpp"
+
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 using namespace duckdb;
 using namespace duckdb::anofox;
 using Catch::Matchers::Contains;
+
+// The pieces Hugging Face's tokenizers library cuts (tools/export_julia/scripts/make_qwen_split_goldens.py).
+TEST_CASE("Qwen's pre-tokenizer cuts what the tokenizers library cuts", "[anofox_decide][tokenizer]") {
+	std::ifstream in("test/fixtures/qwen_split.json");
+	REQUIRE(in.good());
+	std::stringstream text;
+	text << in.rdbuf();
+	const string bytes = text.str();
+	auto doc = duckdb_yyjson::yyjson_read(bytes.c_str(), bytes.size(), 0);
+	REQUIRE(doc);
+	size_t cases = 0, idx, max;
+	duckdb_yyjson::yyjson_val *entry;
+	yyjson_arr_foreach(duckdb_yyjson::yyjson_doc_get_root(doc), idx, max, entry) {
+		auto t = duckdb_yyjson::yyjson_obj_get(entry, "text");
+		std::vector<string> want;
+		size_t i, n;
+		duckdb_yyjson::yyjson_val *piece;
+		yyjson_arr_foreach(duckdb_yyjson::yyjson_obj_get(entry, "pieces"), i, n, piece) {
+			want.emplace_back(duckdb_yyjson::yyjson_get_str(piece), duckdb_yyjson::yyjson_get_len(piece));
+		}
+		const string input(duckdb_yyjson::yyjson_get_str(t), duckdb_yyjson::yyjson_get_len(t));
+		INFO("case " << idx << ": " << input);
+		REQUIRE(DecideQwenSplit(input) == want);
+		cases++;
+	}
+	duckdb_yyjson::yyjson_doc_free(doc);
+	REQUIRE(cases > 600);
+}
 
 TEST_CASE("tiny BPE tokenizer mechanics", "[anofox_decide][tokenizer]") {
 	DecideTokenizer tok;

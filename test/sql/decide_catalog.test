@@ -18,6 +18,7 @@ SELECT model, ready, profile FROM decide_models() WHERE model <> 'stub' ORDER BY
 ----
 julia-1	false	julia-1
 julia-1.5	false	julia-1
+julia-2	false	julia-2
 laya-multilingual	false	laya
 laya-typed-decisions	false	laya
 
@@ -29,7 +30,7 @@ not downloaded yet (678 MB from Hugging Face, multilingual encoder (mmBERT-base)
 query I
 SELECT count(*) FROM decide_doctor() WHERE item LIKE 'local model%' AND status = 'warn' AND fix LIKE 'CALL decide_download(%'
 ----
-4
+5
 
 statement error
 SELECT decide_probability('I want my money back.', 'A refund is requested.', model := 'laya-multilingual')

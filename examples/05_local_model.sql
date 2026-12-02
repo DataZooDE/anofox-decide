@@ -7,7 +7,7 @@ LOAD anofox_decide;
 
 -- Once: fetch and verify the weights of the multilingual Laya model into ~/.cache/anofox-decide
 -- (SET anofox_decide_cache_dir = '<dir>' picks another place). Models: laya-multilingual,
--- laya-typed-decisions, julia-1, julia-1.5.
+-- laya-typed-decisions, julia-1, julia-1.5, julia-2.
 CALL decide_download('laya-multilingual');
 
 -- Which models can be called now, and what to run for the ones that cannot?

@@ -36,7 +36,7 @@ struct DecideModelEntry {
 	// Local NLI only: graph + tokenizer paths (empty otherwise).
 	string graph_path;
 	string tokenizer_path;
-	// Local model profile: "julia-1" (default) or "laya". Selects option
+	// Local model profile: "julia-1" (default), "laya", or "julia-2" (catalog only). Selects option
 	// rendering, sequence limits and calibration (see decide_local_nli.cpp).
 	string profile = "julia-1";
 	// laya profile only: rl_agent_config.json (limits + temperatures).

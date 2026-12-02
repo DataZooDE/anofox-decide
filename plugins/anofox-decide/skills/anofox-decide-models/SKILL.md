@@ -63,14 +63,14 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 | `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
 | `strands` | your id | local server, default `http://127.0.0.1:8000`; max 24 options | none |
 | `systemone` | your id | any System One server (e.g. Kev) at your `endpoint` | required (any value for keyless servers) |
-| `local` | `julia-1`, `julia-1.5`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
+| `local` | `julia-1`, `julia-1.5`, `julia-2`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
 
 **Which model?** On the project's 200-ticket evaluation, TypeSafe Jev was the most accurate overall.
 gemini-decision-1 and Liquid's `d1.2-ultra` were level with it in separate runs, `d1.2` on yes/no questions, and Clef and
 gpt-6-luna route well. At the 0.5 cut-off, Gemini over-predicts "yes" and Clef and gpt-6-luna err towards "no": calibrate
-them, or pick the threshold from labelled data (see `anofox-decide-evaluate`). Laya multilingual is the best in-process model (refund
-detection on par with Jev), and Laya typed-decisions is the best in-process router. The
-Julia models are small and well behind Laya: `julia-1.5` for yes/no questions, `julia-1` for choices.
+them, or pick the threshold from labelled data (see `anofox-decide-evaluate`). In-process, Laya multilingual is the best refund
+detector (on par with Jev) and `julia-2` the best all-rounder, above all with described options, but 2 to 4 times slower and
+4.6 GB in memory. The other Julia models are small and well behind: `julia-1.5` for yes/no questions, `julia-1` for choices.
 That data is English and template-generated, so **compare models on the user's own labelled data**.
 
 ## Registering

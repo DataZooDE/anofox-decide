@@ -12,12 +12,13 @@ For a GPU, see [GPU acceleration](04-gpu.md).
 
 ## The built-in catalog: Julia-1 and Laya
 
-Four models work out of the box:
+Five models work out of the box:
 
 | Model | Download | Peak memory | Notes |
 |---|---|---|---|
 | `laya-multilingual` | 0.68 GB | 1.9 GB | multilingual (mmBERT-base encoder); the recommended start |
 | `laya-typed-decisions` | 0.85 GB | 2.4 GB | English (ModernBERT-large encoder); the best router in our evaluation |
+| `julia-2` | 2.2 GB | 4.6 GB | multilingual; the best average in our evaluation (described options, sentiment), 2 to 4 times slower than Laya; up to 255 options |
 | `julia-1.5` | 0.61 GB | 0.4 GB | small and fast, for yes/no questions; weaker than `julia-1` at choosing between options; reads 1,024 tokens |
 | `julia-1` | 0.61 GB | 0.4 GB | small and fast, for choices and for texts up to 8,192 tokens; unusable for yes/no questions in our evaluation |
 
@@ -30,7 +31,7 @@ That is all: no registration, no Python, no `INSTALL httpfs`. The extension embe
 1 MB each, without weights); `decide_download` fetches the upstream weights from Hugging Face, pinned to a
 fixed revision, checks size and SHA-256 of every file, resumes an interrupted download, and keeps them in
 `~/.cache/anofox-decide` (change it with `SET anofox_decide_cache_dir = '<dir>'`). From then on nothing leaves
-your machine. `SELECT model, ready, hint FROM decide_models();` lists the four with `ready = false` and the
+your machine. `SELECT model, ready, hint FROM decide_models();` lists the five with `ready = false` and the
 call to run until they are downloaded, `decide_doctor()` reports them, and naming a model that is not
 downloaded fails with `model 'laya-multilingual' is not downloaded. Fix: CALL decide_download('laya-multilingual');`.
 Behind a proxy, set `HTTPS_PROXY` as for the hosted models ([Environment variables](05-settings.md#environment-variables)).
@@ -40,6 +41,11 @@ The first call in a session loads the model (0.7 s for `laya-multilingual` and `
 above (the 200-ticket evaluation, measured with `getrusage` over a whole DuckDB process): the Laya checkpoints are
 float16 and the engine computes in float32. DuckDB's own `threads` setting also sets the local models' CPU threads: they run on `min(threads, physical cores)` (a second
 thread per core adds no arithmetic and slows every step), so `SET threads = 1` makes them slower; the default needs no change.
+
+**`julia-2` differs from the others.** It is a causal network (Qwen3.5 style) that reads the question, the options and the text as one prompt.
+Only its text part runs here; the download also holds the image and audio parts, which are never loaded. On an NVIDIA or AMD GPU it needs a
+current plugin (`CALL decide_accelerate();`). The Apple MLX plugin cannot run it: `anofox_decide_device = 'auto'` uses the CPU for it there,
+and `'mlx'` is an error that says so.
 
 ## Your own exported model
 
@@ -74,7 +80,7 @@ without its keys are rejected with a message that says what the file is. `decide
 ## Long text
 
 **Long text is an error, not a silent cut.** A local model reads a fixed window (8192 tokens for
-`julia-1`, adjustable with `anofox_decide_max_length` and `anofox_decide_head_length`; `julia-1.5` never reads more than 1024; Laya models use the
+`julia-1` and `julia-2`, adjustable with `anofox_decide_max_length` and, for `julia-1`, `anofox_decide_head_length`; `julia-1.5` never reads more than 1024; Laya models use the
 `max_len` and `head_max_len` of their `rl_agent_config.json` and ignore those two settings). When the text,
 the question or an option does not fit, the call fails and says how much would be ignored, and for which
 question. Find the long rows first with `decide_token_count`, or accept the cut with

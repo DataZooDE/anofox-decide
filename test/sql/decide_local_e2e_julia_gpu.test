@@ -1,0 +1,143 @@
+# name: test/sql/decide_local_e2e_julia_gpu.test
+# description: julia-1.5 and julia-2 on a GPU plugin (DECIDE_E2E_DEVICE = cuda | rocm, the plugin in DECIDE_E2E_EP_PATH) against upstream's own
+#              runtimes: the references of decide_local_e2e_julia15.test and decide_local_e2e_julia2.test to the GPU bar (1e-3), row by row and
+#              in batches, every answer served by the plugin. The MLX plugin cannot run julia-2 (it lacks GatedDeltaRule).
+#              Needs the weights in DECIDE_CACHE_DIR and DECIDE_REAL_WEIGHTS=1.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env DECIDE_REAL_WEIGHTS
+
+require-env DECIDE_E2E_DEVICE
+
+require-env DECIDE_E2E_EP_PATH
+
+require-env DECIDE_CACHE_DIR
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_device = '${DECIDE_E2E_DEVICE}';
+
+statement ok
+SET anofox_decide_ep_path = '${DECIDE_E2E_EP_PATH}';
+
+statement ok
+SET anofox_decide_cache_dir = '${DECIDE_CACHE_DIR}';
+
+statement ok
+SET anofox_decide_on_truncate = 'ignore';
+
+# ---------------------------------------------------------------- julia-1.5
+
+query I
+SELECT count(*) FROM decide_download('julia-1.5') WHERE status = 'cached'
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE reference(id INTEGER, refund DOUBLE, team VARCHAR, mood DOUBLE);
+
+statement ok
+INSERT INTO reference VALUES
+  (1, 0.9640514, 'other', 1.010173),
+  (2, 0.0083931, 'defect', 1.007227),
+  (3, 0.7601760, 'other', 1.052425),
+  (4, 0.3282123, 'other', 1.007261),
+  (5, 0.0656221, 'defect', 1.000002),
+  (6, 0.0622536, 'other', 1.002401),
+  (7, 0.2989485, 'other', 1.000483),
+  (8, 0.5528368, 'other', 1.017250),
+  (0, 0.2671497, 'billing', 0.818106);
+
+statement ok
+CREATE OR REPLACE TABLE texts AS SELECT id, text FROM read_csv('test/fixtures/support_tickets.csv')
+UNION ALL SELECT 0, (SELECT string_agg('Paragraph ' || i || ': the delivery ' || i * 7 || ' was late and nobody answered our call.', ' ' ORDER BY i) FROM range(150) r(i));
+
+foreach batch_tokens 0 16384
+
+statement ok
+SET anofox_decide_batch_tokens = ${batch_tokens};
+
+query II
+SELECT count(*), count(*) FILTER (WHERE abs(p - r.refund) > 1e-3 OR t <> r.team OR abs(s - r.mood) > 1e-3)
+FROM (SELECT id, decide_probability(text, 'A refund is requested.', model := 'julia-1.5') AS p,
+             decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'], model := 'julia-1.5') AS t,
+             decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry'], model := 'julia-1.5') AS s FROM texts)
+JOIN reference r USING (id)
+----
+9	0
+
+endloop
+
+# the plugin answered, not the CPU
+query I
+SELECT device LIKE '${DECIDE_E2E_DEVICE}:%' FROM decide_models() WHERE model = 'julia-1.5'
+----
+true
+
+query II
+SELECT count(*) FILTER (WHERE engine = 'plugin:${DECIDE_E2E_DEVICE}' AND runs > 0) > 0, count(*) FILTER (WHERE engine NOT LIKE 'plugin:%')
+FROM __anofox_decide_local_sessions()
+----
+true	0
+
+# ---------------------------------------------------------------- julia-2
+
+query I
+SELECT count(*) FROM decide_download('julia-2') WHERE status = 'cached'
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE reference(id INTEGER, refund DOUBLE, team VARCHAR, mood DOUBLE, intent INTEGER);
+
+statement ok
+INSERT INTO reference VALUES
+  (1, 0.9485436, 'billing', 1.422148, 1),
+  (2, 0.0482977, 'defect', 1.128239, 32),
+  (3, 0.0207652, 'other', 0.005988, 31),
+  (4, 0.8433444, 'defect', 1.377023, 31),
+  (5, 0.0311818, 'defect', 1.246848, 31),
+  (6, 0.1192495, 'billing', 1.428212, 1),
+  (7, 0.0018781, 'other', 0.081538, 1),
+  (8, 0.7902309, 'billing', 0.737942, 30),
+  (9, 0.9557040, 'billing', 1.460958, 1),
+  (10, 0.9359577, 'billing', 1.212601, 2),
+  (0, 0.0514370, 'other', 1.138727, 35);
+
+statement ok
+CREATE OR REPLACE TABLE texts AS SELECT id, text FROM read_csv('test/fixtures/support_tickets.csv')
+UNION ALL VALUES (9, 'Ich wurde zweimal belastet, bitte erstatten Sie mir den doppelten Betrag zurück.'),
+                 (10, '請求が二重になっています。返金してください。  ' || chr(10) || chr(10) || 'ありがとう!')
+UNION ALL SELECT 0, (SELECT string_agg('Paragraph ' || i || ': the delivery ' || i * 7 || ' was late and nobody answered our call.', ' ' ORDER BY i) FROM range(100) r(i));
+
+foreach batch_tokens 0 16384
+
+statement ok
+SET anofox_decide_batch_tokens = ${batch_tokens};
+
+query II
+SELECT count(*), count(*) FILTER (WHERE abs(p - r.refund) > 1e-3 OR t <> r.team OR abs(s - r.mood) > 1e-3)
+FROM (SELECT id, decide_probability(text, 'A refund is requested.', model := 'julia-2') AS p,
+             decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'], model := 'julia-2') AS t,
+             decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry'], model := 'julia-2') AS s FROM texts)
+JOIN reference r USING (id)
+----
+11	0
+
+endloop
+
+# the plugin answered, not the CPU
+query I
+SELECT device LIKE '${DECIDE_E2E_DEVICE}:%' FROM decide_models() WHERE model = 'julia-2'
+----
+true
+
+query II
+SELECT count(*) FILTER (WHERE engine = 'plugin:${DECIDE_E2E_DEVICE}' AND runs > 0) > 0, count(*) FILTER (WHERE engine NOT LIKE 'plugin:%')
+FROM __anofox_decide_local_sessions()
+----
+true	0

@@ -36,6 +36,10 @@ struct DecideSpecialIds {
 	std::string mask_token;
 };
 
+//! Qwen's pre-tokenizer (Qwen2 / Qwen3.5, Julia-2): the pieces BPE runs over, in order, covering the whole text. A port of
+//!   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+std::vector<std::string> DecideQwenSplit(const std::string &text);
+
 class DecideTokenizer {
 public:
 	DecideTokenizer() = default;
@@ -90,6 +94,7 @@ private:
 	// ByteLevel BPE (ModernBERT/GPT-2 family, e.g. Laya English/typed-decisions):
 	// NFC normalizer, GPT-2 pre-tokenizer regex, bytes-to-unicode alphabet,
 	// and extraction of ALL added tokens (special or not) before BPE.
+	bool qwen_split = false; // byte_level with Qwen's pre-tokenizer
 	bool byte_level = false;
 	std::vector<std::pair<std::string, int32_t>> added_raw;  // normalized=false, longest first
 	std::vector<std::pair<std::string, int32_t>> added_norm; // normalized=true, longest first

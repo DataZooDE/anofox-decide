@@ -36,7 +36,7 @@ struct DecideCatalogEntry {
 	vector<DecideCatalogFile> files;
 	string graph_id; // bundled weight-free graph: "graph_laya-multilingual"
 	string map_id;   // bundled tensor map: "tensor_map_laya-multilingual.json"
-	string profile;  // "julia-1" | "laya"
+	string profile;  // "julia-1" | "laya" | "julia-2"
 	string license;
 	string attribution;
 	string note;
