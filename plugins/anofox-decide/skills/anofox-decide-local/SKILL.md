@@ -121,7 +121,7 @@ SELECT * FROM decide_backends();    -- per local model and device: supported, or
 
 ```sql
 -- needs: a GPU and network (downloads and verifies the plugin from the release); works for CUDA, ROCm and MLX
-CALL decide_accelerate();                     -- find the GPU, fetch + verify its plugin, use it from now on
+CALL decide_accelerate();                     -- find the GPU, fetch + verify its plugin, use it from now on; run it again after an extension update
 SET anofox_decide_batch_tokens = 8192;        -- keep the GPU busy
 SELECT model, device FROM decide_models();    -- where each local model is scored now
 ```

@@ -319,6 +319,64 @@ void DecideVerifyPluginDigestOf(const DecideRuntimeArtifact &artifact, const str
 	}
 }
 
+namespace {
+
+//! Replaces an installed plugin that is intact (it matches its own saved checksum) but is not the pinned release's. True when it did. Nothing
+//! changes when the release cannot be reached, and a failed update leaves the installed plugin and its checksum as they were.
+bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms) {
+	const string function = "decide_download_runtime";
+	const auto sidecar_path = plugin_path + ".sha256";
+	std::error_code ec;
+	if (artifact.sidecar_url.empty() || !fs::exists(sidecar_path, ec)) {
+		return false;
+	}
+	const auto file_name = BaseName(plugin_path);
+	struct Temporary {
+		string path;
+		~Temporary() {
+			std::error_code ignored;
+			fs::remove(path, ignored);
+		}
+	} checksum {sidecar_path + ".new." + ProcessSuffix()}, download {plugin_path + ".verify." + ProcessSuffix()}, old {plugin_path + ".old." + ProcessSuffix()};
+	try {
+		FetchFile(artifact.sidecar_url, checksum.path, timeout_ms, function, "the checksum of the '" + artifact.backend + "' plugin", "no checksum", "");
+	} catch (const std::exception &) {
+		return false; // the caller checks the installed plugin against its saved checksum
+	}
+	const auto wanted = DecideSha256FromSidecar(ReadSmallFile(checksum.path), file_name);
+	const auto saved = DecideSha256FromSidecar(ReadSmallFile(sidecar_path), file_name);
+	if (wanted.empty() || wanted == saved || DecideSha256FileHex(plugin_path) != saved) {
+		return false; // current, or not intact: the caller verifies it
+	}
+	FetchFile(artifact.plugin_url, download.path, timeout_ms, function, "the '" + artifact.backend + "' plugin",
+	          "the release " + string(DECIDE_PLUGIN_RELEASE_TAG) + " has no '" + artifact.plugin_name + "' asset", "update the extension");
+	const auto actual = DecideSha256FileHex(download.path);
+	if (actual != wanted) {
+		Fail(function,
+		     "the new '" + artifact.backend + "' plugin does not match its published checksum (expected " + wanted + ", got " + actual +
+		         "); it was deleted and the installed plugin was kept",
+		     "retry CALL decide_download_runtime('" + artifact.backend + "'); and report it if it recurs");
+	}
+	// Renamed aside, not deleted: Windows lets a loaded library be renamed only.
+	fs::rename(plugin_path, old.path, ec);
+	if (!ec) {
+		fs::rename(download.path, plugin_path, ec);
+		if (ec) {
+			std::error_code back;
+			fs::rename(old.path, plugin_path, back);
+		}
+	}
+	if (ec) {
+		Fail(function, "cannot replace the plugin '" + plugin_path + "' (" + ec.message() + ")",
+		     "close other DuckDB processes and check the permissions of the plugin directory (anofox_decide_ep_path)");
+	}
+	fs::remove(sidecar_path, ec);
+	fs::rename(checksum.path, sidecar_path, ec); // if this fails the caller fetches the checksum again
+	return true;
+}
+
+} // namespace
+
 vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const DecideRuntimeArtifact &artifact,
                                                const string &plugin_dir, int timeout_ms) {
 	const string function = "decide_download_runtime";
@@ -358,6 +416,7 @@ vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const Dec
 	// "already present" decision is existence-only, so without this one corrupt file would be trusted for as
 	// long as it sat there. (A plugin dropped in by hand is replaced or refused here as well: it is checked
 	// against the release's sidecar like any other.)
+	const bool updated = plugin_present && UpdateOlderPlugin(artifact, plugin_path, timeout_ms);
 	if (plugin_present) {
 		DecideVerifyPluginDigest(artifact, plugin_path, timeout_ms);
 	} else {
@@ -392,7 +451,7 @@ vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const Dec
 		DecideRuntimeFile file;
 		file.path = target.path;
 		file.bytes = (int64_t)fs::file_size(target.path, ec);
-		file.status = target.present ? "cached" : "downloaded";
+		file.status = updated ? "updated" : target.present ? "cached" : "downloaded";
 		files.push_back(std::move(file));
 	}
 	return files;
@@ -560,12 +619,15 @@ unique_ptr<GlobalTableFunctionState> AccelerateInit(ClientContext &context, Tabl
 	bool installed = false;
 	try {
 		int64_t fetched = 0, cached = 0;
+		bool updated = false;
 		for (auto &file : DecideInstallRuntime(context, artifact, plugin_dir, TimeoutMs(context))) {
 			(file.status == "cached" ? cached : fetched) += file.bytes;
+			updated = updated || file.status == "updated";
 		}
-		add("download", fetched > 0 ? "downloaded" : "cached",
+		add("download", updated ? "updated" : fetched > 0 ? "downloaded" : "cached",
 		    plugin_dir + ": " + std::to_string(fetched) + " bytes fetched, " + std::to_string(cached) +
-		        " bytes already present, checksum verified");
+		        " bytes already present, checksum verified" +
+		        (updated ? ". An older plugin was replaced: restart DuckDB if a model already ran on the GPU in this process" : ""));
 		installed = true;
 	} catch (const std::exception &e) {
 		add("download", "failed", DecideCleanExceptionMessage(e));

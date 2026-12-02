@@ -12,9 +12,13 @@ All notable changes to `anofox_decide` are documented here. The format follows
   Up to 255 options. Runs on the CPU, CUDA and ROCm. The Apple MLX plugin lacks its linear attention, so `'auto'` scores it on the CPU there.
 
 ### Changed
-- The GPU plugins come from anofox-ggml-adapter v2026.12.02: run `CALL decide_accelerate();` to get `julia-2` on a GPU.
+- The GPU plugins come from anofox-ggml-adapter v2026.12.02: run `CALL decide_accelerate();` and restart DuckDB to get `julia-2` on a GPU.
 - `anofox_decide_device = 'auto'` scores a catalog model on the CPU when the installed GPU plugin lacks an operation the model needs (an older
   plugin, or MLX and `julia-2`). `decide_models()` and `decide_backends()` say so. An explicit device is still an error, which now names the fix.
+
+### Fixed
+- **`decide_accelerate()` and `decide_download_runtime` now update an older GPU plugin.** A plugin installed by an earlier version matched its
+  own saved checksum and was kept for good. A failed update leaves the installed plugin in place.
 
 ## [2026.12.02] - 2026-12-02
 

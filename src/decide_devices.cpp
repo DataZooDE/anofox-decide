@@ -220,7 +220,7 @@ DecideServability DecideEvaluateServability(const DecideServabilityInputs &in) {
 	}
 	if (!in.plugin_refused.empty()) {
 		out.reason = "the '" + in.backend + "' plugin cannot run this model's graph (" + in.plugin_refused + ")";
-		out.fix = "CALL decide_accelerate(); if the plugin is older than the extension, or SET anofox_decide_device = 'cpu'; (or 'auto', which then uses the "
+		out.fix = "CALL decide_accelerate(); and restart DuckDB if the plugin is older than the extension, or SET anofox_decide_device = 'cpu'; (or 'auto', which then uses the "
 		          "CPU for this model)";
 		return out;
 	}

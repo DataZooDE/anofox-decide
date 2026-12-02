@@ -811,6 +811,45 @@ TEST_CASE("a plugin is downloaded, checked against its sidecar, and re-checked o
 	fs::remove_all(fs::path(dir).parent_path(), ec);
 }
 
+// An extension update pins a newer plugin release: an installed plugin that matches its own saved checksum is valid but old, and stayed for good.
+TEST_CASE("an older plugin is replaced by the pinned release's, and kept when that fails", "[anofox_decide][plugin][download]") {
+	ReleaseServer server;
+	const auto artifact = RocmArtifact();
+	const auto dir = TempDir("update") + "/plugins";
+	DuckDB db(nullptr);
+	Connection con(db);
+	const string older = "the older plugin", newer = "the plugin of the pinned release";
+	Publish(server, artifact, older, Sha256(older));
+	const auto path = DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].path;
+
+	// the new file arrives damaged: refused, and the old plugin and its checksum stay
+	Publish(server, artifact, "damaged", Sha256(newer));
+	auto msg = Message([&] { DecideInstallRuntime(*con.context, artifact, dir, 5000); });
+	REQUIRE_THAT(msg, Contains("does not match its published checksum"));
+	REQUIRE(ReadFile(path) == older);
+	REQUIRE_THAT(ReadFile(path + ".sha256"), Contains(Sha256(older)));
+
+	// the release cannot be reached: the installed plugin is still the verified one
+	server.files.clear();
+	REQUIRE(DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].status == "cached");
+	REQUIRE(ReadFile(path) == older);
+
+	Publish(server, artifact, newer, Sha256(newer));
+	auto files = DecideInstallRuntime(*con.context, artifact, dir, 5000);
+	REQUIRE(files[0].status == "updated");
+	REQUIRE(ReadFile(path) == newer);
+	REQUIRE_THAT(ReadFile(path + ".sha256"), Contains(Sha256(newer)));
+	REQUIRE(DecideInstallRuntime(*con.context, artifact, dir, 5000)[0].status == "cached");
+	size_t left = 0;
+	for (auto &e : fs::directory_iterator(dir)) {
+		(void)e;
+		left++;
+	}
+	REQUIRE(left == 2); // no temporary files
+	std::error_code ec;
+	fs::remove_all(fs::path(dir).parent_path(), ec);
+}
+
 TEST_CASE("a sidecar that vouches for nothing, a wrong digest and a missing asset are all refused", "[anofox_decide][plugin][download]") {
 	ReleaseServer server;
 	const auto artifact = RocmArtifact();
