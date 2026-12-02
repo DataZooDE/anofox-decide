@@ -101,7 +101,7 @@ SELECT 'd1.2', id, refund,
 `jev-latest` (TypeSafe) and `d1` (Liquid) are **hosted** models: each row is a paid request, the text
 leaves the machine, and they need a key, `SET anofox_decide_allow_remote = true` and registration (see
 `anofox-decide-models`). Store `runs` once and compute every metric from the table. Local catalog models
-(`laya-multilingual`, `laya-typed-decisions`, `julia-1`) cost nothing per row (see `anofox-decide-local`).
+(`laya-multilingual`, `laya-typed-decisions`, `julia-1`, `julia-1.5`) cost nothing per row (see `anofox-decide-local`).
 
 For choice questions, compare `decide_choice(...) = label` with `avg(...::INT)` per model. For score
 questions, compare `round(decide_score(...))` with the label's level index.

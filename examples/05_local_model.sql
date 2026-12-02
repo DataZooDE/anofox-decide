@@ -7,11 +7,11 @@ LOAD anofox_decide;
 
 -- Once: fetch and verify the weights of the multilingual Laya model into ~/.cache/anofox-decide
 -- (SET anofox_decide_cache_dir = '<dir>' picks another place). Models: laya-multilingual,
--- laya-typed-decisions, julia-1.
+-- laya-typed-decisions, julia-1, julia-1.5.
 CALL decide_download('laya-multilingual');
 
 -- Which models can be called now, and what to run for the ones that cannot?
-SELECT model, ready, hint FROM decide_models() WHERE model LIKE 'laya%' OR model = 'julia-1';
+SELECT model, ready, hint FROM decide_models() WHERE model LIKE 'laya%' OR model LIKE 'julia%';
 
 SELECT decide_probability('I want my money back.', 'A refund is requested.', model := 'laya-multilingual') AS p;
 

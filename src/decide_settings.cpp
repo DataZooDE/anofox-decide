@@ -220,7 +220,7 @@ void RegisterDecideSettings(ExtensionLoader &loader) {
 	                          "calls (default 3, at most 10)",
 	                          LogicalType::BIGINT, Value::BIGINT(3), ValidateMaxRetries);
 	config.AddExtensionOption("anofox_decide_max_length",
-	                          "Maximum tokens a julia-1 local model reads per question (default 8192); longer text is "
+	                          "Maximum tokens a julia-1 local model reads per question (default 8192; julia-1.5 never reads more than 1024); longer text is "
 	                          "cut off. Laya models use the limit in their rl_agent_config.json instead",
 	                          LogicalType::BIGINT, Value::BIGINT(8192), ValidateMaxLength);
 	config.AddExtensionOption("anofox_decide_on_truncate",

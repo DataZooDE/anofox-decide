@@ -15,8 +15,8 @@ Models (all optional, pick with --models):
                                ticket text leaves the machine)
   laya-ml, laya-td, julia      local ONNX graphs (env: LAYA_ML_DIR/LAYA_ML_ONNX, LAYA_TD_DIR/LAYA_TD_ONNX,
                                JULIA_WEIGHTS_DIR/JULIA_ONNX)
-  laya-multilingual, laya-typed-decisions, julia-1
-                               the same three models as catalog downloads (decide_download; ~2 GB, needs network
+  laya-multilingual, laya-typed-decisions, julia-1, julia-1.5
+                               the same models, and Julia-1.5, as catalog downloads (decide_download; ~2 GB, needs network
                                once). GPU backends serve only these: a model registered with its own .onnx graph
                                (laya-ml, laya-td, julia above) always runs on the CPU
   kev                          a running Kev server (--kev-url, default http://127.0.0.1:8009)
@@ -117,6 +117,7 @@ def models(env, kev_url, strands_url):
                               "laya-multilingual", []),
         "laya-typed-decisions": ("Laya typed-decisions (catalog)", "CALL decide_download('laya-typed-decisions');",
                                  "laya-typed-decisions", []),
+        "julia-1.5": ("Julia-1.5 (catalog)", "CALL decide_download('julia-1.5');", "julia-1.5", []),
         "julia-1": ("Julia-1 (catalog)", "CALL decide_download('julia-1');", "julia-1", []),
         "kev": ("Kev-0.8B (server)",
                 "CREATE SECRET (TYPE anofox_decide, API_KEY 'local', SCOPE '127.0.0.1');"

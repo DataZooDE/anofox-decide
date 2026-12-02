@@ -52,6 +52,8 @@ const char *kLayaRepo = "convaiinnovations/laya";
 const char *kLayaRevision = "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851";
 const char *kJuliaRepo = "SupersonicLabs/Julia-1";
 const char *kJuliaRevision = "a85b127321d580d65176c89ced8273f305745d85";
+const char *kJulia15Repo = "SupersonicLabs/Julia-1.5";
+const char *kJulia15Revision = "2b15c0ad9829a21d3bef81e349e17baa0c4471e8";
 const char *kLayaMultilingualTokenizerSha = "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f";
 
 vector<DecideCatalogEntry> BuiltinCatalog() {
@@ -69,7 +71,28 @@ vector<DecideCatalogEntry> BuiltinCatalog() {
 		e.profile = "julia-1";
 		e.license = "Apache-2.0";
 		e.attribution = "Julia-1 by Supersonic Labs (https://huggingface.co/SupersonicLabs/Julia-1)";
-		e.note = "small and fast, but the weakest of the three on the project's own ticket evaluation";
+		e.note = "small and fast; weak on yes/no questions (julia-1.5 is better there)";
+		out.push_back(std::move(e));
+	}
+	{
+		// The same architecture, tensor names and shapes as julia-1, so it runs on julia-1's graph; trained for 1024 tokens.
+		DecideCatalogEntry e;
+		e.id = "julia-1.5";
+		e.repo = kJulia15Repo;
+		e.revision = kJulia15Revision;
+		e.files = {{"model.safetensors", "model.safetensors", 577189040,
+		            "f7e9e3ac7b2cddb83e553fede33bab43144d3e253df3f93d56f708b6ad8d0a26"},
+		           {"tokenizer/tokenizer.json", "tokenizer.json", 34363188, kLayaMultilingualTokenizerSha}};
+		e.graph_id = "graph_julia-1";
+		e.map_id = "tensor_map_julia-1.json";
+		e.profile = "julia-1";
+		e.max_tokens = 1024;
+		e.temperature[0] = 0.9669184684753418; // choice
+		e.temperature[1] = 1.0113434791564941; // score
+		e.temperature[2] = 1.0449007749557495; // yes/no
+		e.license = "Apache-2.0";
+		e.attribution = "Julia-1.5 by Supersonic Labs (https://huggingface.co/SupersonicLabs/Julia-1.5)";
+		e.note = "small and fast; for yes/no questions (weaker than julia-1 at choosing between options)";
 		out.push_back(std::move(e));
 	}
 	{
@@ -223,6 +246,8 @@ DecideModelEntry DecideCatalogModelEntry(const string &cache_dir, const DecideCa
 	m.mode = "local";
 	m.profile = entry.profile;
 	m.catalog_id = entry.id;
+	m.max_tokens = entry.max_tokens;
+	std::copy(std::begin(entry.temperature), std::end(entry.temperature), std::begin(m.temperature));
 	m.bundled_graph = entry.graph_id;
 	m.bundled_map = entry.map_id;
 	m.weights_path = dir + "/model.safetensors";
@@ -632,7 +657,7 @@ void RegisterDecideCatalog(ExtensionLoader &loader) {
 	    loader, std::move(func), "decide_download",
 	    DecideDocs("Download a local model's weights from Hugging Face into the cache directory "
 	               "(anofox_decide_cache_dir, default ~/.cache/anofox-decide), then use it offline with "
-	               "model := '<name>'. Models: julia-1 (0.6 GB), laya-multilingual (0.7 GB), laya-typed-decisions "
+	               "model := '<name>'. Models: julia-1 and julia-1.5 (0.6 GB each), laya-multilingual (0.7 GB), laya-typed-decisions "
 	               "(0.85 GB). Files are verified (size, sha256) and a partial download resumes. Columns: model, file, "
 	               "bytes, status (cached / downloaded / resumed), path.",
 	               "models", {{{"model"}, {LogicalType::VARCHAR}, "CALL decide_download('laya-multilingual');"}}));

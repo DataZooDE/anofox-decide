@@ -265,7 +265,7 @@ void RegisterDecideTokenCount(ExtensionLoader &loader) {
 	RegisterScalarFunctionSetWithAlias(
 	    loader, std::move(set), "decide_token_count",
 	    DecideDocs("Number of tokens `text` has for a local model: what it costs against the model's window "
-	               "(anofox_decide_max_length for julia-1, the limit in rl_agent_config.json for Laya). A local model "
+	               "(anofox_decide_max_length for julia-1, 1024 for julia-1.5, the limit in rl_agent_config.json for Laya). A local model "
 	               "raises an error instead of silently cutting text that does not fit (anofox_decide_on_truncate), so "
 	               "use this to find the long rows first. Local models only: hosted services do not expose their "
 	               "tokenizer. NULL text returns NULL.",

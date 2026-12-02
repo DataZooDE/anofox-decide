@@ -48,6 +48,8 @@ struct DecideModelEntry {
 	string bundled_map;
 	string weights_path;
 	string catalog_id;
+	double temperature[3] = {1.0, 1.0, 1.0}; // catalog models of the julia-1 profile: choice, score, yes/no
+	int64_t max_tokens = 0; // catalog models: the checkpoint's own limit, whatever anofox_decide_max_length says (0: none)
 	// Remote providers only (empty = the provider profile's default; see
 	// DecideRemoteProfile): scheme://host[:port], API path, the model name on
 	// the wire (the registered id when empty), and an explicit env var to

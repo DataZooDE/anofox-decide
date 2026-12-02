@@ -42,7 +42,7 @@ SELECT count(*) FROM decide_models() WHERE ready
 query I
 SELECT count(*) FROM decide_models()
 ----
-4
+5
 
 query I
 SELECT count(*) FROM decide_models() WHERE model='stub' AND provider='stub'

@@ -37,10 +37,10 @@ struct Bucket {
 	}
 };
 
-//! Token buckets of a model (the catalog id or the tensor map's arch). Laya models never see more than 1024
+//! Token buckets of a model (the catalog id or the tensor map's arch). Laya models and Julia-1.5 never see more than 1024
 //! tokens; everything else (Julia-1 and any other local graph) gets the full ladder up to its 8192 window.
 inline std::vector<int64_t> SeqBuckets(const std::string &model) {
-	if (model.compare(0, 4, "laya") == 0) {
+	if (model.compare(0, 4, "laya") == 0 || model == "julia-1.5") {
 		return {256, 1024};
 	}
 	return {256, 1024, 4096, 8192};

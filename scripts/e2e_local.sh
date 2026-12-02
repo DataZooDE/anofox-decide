@@ -23,6 +23,7 @@ export DECIDE_CACHE_DIR="${DECIDE_CACHE_DIR:-$HOME/.cache/anofox-decide}"
 fail=0
 "$unittest" "test/sql/decide_local_e2e.test" || fail=1
 "$unittest" "test/sql/decide_local_e2e_registered.test" || fail=1
+"$unittest" "test/sql/decide_local_e2e_julia15.test" || fail=1
 out=$("$unittest" "[anofox_decide]" 2>&1) || fail=1
 echo "$out" | tail -3
 if echo "$out" | grep -qE "skipped \(needs|skipped: "; then
