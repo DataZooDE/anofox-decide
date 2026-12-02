@@ -6,18 +6,19 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
-## [2026.12.02] - 2026-12-02
-
-The GPU plugins are unchanged (anofox-ggml-adapter v2026.12.01).
-
 ### Added
 - **`julia-2`** (Supersonic Labs, Apache-2.0, multilingual, 753 M text parameters) in the local catalog: `CALL decide_download('julia-2');`. The best
   average of the in-process models in the evaluation (85.2% over five tasks), 2 to 4 times slower than Laya, 2.2 GB to download and 4.6 GB in memory.
   Up to 255 options. Runs on the CPU, CUDA and ROCm. The Apple MLX plugin lacks its linear attention, so `'auto'` scores it on the CPU there.
 
 ### Changed
+- The GPU plugins come from anofox-ggml-adapter v2026.12.02: run `CALL decide_accelerate();` to get `julia-2` on a GPU.
 - `anofox_decide_device = 'auto'` scores a catalog model on the CPU when the installed GPU plugin lacks an operation the model needs (an older
   plugin, or MLX and `julia-2`). `decide_models()` and `decide_backends()` say so. An explicit device is still an error, which now names the fix.
+
+## [2026.12.02] - 2026-12-02
+
+The GPU plugins are unchanged (anofox-ggml-adapter v2026.12.01).
 
 ### Added
 - **`julia-1.5`** (Supersonic Labs, Apache-2.0, 144 M parameters) in the local catalog: `CALL decide_download('julia-1.5');`. Much better than
