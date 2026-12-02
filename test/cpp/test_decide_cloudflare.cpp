@@ -224,7 +224,7 @@ TEST_CASE("cloudflare: a wrong model is HTTP 400 'No route', and the message say
 	auto cfg = env.Resolve(env.Target(server, "clef-nope"), "decide_probability");
 	auto msg = Message([&]() { DecideRemoteEvaluateOverHttp(cfg, "x", {ThreeKinds()[0]}); });
 	REQUIRE_THAT(msg, Contains("does not know the model 'clef-nope' (HTTP 400)"));
-	REQUIRE_THAT(msg, Contains("'clef' and 'clef-flash'"));
+	REQUIRE_THAT(msg, Contains("'clef', 'clef-flash' and 'clef-omni'"));
 	REQUIRE_THAT(msg, Contains("decide_register_model('clef', 'cloudflare')"));
 }
 

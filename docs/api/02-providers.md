@@ -7,7 +7,7 @@ in one session with no `SET` in between. Which one to pick: [Choosing a model](.
 
 - [Overview](#overview)
 - [Registering a model](#registering-a-model)
-- [Hosted providers](#hosted-providers): [TypeSafe Jev](#typesafe-jev), [Liquid AI D1](#liquid-ai-d1), [Cloudflare Clef](#cloudflare-clef), [OpenAI Decisions](#openai-decisions), [Gemini Decisions](#gemini-decisions)
+- [Hosted providers](#hosted-providers): [TypeSafe Jev](#typesafe-jev), [Liquid AI D1](#liquid-ai-d1), [Cloudflare Clef](#cloudflare-clef), [OpenAI Decisions](#openai-decisions), [Gemini Decisions](#gemini-decisions), [Microsoft Decision](#microsoft-decision)
 - [API keys and secrets](#api-keys-and-secrets)
 - [Local servers](#local-servers)
 
@@ -18,10 +18,11 @@ Every provider answers all three question kinds (`binary`, `choice`, `score`).
 | Provider | Service and model ids | Runs | Default endpoint | Key |
 |---|---|---|---|---|
 | `typesafe` | TypeSafe Jev (`jev-latest`) | hosted API; opt-in via `anofox_decide_allow_remote` | `https://api.typesafe.ai` | `TYPESAFE_API_KEY` |
-| `liquid` | Liquid AI D1 (`d1`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
-| `cloudflare` | Cloudflare Clef (`clef`), Clef-flash (`clef-flash`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
+| `liquid` | Liquid AI D1 (`d1.2`, `d1.2-ultra`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
+| `cloudflare` | Cloudflare Clef (`clef`), Clef-flash (`clef-flash`), Clef-omni (`clef-omni`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
 | `openai` | OpenAI Decisions (`gpt-6-luna`) | hosted API; same opt-in | `https://api.openai.com` | `OPENAI_API_KEY` |
 | `gemini` | Gemini Decisions (`gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
+| `microsoft` | Microsoft Decision (your deployment's name) | your Foundry deployment; same opt-in | you set it | a secret or `key_env` |
 | `strands` | [strands-decider](https://github.com/strands-labs/strands-decider) 2B | local server on loopback; same opt-in | `http://127.0.0.1:8000` | none |
 | `systemone` | any System One compatible server, e.g. [Kev](https://github.com/jaredpalmer/kev) | your endpoint (`https://`, or `http://` on loopback); same opt-in | you set it | required (any value for keyless servers such as Kev; or use provider `strands`): [Local servers](#local-servers) |
 | `local` | Julia-1, Laya multilingual, Laya typed-decisions | in-process on CPU (or a [GPU](04-gpu.md)), offline after setup | — | none ([Local models](03-local-models.md)) |
@@ -43,10 +44,10 @@ them in each new process), then name it per call or make it the default with `SE
 ```sql
 SET anofox_decide_allow_remote = true;                       -- hosted and server models need the opt-in
 SELECT decide_register_model('jev-latest', 'typesafe');
-SELECT decide_register_model('d1', 'liquid');
+SELECT decide_register_model('d1.2', 'liquid');
 SELECT decide_register_model('clef', 'cloudflare');             -- Cloudflare Clef; 'clef-flash' is the smaller one
 SELECT decide_probability('...', '...', model := 'jev-latest');
-SELECT decide_probability('...', '...', model := 'd1');
+SELECT decide_probability('...', '...', model := 'd1.2');
 ```
 
 Per-model options go in a `MAP` (keys `endpoint`, `path`, `model`, `key_env`, `criteria`, `calibration`, `account_id`,
@@ -56,7 +57,7 @@ server, a different model name on the wire, an explicit key variable for a custo
 
 ```sql
 SELECT decide_register_model('kev-latest', 'systemone', MAP {'endpoint': 'http://127.0.0.1:8009'});
-SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.1'});   -- another model name on the wire
+SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2-ultra'});   -- another model name on the wire
 SELECT decide_register_model('mine', 'systemone', MAP {'endpoint': 'https://llm.internal', 'key_env': 'MY_KEY_VAR'});
 ```
 
@@ -97,7 +98,7 @@ other providers take a per-model `endpoint`.
 | | |
 |---|---|
 | Provider | `liquid` |
-| Model ids | `d1`, `d1.1`, `d1-ultra` ([D1](https://docs.liquid.ai/lfm/models/decision-models)) |
+| Model ids | `d1.2`, `d1.2-ultra` ([D1](https://docs.liquid.ai/lfm/models/decision-models)) |
 | Default endpoint | `https://api.liquid.ai` |
 | Key | `LIQUID_API_KEY`, or a secret scoped to `api.liquid.ai` |
 
@@ -106,18 +107,21 @@ export LIQUID_API_KEY=...            # before starting DuckDB
 ```
 ```sql
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('d1', 'liquid');               -- the id is the model name on the wire
-SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1'});   -- or another id
+SELECT decide_register_model('d1.2', 'liquid');               -- the id is the model name on the wire
+SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2'});   -- or another id
 ```
 
-Liquid renamed `d1:free` to `d1` in October 2026; the old id now answers HTTP 404, and the message names the
-current ones. The evaluation numbers were measured with `d1:free`. At the 0.5 cut-off D1 over-predicts refunds; a fitted
+`d1.2` replaces `d1` and `d1.1`, and `d1.2-ultra` replaces `d1-ultra`. Liquid has deprecated the old ids but still
+serves them, so a model registered as `d1` keeps working. The oldest id, `d1:free`, answers HTTP 404, and the message
+names the current ones. On our 200 tickets `d1.2-ultra` is level with Jev and `d1.2` is level on yes/no questions
+([How the models compare](../guides/02-choosing-a-model.md#how-the-models-compare)). The old `d1:free` over-predicted refunds; a fitted
 [calibration](../guides/03-evaluate-and-calibrate.md#calibration) corrects the cut-off.
 
 ### Cloudflare Clef
 
 [Clef](https://blog.cloudflare.com/clef-decision-models/) is Cloudflare's open-weight family of decision models
-(Apache 2.0 weights on Hugging Face), served on Workers AI: `clef` (27B) and the smaller `clef-flash` (9B). It
+(Apache 2.0 weights on Hugging Face), served on Workers AI: `clef` (27B), the smaller `clef-flash` (9B) and `clef-omni` (a 30B
+mixture of experts with 3B active). It
 speaks the same questions as the other hosted models, so the call is the same:
 
 ```bash
@@ -126,7 +130,7 @@ export CLOUDFLARE_ACCOUNT_ID=...     # the 32-character account id from your Clo
 ```
 ```sql
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash'; the id is the model name in the URL
+SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash', 'clef-omni'; the id is the model name in the URL
 SELECT decide_choice('Checkout has been failing for every customer.', 'Which team should handle this?',
                      ['billing', 'technical', 'sales'], model := 'clef');
 -- the account id can also be given per model: decide_register_model('clef', 'cloudflare', MAP {'account_id': '<id>'})
@@ -134,7 +138,7 @@ SELECT decide_choice('Checkout has been failing for every customer.', 'Which tea
 
 Things worth knowing:
 
-- **Cost and speed:** $0.24 per million input tokens for `clef` and $0.09 for `clef-flash`; one call took about
+- **Cost and speed:** $0.24 per million input tokens for `clef`, $0.15 for `clef-omni` and $0.038 for `clef-flash`; one call took about
   0.3 to 1 s in our runs. A request takes at most **64 questions** (a call with more is refused before anything is
   sent) and a 64k-token text.
 - **Quality:** see [How the models compare](../guides/02-choosing-a-model.md#how-the-models-compare). `clef`
@@ -142,8 +146,8 @@ Things worth knowing:
   shows how to fit the cut-off to your own data.
 - **Errors:** Cloudflare answers a wrong token and a valid token of a different account with the same
   "Authentication error", so the message names both causes. A wrong model name is an HTTP 400 "No route for
-  that URI"; the message says the models are `clef` and `clef-flash`.
-- **Not supported:** Clef also accepts images (up to four per request); the functions here take text only. The
+  that URI"; the message says the models are `clef`, `clef-flash` and `clef-omni`.
+- **Not supported:** Clef also accepts images (up to four per request), and Clef-omni audio and video; the functions here take text only. The
   27B and 9B models are too large to run in-process like Julia-1 or Laya; to run them yourself, serve them behind a
   System One compatible endpoint (see the model card for serving options) and register that endpoint with
   provider `systemone`.
@@ -239,6 +243,33 @@ Things worth knowing:
   options are always sent without descriptions).
 - **Not supported:** images, audio and PDFs (multimodal input), media `resolution`, and the Vertex AI endpoint.
 
+### Microsoft Decision
+
+[Microsoft Decision](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)
+(`Microsoft-Decision-1.1`) runs as a deployment in your own Foundry resource and speaks System One.
+
+> **Not verified live yet.** This provider is written from Microsoft's documentation and tested against a local
+> stand-in, not against a real deployment. Please [report](https://github.com/DataZooDE/anofox-decide/issues) what you see.
+
+| | |
+|---|---|
+| Provider | `microsoft` |
+| Model id | the **name of your deployment**, not `Microsoft-Decision-1.1` |
+| Endpoint | the host of your Foundry resource (`https://...`, without the path); there is no default |
+| Key | `CREATE SECRET (TYPE anofox_decide, SERVICE 'microsoft', API_KEY '...', SCOPE '<resource host>')`, or the option `key_env` |
+
+```sql
+SET anofox_decide_allow_remote = true;
+CREATE SECRET (TYPE anofox_decide, SERVICE 'microsoft', API_KEY '<key>', SCOPE 'contoso.example');
+SELECT decide_register_model('triage-prod', 'microsoft', MAP {'endpoint': 'https://contoso.example'});  -- the deployment's name
+```
+
+- **Key:** sent in the `api-key` header. No environment variable is read by default, because every customer has another
+  host and a key is never sent to a host it was not configured for. Entra ID tokens are not supported.
+- **Choice options** are sent with their own text as the description.
+- **Errors:** a wrong deployment name or address is an HTTP 404 or 422, and the message says what to check.
+- **Not supported:** images (Microsoft Decision accepts them; the functions here take text only).
+
 <!--
   ADD MORE HOSTED PROVIDERS HERE.
   One "### <Service name>" section per provider, in the same shape as the ones above:
@@ -268,6 +299,7 @@ CREATE SECRET (TYPE anofox_decide, SERVICE 'huggingface', API_KEY 'hf_...');    
 | `cloudflare` | `api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`) | `API_KEY`, `ACCOUNT_ID`, `SCOPE` (optional) |
 | `openai` | `api.openai.com` | `OPENAI_API_KEY` | `API_KEY`, `SCOPE` (optional) |
 | `gemini` | `generativelanguage.googleapis.com` | `GEMINI_API_KEY` | `API_KEY`, `SCOPE` (optional) |
+| `microsoft` | none: your Foundry resource | none (use `key_env`) | `API_KEY`, `SCOPE` (required) |
 | `systemone` | none: your endpoint | none (use `key_env`) | `API_KEY`, `SCOPE` (required) |
 | `huggingface` | `huggingface.co` | `HF_TOKEN` | `API_KEY` (the access token), `SCOPE` (optional) |
 | `strands` | `127.0.0.1` | none | none: keyless |

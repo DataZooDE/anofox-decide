@@ -13,11 +13,12 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 | You have | Do this |
 |---|---|
 | Nothing yet | Use the built-in `stub` to try the SQL: `model := 'stub'` ([what it returns](01-getting-started.md#2-check-the-setup-and-pick-a-model)). |
-| A Liquid AI key ([D1](https://docs.liquid.ai/lfm/models/decision-models)) | `export LIQUID_API_KEY=...`, then register `d1` ([Getting Started](01-getting-started.md#2-check-the-setup-and-pick-a-model)). |
+| A Liquid AI key ([D1](https://docs.liquid.ai/lfm/models/decision-models)) | `export LIQUID_API_KEY=...`, then register `d1.2` ([Getting Started](01-getting-started.md#2-check-the-setup-and-pick-a-model)). |
 | A Cloudflare account ([Clef](https://blog.cloudflare.com/clef-decision-models/) on Workers AI) | `export CLOUDFLARE_API_TOKEN=...` and `CLOUDFLARE_ACCOUNT_ID=...`, then `decide_register_model('clef', 'cloudflare')` ([Cloudflare Clef](../api/02-providers.md#cloudflare-clef)). |
 | A TypeSafe key (Jev) | `export TYPESAFE_API_KEY=...`, then `decide_register_model('jev-latest', 'typesafe')`. |
 | An OpenAI key ([Decisions](https://developers.openai.com/api/docs/guides/decisions)) | `export OPENAI_API_KEY=...`, then `decide_register_model('gpt-6-luna', 'openai')` ([OpenAI Decisions](../api/02-providers.md#openai-decisions)). |
 | A Gemini API key | `export GEMINI_API_KEY=...`, then `decide_register_model('gemini-decision-1', 'gemini')` ([Gemini Decisions](../api/02-providers.md#gemini-decisions)). |
+| A Microsoft Decision deployment in Foundry | `decide_register_model('<deployment>', 'microsoft', MAP {'endpoint': 'https://<resource host>'})` ([Microsoft Decision](../api/02-providers.md#microsoft-decision)). |
 | A machine that can run a 2B model | Run [strands-decider](https://github.com/strands-labs/strands-decider) locally, no key: [Local servers](../api/02-providers.md#local-servers). |
 | Nothing but a laptop and a download (about 0.7 GB) | `CALL decide_download('laya-multilingual');`, then `model := 'laya-multilingual'`. It runs inside DuckDB, offline after the download: [Local models](../api/03-local-models.md). |
 | Your own exported ONNX model | Register the files yourself: [Your own exported model](../api/03-local-models.md#your-own-exported-model). |
@@ -26,7 +27,7 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 
 | | Hosted API | Local server | In-process |
 |---|---|---|---|
-| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef / Clef-flash, OpenAI gpt-6-luna, Google gemini-decision-1 | strands-decider, Kev, any System One server | Julia-1, Laya multilingual, Laya typed-decisions |
+| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef / Clef-flash / Clef-omni, OpenAI gpt-6-luna, Google gemini-decision-1, Microsoft Decision | strands-decider, Kev, any System One server | Julia-1, Laya multilingual, Laya typed-decisions |
 | Your text goes to | the provider | your own server (`https://`, or `http://` on loopback) | nowhere: DuckDB scores it |
 | Setup | an API key and `SET anofox_decide_allow_remote = true` | start the server, register it, the same opt-in | `CALL decide_download('<model>')` once |
 | Concurrency | several requests at once ([`anofox_decide_max_concurrency`](../api/05-settings.md)) | the same setting; strands gets one at a time by default | CPU, or a GPU with a plugin ([GPU](../api/04-gpu.md)) |
@@ -46,8 +47,11 @@ Measured on 200 labelled tickets from the public Bitext customer-support dataset
 | Cloudflare Clef (`cloudflare`) | hosted API | 85.0% | 0.951 | 88.0% |
 | OpenAI gpt-6-luna (`openai`)¹ | hosted API | 89.0% | 0.952 | 89.0% |
 | Google gemini-decision-1 (`gemini`)² | hosted API | 92.0% | 0.998 | 92.5% |
+| Liquid D1.2 Ultra (`liquid`)³ | hosted API | 94.0% | 0.992 | 91.0% |
+| Liquid D1.2 (`liquid`)³ | hosted API | 95.5% | 0.985 | 85.0% |
+| Cloudflare Clef-omni (`cloudflare`)³ | hosted API | 80.5% | 0.860 | 78.5% |
 | strands-decider 2B (`strands`) | local server | 81.0% | 0.918 | 65.0% |
-| Liquid D1 (`liquid`) | hosted API | 77.0% | 0.970 | 91.0% |
+| Liquid `d1:free`, since replaced by D1.2 | hosted API | 77.0% | 0.970 | 91.0% |
 | Kev-0.8B (`systemone`) | local server | 70.5% | 0.850 | 44.0% |
 | Cloudflare Clef-flash (`cloudflare`) | hosted API | 70.0% | 0.769 | 78.5% |
 | Julia-1 | local, in-process | 29.5% | 0.407 | 37.5% |
@@ -60,18 +64,22 @@ a refusal, scored as wrong ([details](../EVALUATION.md#openai-gpt-6-luna-31-oct-
 gemini-decision-1 is level with Jev on both questions (not significantly different), finds every refund request
 but says "yes" too often at the 0.5 cut-off ([details](../EVALUATION.md#gemini-gemini-decision-1-12-nov-2026)).
 
+³ Measured on 2 Dec 2026 in a separate run of the same 200 tickets, where Jev scored 96.5% / 0.992 / 91.0%: D1.2 Ultra is
+level with Jev on both questions, D1.2 on refund only, and Clef-omni is behind both and behind Clef
+([details](../EVALUATION.md#liquid-d12-and-cloudflare-clef-omni-2-dec-2026)).
+
 Always-no scores 70% on refund and always-billing 45% on routing. Jev is the most accurate overall;
 Clef is the third-best router (not significantly different from Jev) and a solid, conservative refund detector
 (recall 62% at the 0.5 cut-off), while the smaller Clef-flash is no better than always-no on refund;
-strands-decider is conservative on refund (recall 48% at the 0.5 cut-off) and a mid-table router; D1
-routes as well as Jev, but at the 0.5 cut-off over-predicts refunds (its ranking is fine, AUROC 0.970);
+strands-decider is conservative on refund (recall 48% at the 0.5 cut-off) and a mid-table router; the old
+`d1:free` routed as well as Jev but over-predicted refunds, which D1.2 no longer does;
 Laya multilingual matches Jev on refund and is the best in-process model, with typed-decisions the best
 in-process router. This is English, template-generated data: a smoke test of relative strength, not a
 benchmark of your tickets, so evaluate on your own (how to reproduce this run:
 [docs/EVALUATION.md](../EVALUATION.md#reproduce)). Each local ONNX model reproduces its upstream Python
 reference to within 5e-5 in probability on a small check set; the hosted models are called as-is.
 
-**Which model?** Jev was the most accurate in the 200-ticket evaluation, with Clef and D1 close behind on
+**Which model?** Jev was the most accurate in the 200-ticket evaluation, with D1.2 Ultra level with it, and Clef close behind on
 routing. Among models that run in-process, Laya multilingual matched it on refund detection and Laya
 typed-decisions routes best; there is no single best local model yet. Start with whichever you have a key
 or the hardware for, then compare on your own labelled data.
@@ -84,14 +92,14 @@ Several models can be registered side by side and named per call, and the metric
 ```sql
 SET anofox_decide_allow_remote = true;
 SELECT decide_register_model('jev-latest', 'typesafe');
-SELECT decide_register_model('d1', 'liquid');
+SELECT decide_register_model('d1.2', 'liquid');
 
 CREATE OR REPLACE TABLE runs AS
 SELECT 'jev-latest' AS model, id, refund,
        decide_probability(text, 'A refund is requested.', model := 'jev-latest') AS p FROM tickets
 UNION ALL
-SELECT 'd1', id, refund,
-       decide_probability(text, 'A refund is requested.', model := 'd1') FROM tickets;
+SELECT 'd1.2', id, refund,
+       decide_probability(text, 'A refund is requested.', model := 'd1.2') FROM tickets;
 
 SELECT model,
        decide_accuracy(p, refund)    AS accuracy,

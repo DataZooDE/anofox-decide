@@ -116,8 +116,8 @@ TEST_CASE("remote 404: an unknown Liquid model names the current models and keep
 	auto msg = Run(Cfg(server.port));
 	REQUIRE_THAT(msg, Contains("does not know the model 'd1-typo' (HTTP 404)"));
 	REQUIRE_THAT(msg, Contains("The model `d1-typo` does not exist."));
-	REQUIRE_THAT(msg, Contains("Liquid serves 'd1', 'd1.1' and 'd1-ultra'"));
-	REQUIRE_THAT(msg, Contains("SELECT decide_register_model('my-d1', 'liquid', MAP {'model': 'd1'})"));
+	REQUIRE_THAT(msg, Contains("Liquid serves 'd1.2' and 'd1.2-ultra'"));
+	REQUIRE_THAT(msg, Contains("SELECT decide_register_model('my-d1', 'liquid', MAP {'model': 'd1.2'})"));
 	REQUIRE(server.hits == 1);
 }
 

@@ -551,6 +551,14 @@ ScalarFunction DecideScalar(string name, vector<LogicalType> args, LogicalType r
 	return f;
 }
 
+//! Registration changes the instance's registry, so it must run once, when the query runs. A function without this mark is
+//! evaluated while a query with constant arguments is planned: EXPLAIN registered the model, and the DuckDB 2.0 CLI's agent
+//! mode, which plans a statement before it runs it, reported every registration as a duplicate.
+ScalarFunction SideEffect(ScalarFunction f) {
+	duckdb_compat::SetStability(f, FunctionStability::VOLATILE);
+	return f;
+}
+
 } // namespace
 
 // DECIDE_GUARD appends the issue-link hint to unexpected errors only (see decide_guard.hpp).
@@ -713,8 +721,8 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_unregister_model");
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_unregister_model", B, DecideUnregisterModelFun,
-		                              DecideUnregisterModelBind, {V}));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_unregister_model", B, DecideUnregisterModelFun,
+		                              DecideUnregisterModelBind, {V})));
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_unregister_model",
 		    DecideDocs("Remove a registered model by id and return true, e.g. to re-register it with different "
@@ -724,21 +732,22 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_register_model");
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V, V}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, map_type}));
-		set.AddFunction(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V, V, map_type}));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V, V})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, map_type})));
+		set.AddFunction(SideEffect(DECIDE_SCALAR("anofox_decide_register_model", B, DecideRegisterModelFun, DecideRegisterModelBind, {V, V, V, V, V, map_type})));
 		const string desc =
 		    "Register a model id for this database instance and return true. Providers: 'stub' (deterministic), "
 		    "'local' (ONNX graph and tokenizer paths, optional profile 'julia-1' or 'laya'), and the remote "
-		    "providers 'typesafe', 'liquid', 'cloudflare' (Clef on Workers AI: models 'clef' and 'clef-flash', "
+		    "providers 'typesafe', 'liquid', 'cloudflare' (Clef on Workers AI: models 'clef', 'clef-flash' and 'clef-omni', "
 		    "account id from the account_id option, the secret's ACCOUNT_ID or CLOUDFLARE_ACCOUNT_ID), 'openai' (OpenAI Decisions, model "
 		    "'gpt-6-luna', key OPENAI_API_KEY; options input ('auto', 'text' or 'json': JSON state is sent as "
 		    "structured data) and prompt_cache_key; a refused answer is NULL), 'gemini' (Gemini Decisions, model "
-		    "'gemini-decision-1', key GEMINI_API_KEY; a safety block is NULL), 'systemone' and 'strands' (optional "
+		    "'gemini-decision-1', key GEMINI_API_KEY; a safety block is NULL), 'microsoft' (Microsoft Decision: your deployment's "
+		    "name and its endpoint), 'systemone' and 'strands' (optional "
 		    "options MAP with endpoint, path, model, key_env, criteria, account_id). The options MAP also takes "
 		    "calibration, 'platt:a,b', for any provider: it rescales that model's yes/no probabilities (fit a and b "
 		    "with decide_fit_calibration). Duplicate ids, unsupported providers and unreadable files raise "

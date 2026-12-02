@@ -69,7 +69,7 @@ SELECT decide_register_model('opt-local', 'stub', MAP {'endpoint': 'https://x.ex
 statement error
 SELECT decide_register_model('nope', 'anthropic')
 ----
-<REGEX>:.*not supported.*liquid.*openai.*gemini.*systemone.*
+<REGEX>:.*not supported.*liquid.*openai.*gemini.*microsoft.*systemone.*
 
 # Calls stay behind the explicit allow_remote opt-in.
 statement error
@@ -287,3 +287,38 @@ true	the stored secret 'gem_test' (service gemini)
 
 statement ok
 DROP SECRET gem_test
+
+# --- Microsoft Decision (a Foundry deployment at the customer's own host) ---
+
+statement error
+SELECT decide_register_model('my-decision', 'microsoft')
+----
+<REGEX>:.*provider 'microsoft' needs the host of your Foundry resource.*MAP \{'endpoint': 'https://<resource host>'\}.*
+
+statement ok
+SELECT decide_register_model('my-decision', 'microsoft', MAP {'endpoint': 'https://contoso.example'})
+
+# The id is the deployment name on the wire.
+query TT
+SELECT endpoint, wire_model FROM decide_models() WHERE model = 'my-decision'
+----
+https://contoso.example/providers/microsoft/v1/systemone	my-decision
+
+# The host differs per customer, so no environment variable is read by default; the message names the two ways.
+statement error
+SELECT decide_probability('x', 'y', model := 'my-decision')
+----
+<REGEX>:.*no API key for Microsoft Decision at contoso\.example.*SERVICE 'microsoft', API_KEY '<key>', SCOPE 'contoso\.example'.*key_env.*
+
+statement error
+CREATE SECRET ms_noscope (TYPE anofox_decide, SERVICE 'microsoft', API_KEY 'k')
+----
+<REGEX>:.*SERVICE 'microsoft' has no default host, so the secret needs a SCOPE.*
+
+statement ok
+CREATE SECRET ms_test (TYPE anofox_decide, SERVICE 'microsoft', API_KEY 'not-real', SCOPE 'contoso.example')
+
+query II
+SELECT ready, key_source FROM decide_models() WHERE model = 'my-decision'
+----
+true	the stored secret 'ms_test' (service microsoft)

@@ -48,7 +48,7 @@ LOAD anofox_decide;   -- in every new session
 4. **`decide_score` returns an expected level, not a label.** The result is a 0-based `DOUBLE`. `1.4` means
    between level 1 and level 2. Levels are ordered **lowest first**, 2 to 10 of them. Round or bucket the
    value yourself, or read the `distribution` from `decide_table`.
-5. **The model argument is named:** `model := 'd1'`, as the last argument. A NULL `model` falls back to
+5. **The model argument is named:** `model := 'd1.2'`, as the last argument. A NULL `model` falls back to
    the session default.
 6. **The question kinds differ in their arguments:** `binary` takes a statement (phrase it as a claim:
    `'A refund is requested.'`). `choice` takes a question plus `['a', 'b', ...]` (a `VARCHAR[]` list

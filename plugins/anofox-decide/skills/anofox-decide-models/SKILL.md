@@ -5,8 +5,8 @@ description: >
   and fixing setup errors. Covers decide_register_model / decide_unregister_model and their
   per-model options MAP (endpoint, path, model, key_env, criteria, calibration, account_id, input,
   prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1),
-  cloudflare (Clef, Clef-flash), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
-  gemini-decision-1), systemone (Kev or any System One server), strands (strands-decider), and
+  cloudflare (Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
+  gemini-decision-1), microsoft (Microsoft Decision in Foundry), systemone (Kev or any System One server), strands (strands-decider), and
   local (Julia-1, Laya). Covers the anofox_decide_allow_remote opt-in, the anofox_decide_model
   default, API keys as DuckDB secrets (CREATE SECRET TYPE anofox_decide, SERVICE ...) or env vars
   and their precedence, decide_services, decide_models, decide_doctor, every anofox_decide_*
@@ -40,8 +40,8 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 4. **Registering is not calling.** `decide_register_model` checks the arguments, and for a `local` model
    the files too. `decide_models()` / `decide_doctor()` show a missing key or a missing opt-in. A wrong
    remote model name or a rejected key shows only on the first call.
-5. **The id is the model name on the wire** unless you set `MAP {'model': '...'}`. Liquid renamed `d1:free`
-   to `d1` (Oct 2026): `d1:free` now answers HTTP 404.
+5. **The id is the model name on the wire** unless you set `MAP {'model': '...'}`. Liquid's current ids are
+   `d1.2` and `d1.2-ultra`; `d1`, `d1.1` and `d1-ultra` are deprecated but still answer, `d1:free` is HTTP 404.
 6. **Ids are unique.** Registering an existing id fails. Call `decide_unregister_model('<id>')` first.
 7. **Keys: a secret beats an env var.** A key is never sent to a host it was not configured for. Do not
    put keys in SQL that you share. Prefer env vars or `CREATE SECRET` with a value read outside the script.
@@ -56,18 +56,19 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 |---|---|---|---|
 | `stub` | `stub` | in-process, constants (0.5 / first option / middle level) | none |
 | `typesafe` | `jev-latest` | hosted | `TYPESAFE_API_KEY` |
-| `liquid` | `d1`, `d1.1`, `d1-ultra` | hosted | `LIQUID_API_KEY` |
-| `cloudflare` | `clef` (27B), `clef-flash` (9B) | hosted, Workers AI; max 64 questions per request | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` |
+| `liquid` | `d1.2`, `d1.2-ultra` | hosted | `LIQUID_API_KEY` |
+| `cloudflare` | `clef` (27B), `clef-flash` (9B), `clef-omni` (30B MoE) | hosted, Workers AI; max 64 questions per request | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` |
 | `openai` | `gpt-6-luna` | hosted, OpenAI Decisions; up to 400 questions (raise `anofox_decide_max_questions`, default 100); may refuse | `OPENAI_API_KEY` |
 | `gemini` | `gemini-decision-1` | hosted, Gemini Decisions; up to 1000 questions (same setting); safety blocks are refusals | `GEMINI_API_KEY` |
+| `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
 | `strands` | your id | local server, default `http://127.0.0.1:8000`; max 24 options | none |
 | `systemone` | your id | any System One server (e.g. Kev) at your `endpoint` | required (any value for keyless servers) |
 | `local` | `julia-1`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
 
 **Which model?** On the project's 200-ticket evaluation, TypeSafe Jev was the most accurate overall.
-gemini-decision-1 was level with it in a separate run, and Clef, D1 and gpt-6-luna route well. At the 0.5
-cut-off, D1 and Gemini over-predict "yes" and Clef and gpt-6-luna err towards "no": calibrate them, or pick
-the threshold from labelled data (see `anofox-decide-evaluate`). Laya multilingual is the best in-process model (refund
+gemini-decision-1 and Liquid's `d1.2-ultra` were level with it in separate runs, `d1.2` on yes/no questions, and Clef and
+gpt-6-luna route well. At the 0.5 cut-off, Gemini over-predicts "yes" and Clef and gpt-6-luna err towards "no": calibrate
+them, or pick the threshold from labelled data (see `anofox-decide-evaluate`). Laya multilingual is the best in-process model (refund
 detection on par with Jev), and Laya typed-decisions is the best in-process router. Julia-1 is weak.
 That data is English and template-generated, so **compare models on the user's own labelled data**.
 
@@ -82,20 +83,21 @@ decide_unregister_model(id) -> BOOLEAN
 ```sql
 SET anofox_decide_allow_remote = true;                       -- explicit opt-in: the text goes to the provider
 SELECT decide_register_model('jev-latest', 'typesafe');
-SELECT decide_register_model('d1', 'liquid');
-SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash'
+SELECT decide_register_model('d1.2', 'liquid');
+SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash', 'clef-omni'
 SELECT decide_register_model('gpt-6-luna', 'openai');
 SELECT decide_register_model('gemini-decision-1', 'gemini');
 SELECT decide_register_model('strands-decider', 'strands');  -- default endpoint http://127.0.0.1:8000
 
 -- per-model options
-SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.1'});                  -- other wire name
+SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2-ultra'});                  -- other wire name
+SELECT decide_register_model('triage-prod', 'microsoft', MAP {'endpoint': 'https://contoso.example'});  -- deployment name
 SELECT decide_register_model('kev', 'systemone', MAP {'endpoint': 'http://127.0.0.1:8009'});
 SELECT decide_register_model('mine', 'systemone', MAP {'endpoint': 'https://llm.internal', 'key_env': 'MY_KEY_VAR'});
 SELECT decide_register_model('clef-acct', 'cloudflare', MAP {'model': 'clef', 'account_id': '0123456789abcdef0123456789abcdef'});
 SELECT decide_register_model('luna-json', 'openai', MAP {'model': 'gpt-6-luna', 'input': 'json', 'prompt_cache_key': 'tickets-v1'});
 
-SET anofox_decide_model = 'd1';                              -- the default for calls that name no model
+SET anofox_decide_model = 'd1.2';                              -- the default for calls that name no model
 SELECT model, provider, ready, hint FROM decide_models();   -- what is registered and whether it can be called now
 
 SELECT decide_unregister_model('liquid-d1');
@@ -189,8 +191,8 @@ INSTALL anofox_decide FROM community;   -- once per machine
 LOAD anofox_decide;                     -- every session
 SELECT * FROM decide_doctor();
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('d1', 'liquid');
-SET anofox_decide_model = 'd1';
+SELECT decide_register_model('d1.2', 'liquid');
+SET anofox_decide_model = 'd1.2';
 SELECT decide_probability('I want my money back.', 'A refund is requested.') AS p;
 ```
 

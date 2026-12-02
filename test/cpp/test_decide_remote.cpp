@@ -774,7 +774,7 @@ TEST_CASE("a connect timeout on loopback is reported as nothing listening and no
 }
 
 TEST_CASE("liquid: an unknown model names the current D1 models", "[anofox_decide][remote]") {
-	// Recorded live on 31 Oct 2026 after Liquid renamed d1:free to d1 (models now: d1, d1.1, d1-ultra).
+	// Recorded live on 31 Oct 2026 after Liquid renamed d1:free to d1 (models since the d1.2 release: d1.2, d1.2-ultra; the older ids are deprecated).
 	const string body = R"({"error":{"message":"The model `d1:free` does not exist.","type":"not_found_error","param":null,"code":null}})";
 	DecideRemoteConfig cfg;
 	cfg.provider = "liquid";
@@ -786,7 +786,7 @@ TEST_CASE("liquid: an unknown model names the current D1 models", "[anofox_decid
 	auto info = DecideFormatHttpError(cfg, 404, body, 1, 0.1);
 	REQUIRE(info.user_error);
 	REQUIRE_THAT(info.message, Contains("does not know the model 'd1:free' (HTTP 404)"));
-	REQUIRE_THAT(info.message, Contains("Liquid serves 'd1', 'd1.1' and 'd1-ultra'"));
-	REQUIRE_THAT(info.message, Contains("d1:free was renamed to d1"));
-	REQUIRE_THAT(info.message, Contains("SELECT decide_register_model('d1', 'liquid');"));
+	REQUIRE_THAT(info.message, Contains("Liquid serves 'd1.2' and 'd1.2-ultra'"));
+	REQUIRE_THAT(info.message, Contains("they replace 'd1', 'd1.1' and 'd1-ultra'"));
+	REQUIRE_THAT(info.message, Contains("SELECT decide_register_model('d1.2', 'liquid');"));
 }
