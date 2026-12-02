@@ -40,6 +40,10 @@ struct DecideCatalogEntry {
 	string license;
 	string attribution;
 	string note;
+	int64_t max_tokens = 0; // the longest sequence the checkpoint was built for when that is less than the settings allow (0: none)
+	// The checkpoint's `temperature` tensor (choice, score, yes/no): the scores are divided by it. The graphs leave it out, so a
+	// checkpoint where it is not 1 carries it here, pinned with the weights' sha256.
+	double temperature[3] = {1.0, 1.0, 1.0};
 	string base_url = "https://huggingface.co";
 
 	idx_t TotalBytes() const;

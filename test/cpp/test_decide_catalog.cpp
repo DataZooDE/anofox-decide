@@ -4,6 +4,7 @@
 #include "catch.hpp"
 #include "anofox_decide_extension.hpp"
 #include "decide_catalog.hpp"
+#include "decide_errors.hpp"
 #include "decide_local_nli.hpp"
 #include "decide_local_weights.hpp"
 #include "decide_remote.hpp"
@@ -322,7 +323,18 @@ TEST_CASE("safetensors reader upcasts float16 and rejects damaged files", "[anof
 
 TEST_CASE("the built-in catalog is complete and its graphs are embedded", "[anofox_decide][catalog]") {
 	auto catalog = DecideCatalog();
-	REQUIRE(catalog.size() == 3);
+	REQUIRE(catalog.size() == 4);
+	// Julia-1.5 runs on Julia-1's graph; what differs is in its entry: the 1024-token limit and the checkpoint's temperatures.
+	DecideCatalogEntry j1, j15;
+	REQUIRE(DecideCatalogFind("julia-1", j1));
+	REQUIRE(DecideCatalogFind("julia-1.5", j15));
+	REQUIRE(j15.graph_id == j1.graph_id);
+	REQUIRE(j1.max_tokens == 0);
+	REQUIRE(j15.max_tokens == 1024);
+	REQUIRE(j1.temperature[2] == 1.0);
+	REQUIRE(j15.temperature[0] == Approx(0.966918));
+	REQUIRE(j15.temperature[1] == Approx(1.011343));
+	REQUIRE(j15.temperature[2] == Approx(1.044901));
 	for (auto &e : catalog) {
 		INFO(e.id);
 		REQUIRE(e.revision.size() == 40);
@@ -752,10 +764,10 @@ TEST_CASE("the built-in catalog lists its models in decide_models", "[anofox_dec
 	auto cache = TempDir("builtin");
 	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_cache_dir = '" + cache + "'"));
 	auto r = con.Query("SELECT model, ready, hint FROM decide_models() WHERE model IN "
-	                   "('julia-1', 'laya-multilingual', 'laya-typed-decisions') ORDER BY model");
+	                   "('julia-1', 'julia-1.5', 'laya-multilingual', 'laya-typed-decisions') ORDER BY model");
 	REQUIRE_NO_FAIL(*r);
-	REQUIRE(r->RowCount() == 3);
-	for (idx_t i = 0; i < 3; i++) {
+	REQUIRE(r->RowCount() == 4);
+	for (idx_t i = 0; i < 4; i++) {
 		REQUIRE(duckdb_compat::ResultValue(*r, 1, i) == Value::BOOLEAN(false));
 		REQUIRE_THAT(duckdb_compat::ResultValue(*r, 2, i).ToString(), Contains("CALL decide_download('" + duckdb_compat::ResultValue(*r, 0, i).ToString() + "');"));
 	}
@@ -763,6 +775,51 @@ TEST_CASE("the built-in catalog lists its models in decide_models", "[anofox_dec
 	REQUIRE(q->HasError());
 	REQUIRE_THAT(q->GetError(), Contains("decide_probability: model 'laya-multilingual' is not downloaded. Fix: CALL decide_download('laya-multilingual');"));
 	fs::remove_all(cache);
+}
+
+TEST_CASE("a catalog model's own token limit wins over the settings, and the error offers no setting", "[anofox_decide][catalog][local]") {
+	CatalogGuard guard({});
+	InstallTinyGraph();
+	DecideModelEntry model;
+	model.id = "short-window";
+	model.provider = "local";
+	model.mode = "local";
+	model.profile = "julia-1";
+	model.bundled_graph = "graph_test_tiny";
+	model.bundled_map = "tensor_map_test_tiny.json";
+	model.weights_path = "test/fixtures/local_tiny/tiny.safetensors";
+	model.tokenizer_path = "test/fixtures/tiny_tokenizer.json";
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	DecideQuestion q;
+	q.id = "refund";
+	q.kind = "noul";
+	q.instruction = "refund?";
+	string text;
+	for (int i = 0; i < 60; i++) {
+		text += "I want my money back. ";
+	}
+	REQUIRE(DecideLocalScore(*con.context, model, text, {q}).size() == 1); // fits the settings' window
+	model.max_tokens = 128;
+	string msg;
+	try {
+		DecideLocalScore(*con.context, model, text, {q});
+	} catch (const std::exception &e) {
+		msg = DecideCleanExceptionMessage(e);
+	}
+	REQUIRE_THAT(msg, Contains("(the model's own limit = 128)"));
+	REQUIRE_THAT(msg, !Contains("anofox_decide_max_length"));
+	// A setting below the model's limit still applies, and is the one the message names.
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_head_length = 40"));
+	REQUIRE_NO_FAIL(con.Query("SET anofox_decide_max_length = 64"));
+	msg = "";
+	try {
+		DecideLocalScore(*con.context, model, text, {q});
+	} catch (const std::exception &e) {
+		msg = DecideCleanExceptionMessage(e);
+	}
+	REQUIRE_THAT(msg, Contains("(anofox_decide_max_length = 64)"));
 }
 
 // --- real checkpoints (skipped when the env vars are absent) -------------------------------------------

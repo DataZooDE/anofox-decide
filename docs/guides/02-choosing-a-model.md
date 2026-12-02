@@ -27,7 +27,7 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 
 | | Hosted API | Local server | In-process |
 |---|---|---|---|
-| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef / Clef-flash / Clef-omni, OpenAI gpt-6-luna, Google gemini-decision-1, Microsoft Decision | strands-decider, Kev, any System One server | Julia-1, Laya multilingual, Laya typed-decisions |
+| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef / Clef-flash / Clef-omni, OpenAI gpt-6-luna, Google gemini-decision-1, Microsoft Decision | strands-decider, Kev, any System One server | Julia-1, Julia-1.5, Laya multilingual, Laya typed-decisions |
 | Your text goes to | the provider | your own server (`https://`, or `http://` on loopback) | nowhere: DuckDB scores it |
 | Setup | an API key and `SET anofox_decide_allow_remote = true` | start the server, register it, the same opt-in | `CALL decide_download('<model>')` once |
 | Concurrency | several requests at once ([`anofox_decide_max_concurrency`](../api/05-settings.md)) | the same setting; strands gets one at a time by default | CPU, or a GPU with a plugin ([GPU](../api/04-gpu.md)) |
@@ -55,6 +55,7 @@ Measured on 200 labelled tickets from the public Bitext customer-support dataset
 | Kev-0.8B (`systemone`) | local server | 70.5% | 0.850 | 44.0% |
 | Cloudflare Clef-flash (`cloudflare`) | hosted API | 70.0% | 0.769 | 78.5% |
 | Julia-1 | local, in-process | 29.5% | 0.407 | 37.5% |
+| Julia-1.5 | local, in-process | 80.0% | 0.850 | 25.5% |
 
 ¹ Measured on 31 Oct 2026 in a separate run of the same 200 tickets, where Jev scored 95.5% / 0.992 / 90.5%:
 gpt-6-luna is significantly behind Jev on refund and level with it on routing; one of its 200 refund answers was
@@ -78,6 +79,11 @@ in-process router. This is English, template-generated data: a smoke test of rel
 benchmark of your tickets, so evaluate on your own (how to reproduce this run:
 [docs/EVALUATION.md](../EVALUATION.md#reproduce)). Each local ONNX model reproduces its upstream Python
 reference to within 5e-5 in probability on a small check set; the hosted models are called as-is.
+
+**Describe the options.** With an option written as what it covers (`'Billing: payments, invoices, refunds and fees'`) instead
+of one word (`'billing'`), Laya multilingual routes 87.5% of the same tickets correctly instead of 62.0%, and Laya typed-decisions
+82.0% instead of 76.0%. That is more than any switch between the in-process models brings
+([details](../EVALUATION.md#in-process-models-and-option-texts-2-dec-2026)).
 
 **Which model?** Jev was the most accurate in the 200-ticket evaluation, with D1.2 Ultra level with it, and Clef close behind on
 routing. Among models that run in-process, Laya multilingual matched it on refund detection and Laya

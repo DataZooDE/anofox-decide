@@ -52,7 +52,8 @@ LOAD anofox_decide;   -- in every new session
    the session default.
 6. **The question kinds differ in their arguments:** `binary` takes a statement (phrase it as a claim:
    `'A refund is requested.'`). `choice` takes a question plus `['a', 'b', ...]` (a `VARCHAR[]` list
-   literal). `score` takes a question plus ordered levels.
+   literal). `score` takes a question plus ordered levels. **Describe the options** when a local model answers
+   (`'Billing: payments, invoices, refunds'` instead of `'billing'`): Laya multilingual's routing went from 62% to 87.5%.
 7. **Many rows: do not use `LATERAL decide_table(...)`.** DuckDB calls a table function once per row in a
    lateral join, so the rows are scored one after another. Use
    `unnest(decide_answers(text, questions), recursive := true)`, which scores the rows concurrently.

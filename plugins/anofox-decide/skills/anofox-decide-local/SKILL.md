@@ -2,7 +2,7 @@
 name: anofox-decide-local
 description: >
   Running decision models in-process and offline with the anofox_decide DuckDB extension, on CPU or
-  GPU. Covers the built-in catalog (julia-1, laya-multilingual, laya-typed-decisions) and
+  GPU. Covers the built-in catalog (julia-1, julia-1.5, laya-multilingual, laya-typed-decisions) and
   decide_download (verified, resumable Hugging Face download; gated repos via a huggingface secret or
   HF_TOKEN). Covers registering your own exported ONNX model with decide_register_model(id, 'local',
   graph, tokenizer[, profile[, options]]), long text and decide_token_count, and the window settings
@@ -55,7 +55,8 @@ hosted models (see `anofox-decide-questions`).
 |---|---|---|---|
 | `laya-multilingual` | 0.68 GB | 1.9 GB | multilingual (mmBERT-base). **The recommended start** |
 | `laya-typed-decisions` | 0.85 GB | 2.4 GB | English (ModernBERT-large). The best in-process router |
-| `julia-1` | 0.61 GB | 0.4 GB | smallest and fastest, the weakest |
+| `julia-1.5` | 0.61 GB | 0.4 GB | small and fast, for yes/no questions; weak at choices; at most 1,024 tokens |
+| `julia-1` | 0.61 GB | 0.4 GB | small and fast, for choices and long texts (8,192 tokens); unusable for yes/no questions in the project's evaluation |
 
 ```sql
 -- needs: network (downloads about 0.7 GB from Hugging Face, once)

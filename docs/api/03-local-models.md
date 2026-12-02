@@ -12,13 +12,14 @@ For a GPU, see [GPU acceleration](04-gpu.md).
 
 ## The built-in catalog: Julia-1 and Laya
 
-Three models work out of the box:
+Four models work out of the box:
 
 | Model | Download | Peak memory | Notes |
 |---|---|---|---|
 | `laya-multilingual` | 0.68 GB | 1.9 GB | multilingual (mmBERT-base encoder); the recommended start |
 | `laya-typed-decisions` | 0.85 GB | 2.4 GB | English (ModernBERT-large encoder); the best router in our evaluation |
-| `julia-1` | 0.61 GB | 0.4 GB | smallest and fastest, but the weakest in our evaluation |
+| `julia-1.5` | 0.61 GB | 0.4 GB | small and fast, for yes/no questions; weaker than `julia-1` at choosing between options; reads 1,024 tokens |
+| `julia-1` | 0.61 GB | 0.4 GB | small and fast, for choices and for texts up to 8,192 tokens; unusable for yes/no questions in our evaluation |
 
 ```sql
 CALL decide_download('laya-multilingual');           -- once: fetches and verifies the files (8 to 11 seconds on the test machine's connection)
@@ -29,7 +30,7 @@ That is all: no registration, no Python, no `INSTALL httpfs`. The extension embe
 1 MB each, without weights); `decide_download` fetches the upstream weights from Hugging Face, pinned to a
 fixed revision, checks size and SHA-256 of every file, resumes an interrupted download, and keeps them in
 `~/.cache/anofox-decide` (change it with `SET anofox_decide_cache_dir = '<dir>'`). From then on nothing leaves
-your machine. `SELECT model, ready, hint FROM decide_models();` lists the three with `ready = false` and the
+your machine. `SELECT model, ready, hint FROM decide_models();` lists the four with `ready = false` and the
 call to run until they are downloaded, `decide_doctor()` reports them, and naming a model that is not
 downloaded fails with `model 'laya-multilingual' is not downloaded. Fix: CALL decide_download('laya-multilingual');`.
 Behind a proxy, set `HTTPS_PROXY` as for the hosted models ([Environment variables](05-settings.md#environment-variables)).
@@ -73,7 +74,7 @@ without its keys are rejected with a message that says what the file is. `decide
 ## Long text
 
 **Long text is an error, not a silent cut.** A local model reads a fixed window (8192 tokens for
-`julia-1`, adjustable with `anofox_decide_max_length` and `anofox_decide_head_length`; Laya models use the
+`julia-1`, adjustable with `anofox_decide_max_length` and `anofox_decide_head_length`; `julia-1.5` never reads more than 1024; Laya models use the
 `max_len` and `head_max_len` of their `rl_agent_config.json` and ignore those two settings). When the text,
 the question or an option does not fit, the call fails and says how much would be ignored, and for which
 question. Find the long rows first with `decide_token_count`, or accept the cut with

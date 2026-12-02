@@ -7,7 +7,7 @@ description: >
   prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1),
   cloudflare (Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
   gemini-decision-1), microsoft (Microsoft Decision in Foundry), systemone (Kev or any System One server), strands (strands-decider), and
-  local (Julia-1, Laya). Covers the anofox_decide_allow_remote opt-in, the anofox_decide_model
+  local (Julia-1 / 1.5, Laya). Covers the anofox_decide_allow_remote opt-in, the anofox_decide_model
   default, API keys as DuckDB secrets (CREATE SECRET TYPE anofox_decide, SERVICE ...) or env vars
   and their precedence, decide_services, decide_models, decide_doctor, every anofox_decide_*
   setting, the error-message shape and the common errors with their fixes, and installing / loading
@@ -63,13 +63,14 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 | `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
 | `strands` | your id | local server, default `http://127.0.0.1:8000`; max 24 options | none |
 | `systemone` | your id | any System One server (e.g. Kev) at your `endpoint` | required (any value for keyless servers) |
-| `local` | `julia-1`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
+| `local` | `julia-1`, `julia-1.5`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
 
 **Which model?** On the project's 200-ticket evaluation, TypeSafe Jev was the most accurate overall.
 gemini-decision-1 and Liquid's `d1.2-ultra` were level with it in separate runs, `d1.2` on yes/no questions, and Clef and
 gpt-6-luna route well. At the 0.5 cut-off, Gemini over-predicts "yes" and Clef and gpt-6-luna err towards "no": calibrate
 them, or pick the threshold from labelled data (see `anofox-decide-evaluate`). Laya multilingual is the best in-process model (refund
-detection on par with Jev), and Laya typed-decisions is the best in-process router. Julia-1 is weak.
+detection on par with Jev), and Laya typed-decisions is the best in-process router. The
+Julia models are small and well behind Laya: `julia-1.5` for yes/no questions, `julia-1` for choices.
 That data is English and template-generated, so **compare models on the user's own labelled data**.
 
 ## Registering

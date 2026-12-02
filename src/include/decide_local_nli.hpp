@@ -57,6 +57,7 @@ struct DecideTruncation {
 	int64_t option_limit = 0;      // tokens kept per option (48, lower when the head budget is tight)
 	int64_t max_length = 0;        // sequence limit used
 	int64_t head_length = 0;       // head budget used
+	bool model_limit = false;      // max_length is the checkpoint's own limit: no setting can raise it
 	bool StateCut() const {
 		return state_kept < state_tokens;
 	}

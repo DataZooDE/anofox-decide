@@ -1,0 +1,63 @@
+# name: test/sql/decide_local_e2e_julia15.test
+# description: julia-1.5 on its real weights against upstream's own runtime (julia15 1.0.0 in SupersonicLabs/Julia-1.5 @ 2b15c0ad, fp32,
+#              padded attention): yes/no, choice and score on the eight fixture tickets and on a text longer than the model's
+#              1024 tokens, which both cut at the same place. Needs the weights in the default cache:
+#                CALL decide_download('julia-1.5');   DECIDE_REAL_WEIGHTS=1 DECIDE_CACHE_DIR=~/.cache/anofox-decide
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env DECIDE_REAL_WEIGHTS
+
+require-env DECIDE_CACHE_DIR
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_cache_dir = '${DECIDE_CACHE_DIR}';
+
+statement ok
+SET anofox_decide_device = 'cpu';
+
+query I
+SELECT count(*) FROM decide_download('julia-1.5') WHERE status = 'cached'
+----
+2
+
+statement ok
+CREATE TABLE reference(id INTEGER, refund DOUBLE, team VARCHAR, mood DOUBLE);
+
+statement ok
+INSERT INTO reference VALUES
+  (1, 0.9640514, 'other', 1.010173),
+  (2, 0.0083931, 'defect', 1.007227),
+  (3, 0.7601760, 'other', 1.052425),
+  (4, 0.3282123, 'other', 1.007261),
+  (5, 0.0656221, 'defect', 1.000002),
+  (6, 0.0622536, 'other', 1.002401),
+  (7, 0.2989485, 'other', 1.000483),
+  (8, 0.5528368, 'other', 1.017250),
+  (0, 0.2671497, 'billing', 0.818106);
+
+statement ok
+CREATE TABLE texts AS SELECT id, text FROM read_csv('test/fixtures/support_tickets.csv')
+UNION ALL SELECT 0, (SELECT string_agg('Paragraph ' || i || ': the delivery ' || i * 7 || ' was late and nobody answered our call.', ' ' ORDER BY i) FROM range(150) r(i));
+
+# The long text does not fit: an error that names the model's own limit and does not suggest a setting that cannot help.
+statement error
+SELECT decide_probability(text, 'A refund is requested.', model := 'julia-1.5') FROM texts WHERE id = 0
+----
+<REGEX>:.*the local model reads at most 1007 after the question and options \(the model's own limit = 1024\).*Fix: shorten the text, use a model with a longer window, or SET anofox_decide_on_truncate = 'ignore';.*
+
+statement ok
+SET anofox_decide_on_truncate = 'ignore';
+
+query II
+SELECT count(*), count(*) FILTER (WHERE abs(p - r.refund) > 1e-4 OR t <> r.team OR abs(s - r.mood) > 1e-4)
+FROM (SELECT id, decide_probability(text, 'A refund is requested.', model := 'julia-1.5') AS p,
+             decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'], model := 'julia-1.5') AS t,
+             decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry'], model := 'julia-1.5') AS s FROM texts)
+JOIN reference r USING (id)
+----
+9	0

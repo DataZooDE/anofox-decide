@@ -606,13 +606,14 @@ string DecideTruncationMessage(const DecideTruncation &t, const string &function
 	}
 	string what = "the text is " + std::to_string(t.state_tokens) + " tokens but the local model reads at most " +
 	              std::to_string(t.state_kept) + " after the question and options (" +
-	              (laya ? "max_len" : "anofox_decide_max_length") + " = " + std::to_string(t.max_length) + "); " +
+	              (laya ? "max_len" : t.model_limit ? "the model's own limit" : "anofox_decide_max_length") + " = " +
+	              std::to_string(t.max_length) + "); " +
 	              std::to_string(t.state_tokens - t.state_kept) + " tokens at the end would be ignored" + suffix;
 	if (laya) {
 		what += laya_note;
 	}
 	return DecideMsg(function, what,
-	                 string("shorten the text, ") + (laya ? "" : "raise anofox_decide_max_length, ") +
+	                 string("shorten the text, ") + (laya || t.model_limit ? "" : "raise anofox_decide_max_length, ") +
 	                     "use a model with a longer window, or " + ignore_hint +
 	                     " check lengths with decide_token_count(text).");
 }
@@ -630,6 +631,7 @@ struct LocalSettings {
 	shared_ptr<LayaConfig> laya_cfg;
 	int64_t max_length = 8192;
 	int64_t head_length = 512;
+	bool model_limit = false; // max_length is the checkpoint's own limit, below the setting
 	bool fail_on_truncate = true;
 	const DecideTokenizer *tok = nullptr;
 };
@@ -651,6 +653,11 @@ LocalSettings ResolveLocalSettings(ClientContext &context, const DecideModelEntr
 		}
 		if (context.TryGetCurrentSetting("anofox_decide_head_length", head_v) && !head_v.IsNull()) {
 			st.head_length = BigIntValue::Get(head_v.DefaultCastAs(LogicalType::BIGINT));
+		}
+		if (entry.max_tokens > 0 && st.max_length > entry.max_tokens) {
+			st.max_length = entry.max_tokens;
+			st.model_limit = true;
+			st.head_length = std::min<int64_t>(st.head_length, st.max_length - 5); // the settings' own rule: head + 4 < max
 		}
 	}
 	Value trunc_v;
@@ -710,6 +717,7 @@ vector<LocalRow> CollateQuestions(const LocalSettings &st, const string &state, 
 		rows.push_back({DecideCollateRow(*st.tok, state, q.instruction, options, qtype, st.max_length, st.head_length,
 		                                 laya, function, q.id, &state_ids),
 		                &q});
+		rows.back().c.truncation.model_limit = st.model_limit;
 		if (st.fail_on_truncate && rows.back().c.truncation.Any()) {
 			throw InvalidInputException(
 			    DecideTruncationMessage(rows.back().c.truncation, function, q.id, options, laya));
@@ -766,10 +774,10 @@ DecideAnswer BuildLocalAnswer(const LocalSettings &st, const DecideModelEntry &e
 	a.kind = q->kind;
 	a.model = entry.id;
 	// Calibration (laya): logits / T, T by (type, option count) bucket,
-	// falling back to the per-type temperature. julia-1: raw softmax.
-	double temp = 1.0;
+	// falling back to the per-type temperature. julia-1 profile: the checkpoint's own (1 for Julia-1).
+	const int qt = q->kind == "noul" ? 2 : (q->kind == "score" ? 1 : 0);
+	double temp = entry.temperature[qt];
 	if (st.laya) {
-		int qt = q->kind == "noul" ? 2 : (q->kind == "score" ? 1 : 0);
 		auto bucket = st.laya_cfg->temperature_by_options.find(LayaTempBucket(qt, row_scores.size()));
 		temp = bucket != st.laya_cfg->temperature_by_options.end() ? bucket->second : st.laya_cfg->temperature[qt];
 		if (!(temp > 0.0)) {

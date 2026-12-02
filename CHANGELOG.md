@@ -7,6 +7,10 @@ All notable changes to `anofox_decide` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **`julia-1.5`** (Supersonic Labs, Apache-2.0, 144 M parameters) in the local catalog: `CALL decide_download('julia-1.5');`. Much better than
+  `julia-1` at yes/no questions (refund 80.0% against 29.5% on the 200 tickets) and worse at choosing between options (routing 25.5%
+  against 37.5%), so `julia-1` stays. It reads at most 1,024 tokens; a longer text is an error that says so.
+- The guide to choosing a model shows how much describing the answer options helps (Laya multilingual routing: 62.0% to 87.5%).
 - **Provider `microsoft`**: Microsoft Decision (`Microsoft-Decision-1.1`) as a deployment in your own Foundry resource, with the key from a
   secret or `key_env`. Written from Microsoft's documentation and not verified against a live deployment yet.
 - Cloudflare's **`clef-omni`** is documented, tested live and named by the "unknown model" message.

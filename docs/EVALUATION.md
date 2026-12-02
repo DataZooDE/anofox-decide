@@ -242,3 +242,21 @@ match the earlier runs within a few tickets.
 - **D1.2 Ultra** is not significantly different from Jev on either question (p = 0.267 and 1.000) and finds every refund request.
 - **Clef-omni** is significantly behind Jev on both. It takes images, audio and video, which the functions here do not use, so for text
   `clef` is the better choice.
+
+## In-process models and option texts (2 Dec 2026)
+
+200 rows per column: the two questions on the same tickets (routing once with the option names and once with a short description of each,
+such as `'Orders: placing, changing, cancelling, tracking and delivery'`), AG News ("What is the topic of this news item?", four topics)
+and Rotten Tomatoes ("The review is positive."). Accuracy; yes/no at the 0.5 cut-off.
+
+| Model | Refund | Routing, names | Routing, descriptions | AG News | Rotten Tomatoes |
+|---|---|---|---|---|---|
+| Laya typed-decisions | 88.5% | 76.0% | 82.0% | 90.5% | 80.0% |
+| Laya multilingual | 92.0% | 62.0% | 87.5% | 89.5% | 55.5% |
+| Julia-1 | 29.5% | 37.5% | 65.0% | 83.5% | 56.5% |
+| Julia-1.5 | 80.0% | 25.5% | 28.5% | 69.5% | 75.0% |
+
+- **Julia-1.5 is not a drop-in replacement for Julia-1**: much better at yes/no questions, worse at choosing (it sends most tickets to
+  "account"). Both stay in the catalog.
+- **Describing the options helps more than switching models** for routing with Laya multilingual (+25.5 points) and Julia-1.
+- Laya multilingual's 55.5% on Rotten Tomatoes is a cut-off problem, not a ranking one (AUROC 0.902): calibrate it.
