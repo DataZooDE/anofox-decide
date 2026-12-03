@@ -6,6 +6,11 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **A scoring call with only constant arguments no longer runs while the query is planned** (#65). `EXPLAIN` sent the text to the provider, the
+  DuckDB 2.0 command line's agent mode paid for the call more than once, and a prepared statement kept returning its first answer. Such a call now
+  runs when the query runs: one request per query, however many rows it feeds.
+
 ## [2026.12.03] - 2026-12-03
 
 ### Added

@@ -64,7 +64,7 @@ LOAD anofox_decide;   -- in every new session
    requests per text. For several questions about the same text in **one** request, use `decide_answers`
    (or `decide_many`). Identical rows are sent once only **within one chunk** (2048 rows), and nothing is
    cached across queries: when texts repeat, score `SELECT DISTINCT text` and join the answers back (see
-   the recipe at the end). Store paid answers in a table instead of re-running the query.
+   the recipe at the end). Store paid answers in a table instead of re-running the query. `EXPLAIN` sends nothing.
 
 ## The three kinds
 

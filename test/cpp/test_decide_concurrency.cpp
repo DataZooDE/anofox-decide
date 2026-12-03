@@ -409,3 +409,89 @@ TEST_CASE("LATERAL decide_table and decide_answers give the same rows", "[anofox
 		}
 	}
 }
+
+// A call whose arguments are all constants must not run while the query is planned (EXPLAIN sent the text to the provider, the DuckDB 2.0 shell's
+// agent mode plans a statement twice), and must still cost one request per query, not one per chunk.
+TEST_CASE("a call with constant arguments sends nothing while it is planned, and one request when it runs",
+          "[anofox_decide][concurrency][planning]") {
+	ConcurrencyServer server(0);
+	Session s(server, "systemone");
+	const string args = "('a customer wants a refund', 'A refund is requested.', ";
+	for (const string &call : {"decide_probability" + args + "model := 'm')", "decide_decision" + args + "0.5, model := 'm')",
+	                           string("decide_many('x', '[{\"id\":\"a\",\"kind\":\"noul\",\"instruction\":\"i\"}]', model := 'm')"),
+	                           string("decide_answers('x', '[{\"id\":\"a\",\"kind\":\"noul\",\"instruction\":\"i\"}]', model := 'm')")}) {
+		INFO(call);
+		server.hits = 0;
+		s.Run("EXPLAIN SELECT " + call);
+		s.Run("EXPLAIN SELECT " + call + " FROM range(10)");
+		s.Run("EXPLAIN SELECT * FROM range(10) WHERE " + call + " IS NOT NULL");
+		REQUIRE(!s.con.Prepare("SELECT " + call)->HasError());
+		REQUIRE(server.hits == 0);
+		s.Run("SELECT " + call);
+		REQUIRE(server.hits == 1);
+	}
+	const string call = "decide_probability" + args + "model := 'm')";
+	// The text becomes a constant of the call only while the plan is optimised.
+	server.hits = 0;
+	s.Run("EXPLAIN SELECT decide_probability(t, 'A refund is requested.', model := 'm') FROM (SELECT 'a customer wants a refund' AS t)");
+	s.Run("EXPLAIN WITH x AS (SELECT 'a customer wants a refund' AS t) SELECT * FROM x WHERE decide_probability(t, 'A refund is requested.', model := 'm') > 0.5");
+	REQUIRE(server.hits == 0);
+	// One request when it runs, and each branch of a union keeps its own text.
+	const string p = "decide_probability(t, 'A refund is requested.', model := 'm')";
+	auto result = s.Run("SELECT " + p + " FROM (SELECT 'a customer wants a refund' AS t)");
+	REQUIRE(result->RowCount() == 1);
+	REQUIRE(server.hits == 1);
+	result = s.Run("SELECT t FROM (SELECT 'a customer wants a refund' AS t UNION ALL SELECT 'says thanks') WHERE " + p + " > 0.5");
+	REQUIRE(result->RowCount() == 1);
+	result = s.Run("SELECT " + p + " FROM (SELECT 'a customer wants a refund' AS t UNION ALL SELECT 'says thanks') ORDER BY 1");
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.1));
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 1).GetValue<double>() == Approx(0.9));
+
+	// Where DuckDB needs the value while it binds, the call still runs.
+	s.Run("SET VARIABLE v = decide_probability('a customer wants a refund', 'A refund is requested.', model := 'm')");
+	result = s.Run("SELECT getvariable('v')::DOUBLE");
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.9));
+	result = s.Run("SELECT * FROM range((decide_probability('a customer wants a refund', 'A refund is requested.', model := 'm') * 10)::BIGINT)");
+	REQUIRE(result->RowCount() == 9);
+	s.Run("CREATE TABLE answers (p DOUBLE)");
+	s.Run("INSERT INTO answers VALUES (decide_probability('a customer wants a refund', 'A refund is requested.', model := 'm'))");
+	result = s.Run("SELECT p FROM answers");
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.9));
+}
+
+TEST_CASE("a call with constant arguments is asked once per query, however many rows and threads", "[anofox_decide][concurrency][planning]") {
+	ConcurrencyServer server(20);
+	Session s(server, "systemone");
+	s.Run("SET threads = 4");
+	s.Run("CREATE TABLE big AS SELECT i FROM range(500000) t(i)");
+	const string call = "decide_probability('a customer wants a refund', 'A refund is requested.', model := 'm')";
+	server.hits = 0;
+	auto result = s.Run("SELECT count(*), min(p), max(p) FROM (SELECT " + call + " AS p FROM big)");
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<int64_t>() == 500000);
+	REQUIRE(duckdb_compat::ResultValue(*result, 1, 0).GetValue<double>() == Approx(0.9));
+	REQUIRE(duckdb_compat::ResultValue(*result, 2, 0).GetValue<double>() == Approx(0.9));
+	REQUIRE(server.hits == 1);
+	server.hits = 0;
+	s.Run("SELECT count(*) FROM big WHERE " + call + " > 0.5 AND i % 2 = 0");
+	REQUIRE(server.hits == 1);
+
+	// The answer belongs to one query: a prepared statement asks again.
+	auto prepared = s.con.Prepare("SELECT " + call);
+	server.hits = 0;
+	REQUIRE(!prepared->Execute()->HasError());
+	REQUIRE(!prepared->Execute()->HasError());
+	REQUIRE(server.hits == 2);
+
+	// A failure is not repeated by every chunk and thread either.
+	server.hits = 0;
+	REQUIRE_THAT(s.Error("SELECT max(decide_probability('FAIL', 'A refund is requested.', model := 'm')) FROM big"), Contains("cannot score this"));
+	REQUIRE(server.hits == 1);
+
+	// SQL around it keeps working.
+	result = s.Run("SELECT " + call + " AS p, count(*) FROM big GROUP BY p ORDER BY p");
+	REQUIRE(result->RowCount() == 1);
+	result = s.Run("SELECT " + call + " AS p, count(*) FROM big GROUP BY ALL ORDER BY ALL");
+	REQUIRE(result->RowCount() == 1);
+	result = s.Run("SELECT " + call + ", count(*) FROM big");
+	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.9));
+}

@@ -154,6 +154,7 @@ Lower the limit if your provider rate limits you. The query already halves its w
 honours `Retry-After`, and stops starting new requests after the first error (the error of the first
 failing row is the one reported). Two identical `(text, question)` pairs in one chunk cost one request;
 nothing is shared across chunks or queries, because a service need not answer the same question the same
-way twice. The defaults and ranges of these settings: [Settings](05-settings.md). Local models run one after another (or in batches with
+way twice. A call whose arguments are all constants costs one request per query, and `EXPLAIN` sends nothing.
+The defaults and ranges of these settings: [Settings](05-settings.md). Local models run one after another (or in batches with
 [`anofox_decide_batch_tokens`](03-local-models.md#batching-rows)). See
 [`examples/03_scoring_many_rows.sql`](../../examples/03_scoring_many_rows.sql).
