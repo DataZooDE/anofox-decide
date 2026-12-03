@@ -70,6 +70,18 @@ struct DecideArgsIgnoredBind<RETURN (*)(ARGS...)> {
 		return BODY();
 	}
 };
+
+// The same for a callback that does need its input: HANDLER::Bind(args...) gets whatever this DuckDB line passes.
+template <class BIND_T>
+struct DecideForwardingBind;
+
+template <class RETURN, class... ARGS>
+struct DecideForwardingBind<RETURN (*)(ARGS...)> {
+	template <class HANDLER>
+	static RETURN Call(ARGS... args) {
+		return HANDLER::Bind(args...);
+	}
+};
 } // namespace anofox
 } // namespace duckdb
 

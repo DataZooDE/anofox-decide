@@ -13,9 +13,15 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/transaction/transaction_context.hpp"
 #include "duckdb_compat.hpp"
 
 #include <cmath>
+#include <exception>
+#include <mutex>
 
 namespace duckdb {
 namespace anofox {
@@ -72,6 +78,83 @@ DecideQuestion BinaryQuestion(const string &question) {
 	return q;
 }
 
+// A scoring call whose arguments are all constants runs when the query runs, not while it is planned. DuckDB evaluates such a call during planning,
+// unless the function is VOLATILE: EXPLAIN sent the text to the provider, the DuckDB 2.0 shell's agent mode (which plans a statement before it runs
+// it) paid twice, and a prepared statement kept the first answer. Marking the functions VOLATILE is no way out, because DuckDB then scores a column
+// again for every repetition of the call in the query. So:
+//   - a call that is constant when it is bound is marked on its own (ScoringBind);
+//   - a call that turns constant later (the optimizer replaced its column by a constant) refuses to run during planning, which makes the optimizer
+//     leave it alone (ConstantCall);
+//   - both reach every chunk of every thread at run time and share one answer, or one failure, per query (ConstantCallAnswer).
+struct ConstantCallAnswer {
+	std::mutex lock;
+	optional_idx query;
+	vector<DecideAnswer> answers;
+	std::exception_ptr error;
+};
+
+struct ScoringCallData : public FunctionData {
+	explicit ScoringCallData(bool constant_at_bind_p) : constant_at_bind(constant_at_bind_p) {
+	}
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ScoringCallData>(constant_at_bind); // not the answer: the optimizer may put another constant into each copy
+	}
+	bool Equals(const FunctionData &) const override {
+		return true; // the arguments tell two calls apart
+	}
+	const bool constant_at_bind;
+	mutable ConstantCallAnswer answer;
+};
+
+//! A call's bind data: BindInfo() on DuckDB 2.x, the bind_info member before.
+template <class EXPRESSION>
+auto BindDataOf(const EXPRESSION &expr, int) -> decltype(expr.BindInfo().get()) {
+	return expr.BindInfo().get();
+}
+template <class EXPRESSION>
+auto BindDataOf(const EXPRESSION &expr, long) -> decltype(expr.bind_info.get()) {
+	return expr.bind_info.get();
+}
+
+//! The shared answer of a call whose arguments are all constants, null for any other call. Throws when the optimizer tries to evaluate a call that only
+//! turned constant during planning: it evaluates without an input chunk, and takes an error as "not now".
+ConstantCallAnswer *ConstantCall(ExpressionState &state) {
+	bool constant = true;
+	ExpressionIterator::EnumerateChildren(state.expr, [&](const Expression &argument) { constant = constant && argument.IsFoldable(); });
+	if (!constant) {
+		return nullptr;
+	}
+	auto &data = BindDataOf(state.expr.Cast<BoundFunctionExpression>(), 0)->Cast<ScoringCallData>();
+	if (!data.constant_at_bind && !state.root.executor->chunk) {
+		throw InvalidInputException("anofox_decide: a scoring call does not run while the query is planned");
+	}
+	return &data.answer;
+}
+
+//! The answers to a chunk's requests. `constant` is set when they are all the same request, see ConstantCallAnswer.
+vector<vector<DecideAnswer>> Evaluate(ClientContext &context, const char *function, const vector<DecideBatchRequest> &requests,
+                                      ConstantCallAnswer *constant) {
+	if (!constant || requests.empty()) {
+		return DecideEvaluateBatch(context, requests, function);
+	}
+	const idx_t query = context.transaction.GetActiveQuery();
+	std::lock_guard<std::mutex> guard(constant->lock);
+	if (!constant->query.IsValid() || constant->query.GetIndex() != query) {
+		constant->answers.clear();
+		constant->error = nullptr;
+		try {
+			constant->answers = DecideEvaluateBatch(context, {requests[0]}, function)[0];
+		} catch (...) {
+			constant->error = std::current_exception();
+		}
+		constant->query = query;
+	}
+	if (constant->error) {
+		std::rethrow_exception(constant->error);
+	}
+	return vector<vector<DecideAnswer>>(requests.size(), constant->answers);
+}
+
 // The three passes every scalar shares, so a chunk of rows is evaluated at once instead of row by row
 // (identical rows sent once, remote requests concurrent; see DecideEvaluateBatch):
 //   1. build(i, request) validates row i and fills its request, or sets the NULL result and returns false;
@@ -79,7 +162,8 @@ DecideQuestion BinaryQuestion(const string &question) {
 //   3. emit(i, request, answers) checks and writes the result of row i, in row order.
 // Validation errors are raised in row order before any request is sent.
 template <class BUILD, class EMIT>
-void EvaluateRows(ClientContext &context, const char *function, idx_t count, BUILD &&build, EMIT &&emit) {
+void EvaluateRows(ExpressionState &state, const char *function, idx_t count, BUILD &&build, EMIT &&emit) {
+	auto constant = ConstantCall(state);
 	vector<DecideBatchRequest> requests;
 	vector<idx_t> rows;
 	for (idx_t i = 0; i < count; i++) {
@@ -89,7 +173,7 @@ void EvaluateRows(ClientContext &context, const char *function, idx_t count, BUI
 			rows.push_back(i);
 		}
 	}
-	auto answers = DecideEvaluateBatch(context, requests, function);
+	auto answers = Evaluate(state.GetContext(), function, requests, constant);
 	for (idx_t k = 0; k < rows.size(); k++) {
 		emit(rows[k], requests[k], answers[k]);
 	}
@@ -108,7 +192,7 @@ void DecideProbabilityFun(DataChunk &args, ExpressionState &state, Vector &resul
 	string def = DecideDefaultModel(context);
 	DecideModelCache cache{DecideRegistry::Get(context)};
 	EvaluateRows(
-	    context, "decide_probability", args.size(),
+	    state, "decide_probability", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto question_v = args.data[1].GetValue(i);
@@ -138,7 +222,7 @@ void DecideScoreFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	string def = DecideDefaultModel(context);
 	DecideModelCache cache{DecideRegistry::Get(context)};
 	EvaluateRows(
-	    context, "decide_score", args.size(),
+	    state, "decide_score", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto question_v = args.data[1].GetValue(i);
@@ -197,7 +281,7 @@ void DecideDecisionFun(DataChunk &args, ExpressionState &state, Vector &result) 
 	DecideModelCache cache{DecideRegistry::Get(context)};
 	vector<double> thresholds(args.size(), 0.0);
 	EvaluateRows(
-	    context, "decide_decision", args.size(),
+	    state, "decide_decision", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto question_v = args.data[1].GetValue(i);
@@ -243,7 +327,7 @@ static void DecideChoiceCore(const char *func, bool as_map, DataChunk &args, Exp
 	string def = DecideDefaultModel(context);
 	DecideModelCache cache{DecideRegistry::Get(context)};
 	EvaluateRows(
-	    context, func, args.size(),
+	    state, func, args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto question_v = args.data[1].GetValue(i);
@@ -327,7 +411,7 @@ void DecideManyFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	DecideModelCache cache{DecideRegistry::Get(context)};
 	idx_t max_questions = DecideMaxQuestions(context);
 	EvaluateRows(
-	    context, "decide_many", args.size(),
+	    state, "decide_many", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto questions_v = args.data[1].GetValue(i);
@@ -361,7 +445,7 @@ void DecideAnswersFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	const auto struct_type = DecideAnswerStructType();
 	const auto list_type = LogicalType::LIST(struct_type);
 	EvaluateRows(
-	    context, "decide_answers", args.size(),
+	    state, "decide_answers", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
 		    auto state_v = args.data[0].GetValue(i);
 		    auto questions_v = args.data[1].GetValue(i);
@@ -496,13 +580,47 @@ void DecideRegisterModelFun(DataChunk &args, ExpressionState &state, Vector &res
 		return nullptr;                                                                                         \
 	}                                                                                                           \
 	constexpr bind_scalar_function_t FN = &DecideArgsIgnoredBind<bind_scalar_function_t>::Call<&FN##Body>;
-DECIDE_SCALAR_TELEMETRY_BIND(DecideProbabilityBind, "decide_probability")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideChoiceBind, "decide_choice")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideChoiceDistributionBind, "decide_choice_distribution")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideScoreBind, "decide_score")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideDecisionBind, "decide_decision")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideManyBind, "decide_many")
-DECIDE_SCALAR_TELEMETRY_BIND(DecideAnswersBind, "decide_answers")
+
+//! Marks a call whose arguments are all constants as VOLATILE, so it is not evaluated while the query is planned (see ScoringCallData).
+template <class FUNCTION>
+unique_ptr<FunctionData> ScoringBindCall(FUNCTION &bound_function, const vector<unique_ptr<Expression>> &arguments) {
+	bool constant = true;
+	for (auto &argument : arguments) {
+		constant = constant && argument->IsFoldable();
+	}
+	if (constant) {
+		duckdb_compat::SetStability(bound_function, FunctionStability::VOLATILE);
+	}
+	return make_uniq<ScoringCallData>(constant);
+}
+
+struct ScoringBind {
+	template <class FUNCTION>
+	static unique_ptr<FunctionData> Bind(ClientContext &, FUNCTION &bound_function, vector<unique_ptr<Expression>> &arguments) { // DuckDB 1.x
+		return ScoringBindCall(bound_function, arguments);
+	}
+	template <class INPUT>
+	static unique_ptr<FunctionData> Bind(INPUT &input) { // DuckDB 2.x
+		return ScoringBindCall(input.GetBoundFunction(), input.GetArguments());
+	}
+};
+
+#define DECIDE_SCORING_BIND(FN, NAME)                                                                           \
+	struct FN##Handler {                                                                                        \
+		template <class... ARGS>                                                                                \
+		static unique_ptr<FunctionData> Bind(ARGS &...args) {                                                   \
+			PostHogTelemetry::Instance().RecordFunctionCall(NAME);                                               \
+			return ScoringBind::Bind(args...);                                                                  \
+		}                                                                                                       \
+	};                                                                                                          \
+	constexpr bind_scalar_function_t FN = &DecideForwardingBind<bind_scalar_function_t>::Call<FN##Handler>;
+DECIDE_SCORING_BIND(DecideProbabilityBind, "decide_probability")
+DECIDE_SCORING_BIND(DecideChoiceBind, "decide_choice")
+DECIDE_SCORING_BIND(DecideChoiceDistributionBind, "decide_choice_distribution")
+DECIDE_SCORING_BIND(DecideScoreBind, "decide_score")
+DECIDE_SCORING_BIND(DecideDecisionBind, "decide_decision")
+DECIDE_SCORING_BIND(DecideManyBind, "decide_many")
+DECIDE_SCORING_BIND(DecideAnswersBind, "decide_answers")
 DECIDE_SCALAR_TELEMETRY_BIND(DecideRegisterModelBind, "decide_register_model")
 DECIDE_SCALAR_TELEMETRY_BIND(DecideUnregisterModelBind, "decide_unregister_model")
 
