@@ -51,6 +51,10 @@ string DecideDefaultMirrorBaseURL() {
 	return string("https://huggingface.co/datazoo/anofox-decide-models/resolve/") + kMirrorRevision;
 }
 
+string DecideFileUrlPath(const string &url) {
+	return url.substr(7);
+}
+
 //--- The catalog ---------------------------------------------------------------
 // Revisions, sizes and sha256 come from the Hugging Face API (tree/<revision>?recursive=1, lfs.oid) and from
 // hashing the small non-LFS files at the pinned revision. Bump a revision only together with its sizes, hashes
@@ -452,7 +456,7 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 		have = 0;
 	};
 	if (using_mirror && url.rfind("file://", 0) == 0 && have < file.size) {
-		const fs::path source(url.substr(7));
+		const fs::path source(DecideFileUrlPath(url));
 		if (!fs::exists(source, ec) && !ec) {
 			fallback();
 		} else {

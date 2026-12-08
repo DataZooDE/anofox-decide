@@ -685,6 +685,15 @@ TEST_CASE("decide_download explains a 404 and an unreachable host", "[anofox_dec
 
 namespace {
 
+// A file:/// URL for a local directory on every platform (C:\\x -> file:///C:/x, /tmp/x -> file:///tmp/x).
+string FileUrlFor(const string &path) {
+	auto generic = fs::path(path).generic_string();
+	if (!generic.empty() && generic[0] == '/') {
+		generic.erase(0, 1);
+	}
+	return "file:///" + generic;
+}
+
 struct MirrorTempDir {
 	string path = TempDir("mirror");
 	~MirrorTempDir() {
@@ -774,6 +783,14 @@ struct MirrorHFTokenGuard {
 
 } // namespace
 
+TEST_CASE("decide file mirror URLs map to local paths on every platform", "[anofox_decide][catalog][mirror]") {
+	CHECK(DecideFileUrlPath("file:///tmp/staging/julia-1/model.safetensors") == "/tmp/staging/julia-1/model.safetensors");
+	// Windows: a drive letter follows the third slash and must not keep it (issue seen on windows_amd64 CI).
+	CHECK(DecideFileUrlPath("file:///C:/Users/ci/staging/julia-1/tokenizer.json") ==
+	      "C:/Users/ci/staging/julia-1/tokenizer.json");
+	CHECK(DecideFileUrlPath("file:///d:/staging") == "d:/staging");
+}
+
 TEST_CASE("decide mirror defaults to the pinned datazoo repository", "[anofox_decide][catalog][mirror]") {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<AnofoxDecideExtension>();
@@ -810,7 +827,7 @@ TEST_CASE("decide mirror reads a file staging directory without HTTP", "[anofox_
 		std::ofstream out(staging.path + "/" + test.entry.id + "/" + file.local_name, std::ios::binary);
 		out << TinyFiles().at(file.local_name);
 	}
-	test.SetMirror("file://" + staging.path);
+	test.SetMirror(FileUrlFor(staging.path));
 	test.Download();
 	CHECK(test.upstream.hits == 0);
 	CHECK(test.mirror.hits == 0);
@@ -854,7 +871,7 @@ TEST_CASE("decide mirror sha mismatch is terminal and never falls back", "[anofo
 			std::ofstream out(staging.path + "/" + test.entry.id + "/" + file.local_name, std::ios::binary);
 			out << bytes;
 		}
-		test.SetMirror("file://" + staging.path);
+		test.SetMirror(FileUrlFor(staging.path));
 	}
 	auto result = test.con.Query("CALL decide_download('julia-1')");
 	CHECK(result->HasError());

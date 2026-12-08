@@ -55,6 +55,8 @@ bool DecideCatalogFind(const string &id, DecideCatalogEntry &out);
 vector<string> DecideCatalogIds();
 bool DecideCatalogMirrored(const string &id);
 string DecideDefaultMirrorBaseURL();
+//! The local path of a file:/// URL (file:///tmp/x -> /tmp/x, file:///C:/x -> C:/x).
+string DecideFileUrlPath(const string &url);
 
 //! TEST HOOK, never called by the extension: replaces the catalog by `entries` (pointing at a loopback server)
 //! until called again with an empty vector.
