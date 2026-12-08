@@ -113,8 +113,7 @@ Their weights and runtime sidecars keep exactly the catalog's original SHA-256 a
 the pinned Laya files contain F16 tensors, widened losslessly to fp32 by the existing loader. No conversion
 or quantization job runs at first use. Julia 1.5 and Julia 2 still use their original upstream repositories.
 
-The mirror URL pins a commit, never `main`. Until the orchestrator uploads the staging directory, the
-source uses the explicit `TODO_HF_MIRROR_COMMIT` placeholder. A 404 or connection/read failure falls back
+The mirror URL pins a commit, never `main`: `5a864c8837692ae6662a5afaad8bb67408897845`. A 404 or connection/read failure falls back
 to the original pinned upstream URL, with the same expected hash. SHA-256 or size mismatches, authorization
 errors and TLS verification failures stop the download; they do not retry another source.
 

@@ -46,8 +46,8 @@ bool DecideCatalogMirrored(const string &id) {
 }
 
 string DecideDefaultMirrorBaseURL() {
-	// TODO: replace with the uploaded datazoo/anofox-decide-models commit before release. Never use main.
-	static const char *kMirrorRevision = "TODO_HF_MIRROR_COMMIT";
+	// The published commit of datazoo/anofox-decide-models; never a moving branch.
+	static const char *kMirrorRevision = "5a864c8837692ae6662a5afaad8bb67408897845";
 	return string("https://huggingface.co/datazoo/anofox-decide-models/resolve/") + kMirrorRevision;
 }
 

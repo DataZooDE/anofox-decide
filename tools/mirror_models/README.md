@@ -48,7 +48,6 @@ CALL decide_download('laya-multilingual');
 CALL decide_download('laya-typed-decisions');
 ```
 
-Consumers retain the original upstream cache revision. Before release, the orchestrator must upload,
-record the resulting commit, and replace `TODO_HF_MIRROR_COMMIT` in `DecideDefaultMirrorBaseURL()` and the
-settings documentation. Never use `main`. The staged manifest has `hf_revision: null` because it cannot
+Consumers retain the original upstream cache revision. After an upload, record the resulting commit in
+`DecideDefaultMirrorBaseURL()`, its test and the settings documentation. Never use `main`. The staged manifest has `hf_revision: null` because it cannot
 embed the commit that contains itself. The extension's commit pin is the consumer's authority.
