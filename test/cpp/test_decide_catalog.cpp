@@ -63,6 +63,12 @@ QueryResult &Res(unique_ptr<RESULT> &&r) {
 
 // "<name>" out of /<repo>/resolve/<rev>/<name> or /cdn/<name>.
 string FileOf(const string &path) {
+	for (const auto &id : {"julia-1", "laya-multilingual", "laya-typed-decisions"}) {
+		const string prefix = string("/") + id + "/";
+		if (path.rfind(prefix, 0) == 0) {
+			return path.substr(prefix.size());
+		}
+	}
 	auto at = path.find("/resolve/");
 	if (at != string::npos) {
 		auto rev_end = path.find('/', at + 9);
@@ -116,12 +122,13 @@ class FileServer {
 public:
 	explicit FileServer(std::map<string, string> files_p, Mode mode_p = Mode::Plain)
 	    : files(std::move(files_p)), mode(mode_p) {
-		svr.Get(R"(/test/model/resolve/[0-9a-f]+/.+)",
+		svr.Get(R"(/(test/model/resolve/[0-9a-f]+|julia-1|laya-multilingual|laya-typed-decisions)/.+)",
 		        [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
 			        hits++;
 			        {
 				        std::lock_guard<std::mutex> guard(lock);
 				        resolve_auth.push_back(req.get_header_value("Authorization"));
+				        resolve_paths.push_back(req.path);
 			        }
 			        if (mode == Mode::NotFound) {
 				        res.status = 404;
@@ -196,6 +203,7 @@ public:
 	string redirect_base;
 	// The Authorization header of every request ("" when none was sent).
 	vector<string> resolve_auth;
+	vector<string> resolve_paths;
 	vector<string> cdn_auth;
 	vector<string> final_auth;
 	// When set, /cdn/<file> redirects on to back_base + "/final/<file>" instead of serving it.
@@ -672,6 +680,377 @@ TEST_CASE("decide_download explains a 404 and an unreachable host", "[anofox_dec
 		REQUIRE_THAT(msg, Contains("Fix: check the network connection"));
 		REQUIRE_THAT(msg, Contains("HTTPS_PROXY"));
 		fs::remove_all(cache);
+	}
+}
+
+namespace {
+
+struct MirrorTempDir {
+	string path = TempDir("mirror");
+	~MirrorTempDir() {
+		std::error_code ec;
+		fs::remove_all(path, ec);
+	}
+};
+
+// Test entries retain their upstream repo/revision/file paths, including a different upstream layout.
+DecideCatalogEntry MirrorUpstreamEntry(FileServer &upstream, const string &id) {
+	auto entry = TestEntry(upstream, id);
+	std::map<string, string> renamed;
+	for (auto &file : entry.files) {
+		file.repo_path = "original/" + file.local_name;
+		renamed[file.repo_path] = upstream.files.at(file.local_name);
+	}
+	upstream.files = std::move(renamed);
+	return entry;
+}
+
+struct MirrorDownloadCase {
+	FileServer upstream;
+	FileServer mirror;
+	DecideCatalogEntry entry;
+	CatalogGuard guard;
+	MirrorTempDir cache;
+	DuckDB db {nullptr};
+	Connection con {db};
+
+	explicit MirrorDownloadCase(Mode mirror_mode = Mode::Plain, const string &id = "julia-1")
+	    : upstream(TinyFiles()), mirror(TinyFiles(), mirror_mode), entry(MirrorUpstreamEntry(upstream, id)),
+	      guard({entry}) {
+		db.LoadStaticExtension<AnofoxDecideExtension>();
+		REQUIRE_NO_FAIL(con.Query("SET anofox_decide_cache_dir = '" + cache.path + "'"));
+	}
+
+	void SetMirror(const string &base) {
+		auto result = con.Query("SET anofox_decide_mirror_base_url = '" + base + "'");
+		INFO(result->GetError());
+		// Nonfatal so source-selection assertions still run when configuration itself is broken.
+		CHECK_FALSE(result->HasError());
+	}
+
+	void Download(const string &status = "downloaded") {
+		auto result = con.Query("CALL decide_download('" + entry.id + "')");
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(result->RowCount() == entry.files.size());
+		for (idx_t i = 0; i < result->RowCount(); i++) {
+			CHECK(duckdb_compat::ResultValue(*result, 3, i).ToString() == status);
+			const auto path = duckdb_compat::ResultValue(*result, 4, i).ToString();
+			CHECK(ReadFile(path) == TinyFiles().at(fs::path(path).filename().string()));
+		}
+	}
+
+	void CheckUpstreamPaths() {
+		REQUIRE(upstream.resolve_paths.size() == entry.files.size());
+		for (idx_t i = 0; i < entry.files.size(); i++) {
+			CHECK(upstream.resolve_paths[i] ==
+			      "/test/model/resolve/" + string(kRevision) + "/" + entry.files[i].repo_path);
+		}
+	}
+};
+
+struct MirrorHFTokenGuard {
+	bool present = std::getenv("HF_TOKEN") != nullptr;
+	string saved = present ? std::getenv("HF_TOKEN") : "";
+
+	explicit MirrorHFTokenGuard(const string &value) {
+#ifdef _WIN32
+		_putenv_s("HF_TOKEN", value.c_str());
+#else
+		setenv("HF_TOKEN", value.c_str(), 1);
+#endif
+	}
+	~MirrorHFTokenGuard() {
+#ifdef _WIN32
+		_putenv_s("HF_TOKEN", saved.c_str());
+#else
+		if (present) {
+			setenv("HF_TOKEN", saved.c_str(), 1);
+		} else {
+			unsetenv("HF_TOKEN");
+		}
+#endif
+	}
+};
+
+} // namespace
+
+TEST_CASE("decide mirror defaults to the pinned datazoo repository", "[anofox_decide][catalog][mirror]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	auto result = con.Query("SELECT current_setting('anofox_decide_mirror_base_url')");
+	REQUIRE_NO_FAIL(*result);
+	const auto base = duckdb_compat::ResultValue(*result, 0, 0).ToString();
+	const string prefix = "https://huggingface.co/datazoo/anofox-decide-models/resolve/";
+	REQUIRE(base.rfind(prefix, 0) == 0);
+	const auto revision = base.substr(prefix.size());
+	// An explicit unpublished placeholder is allowed until the orchestrator uploads. No moving branch.
+	CHECK((revision == "TODO_HF_MIRROR_COMMIT" ||
+	       (revision.size() == 40 && revision.find_first_not_of("0123456789abcdef") == string::npos)));
+}
+
+TEST_CASE("decide mirror uses each model subfolder before upstream", "[anofox_decide][catalog][mirror]") {
+	for (const auto &id : {"julia-1", "laya-multilingual", "laya-typed-decisions"}) {
+		INFO(id);
+		MirrorDownloadCase test(Mode::Plain, id);
+		test.SetMirror(test.mirror.Base());
+		test.Download();
+		CHECK(test.upstream.hits == 0);
+		CHECK(test.mirror.hits == test.entry.files.size());
+		for (idx_t i = 0; i < test.mirror.resolve_paths.size(); i++) {
+			CHECK(test.mirror.resolve_paths[i] == string("/") + id + "/" + test.entry.files[i].local_name);
+		}
+	}
+}
+
+TEST_CASE("decide mirror reads a file staging directory without HTTP", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test;
+	MirrorTempDir staging;
+	fs::create_directories(staging.path + "/" + test.entry.id);
+	for (const auto &file : test.entry.files) {
+		std::ofstream out(staging.path + "/" + test.entry.id + "/" + file.local_name, std::ios::binary);
+		out << TinyFiles().at(file.local_name);
+	}
+	test.SetMirror("file://" + staging.path);
+	test.Download();
+	CHECK(test.upstream.hits == 0);
+	CHECK(test.mirror.hits == 0);
+}
+
+TEST_CASE("decide mirror falls back to pinned upstream on 404", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test(Mode::NotFound);
+	test.SetMirror(test.mirror.Base());
+	test.Download();
+	CHECK(test.mirror.hits == test.entry.files.size());
+	test.CheckUpstreamPaths();
+}
+
+TEST_CASE("decide mirror falls back to pinned upstream on connection error", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test;
+	// Close an allocated server port rather than assuming a well-known port is unused.
+	duckdb_httplib_openssl::Server refused;
+	const auto port = refused.bind_to_any_port("127.0.0.1");
+	REQUIRE(port > 0);
+	refused.stop();
+	test.SetMirror("http://127.0.0.1:" + std::to_string(port));
+	test.Download();
+	test.CheckUpstreamPaths();
+}
+
+TEST_CASE("decide mirror sha mismatch is terminal and never falls back", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test;
+	MirrorTempDir staging;
+	const auto &bad = test.entry.files.front();
+	SECTION("HTTP mirror") {
+		test.mirror.files[bad.local_name][0] ^= 1; // same length; fail the hash, not the size check
+		test.SetMirror(test.mirror.Base());
+	}
+	SECTION("file mirror") {
+		fs::create_directories(staging.path + "/" + test.entry.id);
+		for (const auto &file : test.entry.files) {
+			auto bytes = TinyFiles().at(file.local_name);
+			if (file.local_name == bad.local_name) {
+				bytes[0] ^= 1;
+			}
+			std::ofstream out(staging.path + "/" + test.entry.id + "/" + file.local_name, std::ios::binary);
+			out << bytes;
+		}
+		test.SetMirror("file://" + staging.path);
+	}
+	auto result = test.con.Query("CALL decide_download('julia-1')");
+	CHECK(result->HasError());
+	if (result->HasError()) {
+		CHECK_THAT(result->GetError(), Contains("sha256"));
+		CHECK_THAT(result->GetError(), Contains(bad.sha256));
+	}
+	CHECK(test.upstream.hits == 0);
+	const auto path = DecideCatalogModelDir(test.cache.path, test.entry) + "/" + bad.local_name;
+	CHECK_FALSE(fs::exists(path));
+	CHECK_FALSE(fs::exists(path + ".part"));
+}
+
+TEST_CASE("decide mirror fallback verifies the original sha256", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test(Mode::NotFound);
+	test.upstream.files[test.entry.files.front().repo_path][0] ^= 1;
+	test.SetMirror(test.mirror.Base());
+	auto result = test.con.Query("CALL decide_download('julia-1')");
+	REQUIRE(result->HasError());
+	CHECK_THAT(result->GetError(), Contains("sha256"));
+	CHECK_THAT(result->GetError(), Contains(test.entry.files.front().sha256));
+	CHECK(test.mirror.hits == 1);
+	CHECK(test.upstream.hits == 1);
+}
+
+TEST_CASE("decide mirror reuses the pre-mirror cache without any download", "[anofox_decide][catalog][mirror]") {
+	MirrorDownloadCase test;
+	// Seed the actual old path independently of DecideCatalogModelDir, which must not move to the mirror revision.
+	const auto old_dir = test.cache.path + "/julia-1/" + string(kRevision).substr(0, 12);
+	fs::create_directories(old_dir);
+	for (const auto &file : test.entry.files) {
+		std::ofstream out(old_dir + "/" + file.local_name, std::ios::binary);
+		out << TinyFiles().at(file.local_name);
+	}
+	test.SetMirror(test.mirror.Base());
+	test.Download("cached");
+	CHECK(DecideCatalogModelDir(test.cache.path, test.entry) == old_dir);
+	CHECK(test.mirror.hits == 0);
+	CHECK(test.upstream.hits == 0);
+}
+
+TEST_CASE("decide mirror scopes HF_TOKEN and host secrets across fallback",
+          "[anofox_decide][catalog][mirror][secret]") {
+	MirrorHFTokenGuard token("hf_mirror_test_env");
+	MirrorDownloadCase test(Mode::NotFound);
+	// Different hostnames as well as ports: secret lookup scopes by host, TokenMayGo scopes by origin.
+	test.entry.base_url = "http://localhost:" + std::to_string(test.upstream.port);
+	DecideCatalogSetTestEntries({test.entry});
+	test.SetMirror(test.mirror.Base());
+	string upstream_header;
+	string mirror_header;
+	SECTION("HF_TOKEN is never sent to either non-HF host") {
+	}
+	SECTION("upstream secret does not leak to mirror") {
+		REQUIRE_NO_FAIL(test.con.Query("CREATE SECRET hf (TYPE anofox_decide, SERVICE 'huggingface', "
+		                               "API_KEY 'hf_upstream_only', SCOPE 'localhost')"));
+		upstream_header = "Bearer hf_upstream_only";
+	}
+	SECTION("mirror secret does not leak to upstream fallback") {
+		REQUIRE_NO_FAIL(test.con.Query("CREATE SECRET hf (TYPE anofox_decide, SERVICE 'huggingface', "
+		                               "API_KEY 'hf_mirror_only', SCOPE '127.0.0.1')"));
+		mirror_header = "Bearer hf_mirror_only";
+	}
+	test.Download();
+	CHECK(test.mirror.resolve_auth.size() == test.entry.files.size());
+	CHECK(test.upstream.resolve_auth.size() == test.entry.files.size());
+	for (const auto &header : test.mirror.resolve_auth) {
+		CHECK(header == mirror_header);
+	}
+	for (const auto &header : test.upstream.resolve_auth) {
+		CHECK(header == upstream_header);
+	}
+}
+
+TEST_CASE("decide mirror drops tokens permanently after cross-origin redirects",
+          "[anofox_decide][catalog][mirror][secret]") {
+	MirrorDownloadCase test;
+	FileServer cdn(TinyFiles());
+	FileServer *origin = &test.mirror;
+	SECTION("mirror redirect chain") {
+		test.mirror.mode = Mode::Redirect;
+	}
+	SECTION("upstream fallback redirect chain") {
+		test.mirror.mode = Mode::NotFound;
+		test.upstream.mode = Mode::Redirect;
+		origin = &test.upstream;
+	}
+	origin->redirect_base = cdn.Base();
+	cdn.back_base = origin->Base();
+	test.SetMirror(test.mirror.Base());
+	REQUIRE_NO_FAIL(test.con.Query("CREATE SECRET hf (TYPE anofox_decide, SERVICE 'huggingface', "
+	                               "API_KEY 'hf_origin_only', SCOPE '127.0.0.1')"));
+	test.Download();
+	CHECK(test.mirror.hits == test.entry.files.size());
+	REQUIRE(origin->resolve_auth.size() == test.entry.files.size());
+	REQUIRE(cdn.cdn_auth.size() == test.entry.files.size());
+	REQUIRE(origin->final_auth.size() == test.entry.files.size());
+	for (const auto &header : origin->resolve_auth) {
+		CHECK(header == "Bearer hf_origin_only");
+	}
+	for (const auto &header : cdn.cdn_auth) {
+		CHECK(header.empty());
+	}
+	for (const auto &header : origin->final_auth) {
+		CHECK(header.empty());
+	}
+}
+
+TEST_CASE("decide mirror keeps tokens on same-origin redirects", "[anofox_decide][catalog][mirror][secret]") {
+	MirrorDownloadCase test;
+	FileServer *origin = &test.mirror;
+	SECTION("mirror") {
+		test.mirror.mode = Mode::Redirect;
+	}
+	SECTION("upstream fallback") {
+		test.mirror.mode = Mode::NotFound;
+		test.upstream.mode = Mode::Redirect;
+		origin = &test.upstream;
+	}
+	test.SetMirror(test.mirror.Base());
+	REQUIRE_NO_FAIL(test.con.Query("CREATE SECRET hf (TYPE anofox_decide, SERVICE 'huggingface', "
+	                               "API_KEY 'hf_same_origin', SCOPE '127.0.0.1')"));
+	test.Download();
+	CHECK(test.mirror.hits == test.entry.files.size());
+	REQUIRE(origin->cdn_auth.size() == test.entry.files.size());
+	for (const auto &header : origin->cdn_auth) {
+		CHECK(header == "Bearer hf_same_origin");
+	}
+}
+
+TEST_CASE("decide mirror leaves other catalog models on upstream", "[anofox_decide][catalog][mirror]") {
+	for (const auto &id : {"julia-1.5", "julia-2"}) {
+		INFO(id);
+		MirrorDownloadCase test(Mode::Plain, id);
+		test.SetMirror(test.mirror.Base());
+		test.Download();
+		CHECK(test.mirror.hits == 0);
+		test.CheckUpstreamPaths();
+	}
+}
+
+TEST_CASE("decide mirror preserves the upstream artifact and license contract", "[anofox_decide][catalog][mirror]") {
+	struct Expected {
+		string id, repo, revision, attribution;
+		vector<DecideCatalogFile> files;
+	};
+	const string tokenizer_sha = "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f";
+	const vector<Expected> expected = {
+	    {"julia-1",
+		 "SupersonicLabs/Julia-1",
+		 "a85b127321d580d65176c89ced8273f305745d85",
+		 "Julia-1 by Supersonic Labs (https://huggingface.co/SupersonicLabs/Julia-1)",
+		 {{"model.safetensors", "model.safetensors", 577189056,
+		   "df853bf7fe424420011f3d0c47a05d7341aa9eefa7fb9f203ea4aada4ad95b72"},
+		  {"tokenizer/tokenizer.json", "tokenizer.json", 34363188, tokenizer_sha}}},
+	    {"laya-multilingual",
+		 "convaiinnovations/laya",
+		 "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851",
+		 "Laya by ConvAI Innovations (https://huggingface.co/convaiinnovations/laya)",
+		 {{"multilingual/model.safetensors", "model.safetensors", 643835514,
+		   "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204"},
+		  {"multilingual/tokenizer/tokenizer.json", "tokenizer.json", 34363188, tokenizer_sha},
+		  {"multilingual/rl_agent_config.json", "rl_agent_config.json", 472,
+		   "25061739243b617ad88d1219ba6f8a9c86c5881ca28df024fa2d9b3b2fcc30c6"}}},
+	    {"laya-typed-decisions",
+		 "convaiinnovations/laya",
+		 "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851",
+		 "Laya by ConvAI Innovations (https://huggingface.co/convaiinnovations/laya)",
+		 {{"typed-decisions/model.safetensors", "model.safetensors", 842609220,
+		   "4fa56de72383a9d3efa9cfa78955733c81b9fc8067a587ca4beb82c78107a24e"},
+		  {"typed-decisions/tokenizer/tokenizer.json", "tokenizer.json", 3583228,
+		   "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30"},
+		  {"typed-decisions/rl_agent_config.json", "rl_agent_config.json", 847,
+		   "ebf0cd524d92342a6be5e48e9fca3d7c2babfb5a56ccd79d2171ef5d8c7f7be8"}}}};
+	for (const auto &want : expected) {
+		INFO(want.id);
+		DecideCatalogEntry entry;
+		REQUIRE(DecideCatalogFind(want.id, entry));
+		CHECK(entry.repo == want.repo);
+		CHECK(entry.revision == want.revision);
+		CHECK(entry.license == "Apache-2.0");
+		CHECK_THAT(entry.attribution, Contains(want.attribution));
+		CHECK(DecideCatalogModelDir("cache", entry) == "cache/" + want.id + "/" + want.revision.substr(0, 12));
+		REQUIRE(entry.files.size() == want.files.size());
+		for (idx_t i = 0; i < want.files.size(); i++) {
+			CHECK(entry.files[i].repo_path == want.files[i].repo_path);
+			CHECK(entry.files[i].local_name == want.files[i].local_name);
+			CHECK(entry.files[i].size == want.files[i].size);
+			CHECK(entry.files[i].sha256 == want.files[i].sha256);
+		}
+	}
+	// Phase 6: 19/400, 8/400, 1/48 changed decisions; all fail the zero-change gate.
+	for (const auto &id : DecideCatalogIds()) {
+		CHECK(id.find("q8") == string::npos);
+		CHECK(id.find("q6") == string::npos);
 	}
 }
 
