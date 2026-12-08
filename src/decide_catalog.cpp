@@ -41,6 +41,16 @@ idx_t DecideCatalogEntry::TotalBytes() const {
 	return total;
 }
 
+bool DecideCatalogMirrored(const string &id) {
+	return id == "julia-1" || id == "laya-multilingual" || id == "laya-typed-decisions";
+}
+
+string DecideDefaultMirrorBaseURL() {
+	// TODO: replace with the uploaded datazoo/anofox-decide-models commit before release. Never use main.
+	static const char *kMirrorRevision = "TODO_HF_MIRROR_COMMIT";
+	return string("https://huggingface.co/datazoo/anofox-decide-models/resolve/") + kMirrorRevision;
+}
+
 //--- The catalog ---------------------------------------------------------------
 // Revisions, sizes and sha256 come from the Hugging Face API (tree/<revision>?recursive=1, lfs.oid) and from
 // hashing the small non-LFS files at the pinned revision. Bump a revision only together with its sizes, hashes
@@ -152,6 +162,11 @@ vector<DecideCatalogEntry> BuiltinCatalog() {
 		e.attribution = "Laya by ConvAI Innovations (https://huggingface.co/convaiinnovations/laya)";
 		e.note = "English, ModernBERT-large encoder; the largest download and the most memory";
 		out.push_back(std::move(e));
+	}
+	for (auto &entry : out) {
+		if (DecideCatalogMirrored(entry.id)) {
+			entry.attribution += "; byte-identical mirror: " + DecideDefaultMirrorBaseURL() + "/" + entry.id;
+		}
 	}
 	return out;
 }
@@ -378,7 +393,8 @@ bool TokenMayGo(const string &url, const string &base_url) {
 }
 
 void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file, const string &dir, int timeout_ms,
-                  const DecideDownloadAuth &auth, DecideDownloadRow &row) {
+                  const DecideDownloadAuth &auth, const string &mirror_base_url, const DecideDownloadAuth &mirror_auth,
+                  DecideDownloadRow &row) {
 	const fs::path final_path = fs::path(dir) / file.local_name;
 	const fs::path part_path = fs::path(dir) / (file.local_name + ".part");
 	row.model = entry.id;
@@ -413,12 +429,41 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 		     "free some space or SET anofox_decide_cache_dir = '<directory on a larger disk>';");
 	}
 
-	string url = entry.base_url + "/" + entry.repo + "/resolve/" + entry.revision + "/" + file.repo_path;
+	const string upstream_url = entry.base_url + "/" + entry.repo + "/resolve/" + entry.revision + "/" + file.repo_path;
+	bool using_mirror = DecideCatalogMirrored(entry.id) && !mirror_base_url.empty();
+	string url = using_mirror ? mirror_base_url + "/" + entry.id + "/" + file.local_name : upstream_url;
+	const DecideDownloadAuth *source_auth = using_mirror ? &mirror_auth : &auth;
+	string token_origin = using_mirror ? mirror_base_url : entry.base_url;
 	int redirects = 0;
 	bool restarted_after_416 = false;
 	// The token travels only while the chain stays on the catalog's origin: Hugging Face redirects resolve/ URLs
 	// to CDN hosts, and those (or anyone a redirect names) must never see it. Once dropped it stays dropped.
-	bool send_token = !auth.token.empty();
+	bool send_token = !source_auth->token.empty();
+	auto fallback = [&]() {
+		using_mirror = false;
+		url = upstream_url;
+		source_auth = &auth;
+		token_origin = entry.base_url;
+		send_token = !auth.token.empty();
+		redirects = 0;
+		restarted_after_416 = false;
+		// Do not splice a partial response from an unavailable mirror into upstream bytes.
+		fs::remove(part_path, ec);
+		have = 0;
+	};
+	if (using_mirror && url.rfind("file://", 0) == 0 && have < file.size) {
+		const fs::path source(url.substr(7));
+		if (!fs::exists(source, ec) && !ec) {
+			fallback();
+		} else {
+			fs::copy_file(source, part_path, fs::copy_options::overwrite_existing, ec);
+			if (ec) {
+				Fail("cannot copy mirror file '" + source.string() + "' (" + ec.message() + ")", retry);
+			}
+			// Use the common size/hash verification and atomic install below, even for an empty/bad file.
+			have = file.size;
+		}
+	}
 	while (have < file.size) {
 		std::ofstream out;
 		idx_t offset = have;
@@ -445,15 +490,24 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 			offset += n;
 			return true;
 		};
-		send_token = send_token && TokenMayGo(url, entry.base_url);
+		send_token = send_token && TokenMayGo(url, token_origin);
 		const bool token_sent = send_token;
-		auto res = DecideHttpGet(url, (int64_t)have, timeout_ms, on_headers, on_data, send_token ? auth.token : "");
+		auto res =
+		    DecideHttpGet(url, (int64_t)have, timeout_ms, on_headers, on_data, send_token ? source_auth->token : "");
 		out.close();
 		if (write_failed) {
 			Fail("cannot write to '" + part_path.string() + "' (disk full or not writable)",
 			     "free some space or SET anofox_decide_cache_dir = '<another directory>'; then " + retry);
 		}
 		if (!res.transport_ok) {
+			if (using_mirror && (res.error_kind == "connection" || res.error_kind == "timeout" ||
+			                     res.error_kind == "read" || res.error_kind == "proxy")) {
+				if (offset >= file.size) {
+					break; // A complete response must pass integrity verification, never fall back on a hash failure.
+				}
+				fallback();
+				continue;
+			}
 			if (res.error_kind == "refused") {
 				// Unexpected Range answer: discard the partial file and start over.
 				fs::remove(part_path, ec);
@@ -496,6 +550,10 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 			continue;
 		}
 		if (res.status != 200 && res.status != 206) {
+			if (using_mirror && res.status == 404) {
+				fallback();
+				continue;
+			}
 			string what = "HTTP " + std::to_string(res.status) + " from " + HostOf(url) + " for " + file.local_name +
 			              " of model '" + entry.id + "'";
 			if (res.status == 404) {
@@ -507,11 +565,12 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 				const string give = "CREATE SECRET (TYPE anofox_decide, SERVICE 'huggingface', API_KEY '<hf_... token>'); "
 				                    "or export HF_TOKEN=<token> before starting DuckDB";
 				if (token_sent) {
-					Fail(what + ": access was refused for the token from " +
-					         (auth.token_source.empty() ? string("the secret") : auth.token_source),
-					     "check that the token is valid and that its account accepted the terms of " + entry.repo +
-					         " on huggingface.co; replace it with CREATE OR REPLACE SECRET (TYPE anofox_decide, SERVICE "
-					         "'huggingface', API_KEY '<hf_... token>');");
+					Fail(
+					    what + ": access was refused for the token from " +
+					        (source_auth->token_source.empty() ? string("the secret") : source_auth->token_source),
+					    "check that the token is valid and that its account accepted the terms of " + entry.repo +
+					        " on huggingface.co; replace it with CREATE OR REPLACE SECRET (TYPE anofox_decide, SERVICE "
+					        "'huggingface', API_KEY '<hf_... token>');");
 				}
 				Fail(what + ": access was refused",
 				     "the built-in models are public, so check the network or proxy (HTTPS_PROXY) first; if " +
@@ -554,7 +613,8 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 } // namespace
 
 vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, const string &cache_dir, int timeout_ms,
-                                              const DecideDownloadAuth &auth) {
+                                              const DecideDownloadAuth &auth, const string &mirror_base_url,
+                                              const DecideDownloadAuth &mirror_auth) {
 	std::lock_guard<std::mutex> guard(download_lock);
 	const string dir = DecideCatalogModelDir(cache_dir, entry);
 	std::error_code ec;
@@ -566,7 +626,7 @@ vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, c
 	vector<DecideDownloadRow> rows;
 	for (auto &f : entry.files) {
 		DecideDownloadRow row;
-		DownloadFile(entry, f, dir, timeout_ms, auth, row);
+		DownloadFile(entry, f, dir, timeout_ms, auth, mirror_base_url, mirror_auth, row);
 		rows.push_back(std::move(row));
 	}
 	return rows;
@@ -623,9 +683,12 @@ unique_ptr<GlobalTableFunctionState> DecideDownloadInit(ClientContext &context, 
 	}
 	// A Hugging Face token (gated repositories): a SERVICE 'huggingface' secret for the catalog host, else HF_TOKEN
 	// when that host is huggingface.co. Public repositories need none, and without one nothing changes.
-	DecideDownloadAuth auth;
-	{
-		string host = HostOf(entry.base_url);
+	auto resolve_auth = [&](const string &base_url) {
+		DecideDownloadAuth auth;
+		if (base_url.rfind("file://", 0) == 0 || base_url.empty()) {
+			return auth;
+		}
+		string host = HostOf(base_url);
 		const auto colon = host.rfind(':');
 		if (colon != string::npos && host.find(']') == string::npos) {
 			host = host.substr(0, colon);
@@ -633,9 +696,17 @@ unique_ptr<GlobalTableFunctionState> DecideDownloadInit(ClientContext &context, 
 		auto key = DecideResolveServiceKey(context, "huggingface", host);
 		auth.token = key.key;
 		auth.token_source = key.source;
+		return auth;
+	};
+	Value mirror_v;
+	string mirror_base_url = DecideDefaultMirrorBaseURL();
+	if (context.TryGetCurrentSetting("anofox_decide_mirror_base_url", mirror_v) && !mirror_v.IsNull()) {
+		mirror_base_url = mirror_v.ToString();
 	}
 	auto state = make_uniq<DecideDownloadState>();
-	state->rows = DecideDownloadEntry(entry, DecideCacheDir(context, "decide_download"), timeout_ms, auth);
+	state->rows = DecideDownloadEntry(
+	    entry, DecideCacheDir(context, "decide_download"), timeout_ms, resolve_auth(entry.base_url), mirror_base_url,
+	    DecideCatalogMirrored(entry.id) ? resolve_auth(mirror_base_url) : DecideDownloadAuth());
 	return std::move(state);
 }
 
@@ -665,6 +736,25 @@ void ValidateCacheDir(ClientContext &context, SetScope scope, Value &parameter) 
 	}
 }
 
+void ValidateMirrorBase(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException(
+		    "anofox_decide_mirror_base_url cannot be NULL. Fix: RESET anofox_decide_mirror_base_url;");
+	}
+	auto base = parameter.ToString();
+	while (!base.empty() && base.back() == '/') {
+		base.pop_back();
+	}
+	const bool file = base.rfind("file:///", 0) == 0;
+	const bool http = base.rfind("https://", 0) == 0 || base.rfind("http://", 0) == 0;
+	if ((!base.empty() && !file && !http) || base.find_first_of("?#\r\n") != string::npos ||
+	    (http && (HostOf(base).empty() || HostOf(base).find('@') != string::npos))) {
+		throw InvalidInputException("anofox_decide_mirror_base_url must be an HTTP(S) repository root or an absolute "
+		                            "file:/// directory. Fix: RESET anofox_decide_mirror_base_url;");
+	}
+	parameter = Value(base);
+}
+
 } // namespace
 
 void RegisterDecideCatalog(ExtensionLoader &loader) {
@@ -672,6 +762,10 @@ void RegisterDecideCatalog(ExtensionLoader &loader) {
 	config.AddExtensionOption("anofox_decide_cache_dir",
 	                          "Where decide_download keeps the local models (empty: ~/.cache/anofox-decide)",
 	                          LogicalType::VARCHAR, Value(""), ValidateCacheDir);
+	config.AddExtensionOption(
+	    "anofox_decide_mirror_base_url",
+	    "Pinned mirror repository root (file:/// staging directory also supported; empty: upstream only)",
+	    LogicalType::VARCHAR, Value(DecideDefaultMirrorBaseURL()), ValidateMirrorBase);
 	TableFunction func("anofox_decide_download", {LogicalType::VARCHAR}, DECIDE_GUARD(DecideDownloadScan),
 	                   DECIDE_GUARD(DecideDownloadBind), DECIDE_GUARD(DecideDownloadInit));
 	RegisterTableFunctionWithAlias(

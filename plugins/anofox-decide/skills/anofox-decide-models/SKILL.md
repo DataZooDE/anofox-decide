@@ -157,7 +157,7 @@ every remote host, and `decide_doctor()` warns about them.
 | `anofox_decide_max_questions` | `100` | per `decide_table` / `decide_many` call, up to 1000 |
 | `anofox_decide_api_key`, `anofox_decide_endpoint` | unset / TypeSafe URL | legacy, `typesafe` only. Use a secret instead |
 
-Local-model and GPU settings: `anofox-decide-local`. Proxies: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`
+Local-model and GPU settings, including `anofox_decide_mirror_base_url` for the pinned model mirror or a local staging directory: `anofox-decide-local`. Proxies: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`
 and `NO_PROXY` are read (loopback is never proxied). Telemetry: `SET anofox_telemetry_enabled = false` or
 `DATAZOO_DISABLE_TELEMETRY=1`.
 

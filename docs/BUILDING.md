@@ -11,14 +11,29 @@ export VCPKG_TOOLCHAIN_PATH=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make release                # release build
 make test_release                     # offline suite: SQL tests + Catch2 (no network, no weights)
 make test-live                        # live TypeSafe + Liquid D1 tests; SKIP without TYPESAFE_API_KEY / LIQUID_API_KEY
-./build/release/test/unittest test/sql/decide_contract.test       # a single file
+./build/release/test/unittest --test-dir "$PWD" test/sql/decide_contract.test       # a single file
 ```
 
 Without `VCPKG_TOOLCHAIN_PATH` the configure step stops with a cascade of CMake errors in which only the
 first line is the real cause (`Could not find toolchain file: .../vcpkg_installed//share/vcpkg/...`); the
 "no build program" and "compiler not set" lines after it are consequences, reported even when Ninja and the
-compilers are installed. You need CMake (3.19 or newer to build the bundled C++ unit tests), a C++17
+compilers are installed. For this vcpkg route, use CMake (3.19 or newer to build the bundled C++ unit tests), a C++17
 toolchain, and vcpkg.
+
+Alternatively, a Linux development build can use installed system OpenSSL directly:
+
+```bash
+cmake -S duckdb -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" -DBUILD_UNITTESTS=ON
+cmake --build build/release --target unittest duckdb -j 8
+make test_release
+python3 -m unittest discover -s tools/mirror_models -p 'test_*.py'
+```
+
+The test runner must run in the extension root to find its fixtures. The Makefile and `e2e_local.sh`
+pass `--test-dir` explicitly; supply it when invoking `unittest` directly. Mirror tests use local HTTP
+servers and tiny file fixtures, with no Hugging Face access. See the
+[staging rebuild instructions](../tools/mirror_models/README.md) to verify real mirrored artifacts.
 
 A locally built extension is unsigned: start DuckDB with `duckdb -unsigned` and
 `LOAD '/path/to/anofox_decide.duckdb_extension';`, or use the `duckdb` binary from `build/release`, which
@@ -30,6 +45,12 @@ Some tests need model weights or a network and warn-and-pass without them: Catch
 (`JULIA_WEIGHTS_DIR`, `JULIA_SRC_MODEL`, `JULIA_ONNX`). Run the suite with `TYPESAFE_API_KEY` and
 `LIQUID_API_KEY` unset, as CI does, so tests do not depend on your own key. Tests always run with
 `DATAZOO_DISABLE_TELEMETRY=1` (the Makefile does this).
+
+With cached models and exports, run `scripts/e2e_local.sh build` using the environment in
+[GGML_DECIDE.md](GGML_DECIDE.md). This strict runner rejects missing weights and skipped
+real-weight C++ tests. On a busy shared host, DuckDB's existing `DUCKDB_TEST_CONFIG` can point to a
+JSON file containing `{"max_threads": 1}` to limit SQL inference threads without changing the corpus
+or assertions. Use an idle host for reliable latency/RSS comparisons.
 
 ## The Claude Code skills
 

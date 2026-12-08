@@ -3,8 +3,8 @@
 //
 // A catalog entry pins one upstream Hugging Face revision: the files to fetch
 // (size and sha256), the weight-free graph embedded in the extension, and the
-// profile. The extension never ships or hosts weights: decide_download fetches
-// them from Hugging Face into the cache directory (anofox_decide_cache_dir).
+// profile. decide_download tries the pinned DataZoo mirror for eligible models,
+// then the pinned upstream, retaining the upstream cache identity and hashes.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -53,6 +53,8 @@ struct DecideCatalogEntry {
 vector<DecideCatalogEntry> DecideCatalog();
 bool DecideCatalogFind(const string &id, DecideCatalogEntry &out);
 vector<string> DecideCatalogIds();
+bool DecideCatalogMirrored(const string &id);
+string DecideDefaultMirrorBaseURL();
 
 //! TEST HOOK, never called by the extension: replaces the catalog by `entries` (pointing at a loopback server)
 //! until called again with an empty vector.
@@ -91,13 +93,17 @@ struct DecideDownloadRow {
 //! sha256, renames atomically. timeout_ms bounds one read of the connection, not the whole file.
 //! `token` (a Hugging Face access token, for gated repositories) is sent only to the origin of entry.base_url
 //! (over https, or http on loopback) and dropped for the rest of a redirect chain once it leaves that origin;
-//! `token_source` names where it came from, for messages.
+//! `token_source` names where it came from, for messages. Mirror credentials are supplied separately and
+//! scoped to mirror_base_url; neither credential follows a cross-origin redirect. Empty mirror_base_url
+//! disables the mirror. Catalog repo/revision/file hashes always retain the upstream identity.
 struct DecideDownloadAuth {
 	string token;
 	string token_source;
 };
 vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, const string &cache_dir, int timeout_ms,
-                                              const DecideDownloadAuth &auth = DecideDownloadAuth());
+                                              const DecideDownloadAuth &auth = DecideDownloadAuth(),
+                                              const string &mirror_base_url = DecideDefaultMirrorBaseURL(),
+                                              const DecideDownloadAuth &mirror_auth = DecideDownloadAuth());
 
 } // namespace anofox
 } // namespace duckdb

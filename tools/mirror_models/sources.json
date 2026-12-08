@@ -1,0 +1,168 @@
+{
+  "format_version": 1,
+  "license_text": {
+    "file": "Apache-2.0.txt",
+    "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+    "size": 10280,
+    "source_url": "https://github.com/spdx/license-list-data/blob/v3.27.0/text/Apache-2.0.txt"
+  },
+  "models": {
+    "julia-1": {
+      "authors": "Supersonic Labs",
+      "files": {
+        "UPSTREAM_README.md": {
+          "runtime": false,
+          "sha256": "bc46a6785ddbae32b769591841954393510b073f148aa9f7e4fced5a1bba9a81",
+          "size": 13679,
+          "source_path": "README.md"
+        },
+        "config.json": {
+          "runtime": false,
+          "sha256": "da8dc5e01fa7c23035ac5b9f02979ba114aac6fc039d7635f56e8043ef8f9672",
+          "size": 235,
+          "source_path": "config.json"
+        },
+        "encoder/config.json": {
+          "runtime": false,
+          "sha256": "c79cda42d42ddf777218254845ce92fb25a10dc35874be40d06abd707894523d",
+          "size": 1936,
+          "source_path": "encoder/config.json"
+        },
+        "inference-policy.json": {
+          "runtime": false,
+          "sha256": "415468ae1c229186e63a277b2fd2e5ee3bbf4c00655125c0e43e01d5a8406e8a",
+          "size": 355,
+          "source_path": "inference-policy.json"
+        },
+        "julia_config.json": {
+          "runtime": false,
+          "sha256": "b9b881646beeac5414eaa78b39d3fe89ff8a2c062731ad718432620f9aee6bf7",
+          "size": 147,
+          "source_path": "julia_config.json"
+        },
+        "model.safetensors": {
+          "runtime": true,
+          "sha256": "df853bf7fe424420011f3d0c47a05d7341aa9eefa7fb9f203ea4aada4ad95b72",
+          "size": 577189056,
+          "source_path": "model.safetensors"
+        },
+        "provenance.json": {
+          "runtime": false,
+          "sha256": "d3322e07820ad33b38e4bf5b4c4833c6b7e858ca553754fb8cac682ee802fd25",
+          "size": 11773,
+          "source_path": "provenance.json"
+        },
+        "tokenizer.json": {
+          "runtime": true,
+          "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+          "size": 34363188,
+          "source_path": "tokenizer/tokenizer.json"
+        },
+        "tokenizer_config.json": {
+          "runtime": false,
+          "sha256": "6b069e57db0ce0794c22547725275f22618809c4ef4249307337e651a0dfef8c",
+          "size": 652,
+          "source_path": "tokenizer/tokenizer_config.json"
+        }
+      },
+      "license": "Apache-2.0",
+      "quantized_changed_decisions": "19/400",
+      "source_repo": "SupersonicLabs/Julia-1",
+      "source_revision": "a85b127321d580d65176c89ced8273f305745d85",
+      "storage_dtype": "F32"
+    },
+    "laya-multilingual": {
+      "authors": "ConvAI Innovations",
+      "files": {
+        "UPSTREAM_README.md": {
+          "runtime": false,
+          "sha256": "00355613796b3f5860b0d5b20392381d26580ec242e04a1fd150c7f116858602",
+          "size": 23187,
+          "source_path": "README.md"
+        },
+        "encoder/config.json": {
+          "runtime": false,
+          "sha256": "83f6916d13ef0f556ac461f28308dc2bffa7ebeadee8ec9e2db5812020ea5bb4",
+          "size": 1938,
+          "source_path": "multilingual/encoder/config.json"
+        },
+        "model.safetensors": {
+          "runtime": true,
+          "sha256": "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204",
+          "size": 643835514,
+          "source_path": "multilingual/model.safetensors"
+        },
+        "rl_agent_config.json": {
+          "runtime": true,
+          "sha256": "25061739243b617ad88d1219ba6f8a9c86c5881ca28df024fa2d9b3b2fcc30c6",
+          "size": 472,
+          "source_path": "multilingual/rl_agent_config.json"
+        },
+        "tokenizer.json": {
+          "runtime": true,
+          "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+          "size": 34363188,
+          "source_path": "multilingual/tokenizer/tokenizer.json"
+        },
+        "tokenizer_config.json": {
+          "runtime": false,
+          "sha256": "6c6b2d8e3c84ce0e671c129cd6b374b235d6f9863042a5836358d00a89bbb5a1",
+          "size": 524,
+          "source_path": "multilingual/tokenizer/tokenizer_config.json"
+        }
+      },
+      "license": "Apache-2.0",
+      "quantized_changed_decisions": "8/400",
+      "source_repo": "convaiinnovations/laya",
+      "source_revision": "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851",
+      "storage_dtype": "F16 with an F32 temperature"
+    },
+    "laya-typed-decisions": {
+      "authors": "ConvAI Innovations",
+      "files": {
+        "UPSTREAM_README.md": {
+          "runtime": false,
+          "sha256": "00355613796b3f5860b0d5b20392381d26580ec242e04a1fd150c7f116858602",
+          "size": 23187,
+          "source_path": "README.md"
+        },
+        "encoder/config.json": {
+          "runtime": false,
+          "sha256": "5268d24ad3b77c8151de5dcb0762ba4391619aad9ab0bda33e36fb083cfeae6d",
+          "size": 2084,
+          "source_path": "typed-decisions/encoder/config.json"
+        },
+        "model.safetensors": {
+          "runtime": true,
+          "sha256": "4fa56de72383a9d3efa9cfa78955733c81b9fc8067a587ca4beb82c78107a24e",
+          "size": 842609220,
+          "source_path": "typed-decisions/model.safetensors"
+        },
+        "rl_agent_config.json": {
+          "runtime": true,
+          "sha256": "ebf0cd524d92342a6be5e48e9fca3d7c2babfb5a56ccd79d2171ef5d8c7f7be8",
+          "size": 847,
+          "source_path": "typed-decisions/rl_agent_config.json"
+        },
+        "tokenizer.json": {
+          "runtime": true,
+          "sha256": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+          "size": 3583228,
+          "source_path": "typed-decisions/tokenizer/tokenizer.json"
+        },
+        "tokenizer_config.json": {
+          "runtime": false,
+          "sha256": "08d4cf3ac4dca381759441b85b91a6d40e688471dcd33d15d6649eb0a9a854d1",
+          "size": 337,
+          "source_path": "typed-decisions/tokenizer/tokenizer_config.json"
+        }
+      },
+      "license": "Apache-2.0",
+      "quantized_changed_decisions": "1/48",
+      "source_repo": "convaiinnovations/laya",
+      "source_revision": "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851",
+      "storage_dtype": "F16"
+    }
+  },
+  "repository": "datazoo/anofox-decide-models"
+}

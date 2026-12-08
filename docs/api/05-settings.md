@@ -13,6 +13,7 @@ example.
 | `anofox_decide_max_retries` | `3` | Retries after a `429`, a `5xx` or a connection failure, 0 to 10 |
 | `anofox_decide_max_questions` | `100` | Most questions in one `decide_many` / `decide_table` call, up to 1000 |
 | `anofox_decide_cache_dir` | *(unset: `~/.cache/anofox-decide`)* | Where `decide_download` keeps the local models' weights |
+| `anofox_decide_mirror_base_url` | `https://huggingface.co/datazoo/anofox-decide-models/resolve/TODO_HF_MIRROR_COMMIT` | Repository root for Julia-1 and both Laya models; replace the placeholder with the uploaded commit before release. Accepts `file:///absolute/staging/root`; empty means upstream only. [Fallback and cache behavior](03-local-models.md#mirror-downloads) |
 | `anofox_decide_max_length` | `8192` | Tokens a `julia-1` or `julia-2` local model reads per question (`julia-1.5` never reads more than 1024; Laya uses its own config) ([Long text](03-local-models.md#long-text)) |
 | `anofox_decide_head_length` | `512` | Tokens reserved for the question and its options in local models |
 | `anofox_decide_batch_tokens` | `0` | Local models: score the rows of a whole chunk together, in batches of at most this many padded tokens (batch size times padded length; `1024` to `131072`). `0` scores one text at a time. Answers are the same either way (identical to the last bit on the 200-ticket evaluation); on CPU the effect on speed is small and inconsistent, it exists to feed GPUs ([Batching rows](03-local-models.md#batching-rows)) |

@@ -228,10 +228,13 @@ Prerequisites, faster local builds, live tests and tests that need weights: [doc
 ## License
 
 - **This extension's code:** MIT, see [LICENSE](LICENSE).
-- **Models:** the extension ships **no model weights**, and never redistributes any: `decide_download` fetches the
-  Julia-1 and Laya weights from their authors' Hugging Face repositories on your request, at a pinned revision
-  (the extension embeds only weight-free graphs, which carry no weights). Check a model's license before you
-  build on it, especially one you export or serve yourself:
+- **Models:** the extension binary contains only weight-free graphs. On request, `decide_download` fetches
+  Julia-1 and both Laya variants from the pinned [DataZoo mirror](https://huggingface.co/datazoo/anofox-decide-models),
+  with pinned upstream fallback on 404 or connection failure. Their Apache-2.0 weights, tokenizers and configs
+  are unchanged. Julia 1.5 and Julia 2 keep their upstream sources. Existing caches are reused; a SHA-256
+  mismatch is terminal. See [download configuration](docs/api/03-local-models.md#mirror-downloads) and the
+  [reproducible staging tool](tools/mirror_models/README.md). Check a model's license before you build on it,
+  especially one you export or serve yourself:
 
 | Model | Provider | License / terms | Where it runs |
 |---|---|---|---|
