@@ -1,5 +1,6 @@
 // decide_catalog.cpp — the local model catalog, the cache directory and decide_download.
 
+#include <cctype>
 #include "decide_catalog.hpp"
 
 #include "anofox_decide_banner.hpp"
@@ -52,7 +53,12 @@ string DecideDefaultMirrorBaseURL() {
 }
 
 string DecideFileUrlPath(const string &url) {
-	return url.substr(7);
+	auto path = url.substr(7); // drop "file://", keep the absolute path's leading slash
+	// file:///C:/x names the Windows path C:/x; the slash before the drive letter is not part of it.
+	if (path.size() >= 3 && path[0] == '/' && std::isalpha(static_cast<unsigned char>(path[1])) && path[2] == ':') {
+		path.erase(0, 1);
+	}
+	return path;
 }
 
 //--- The catalog ---------------------------------------------------------------
