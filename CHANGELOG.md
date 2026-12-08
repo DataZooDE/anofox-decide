@@ -6,6 +6,15 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.08] - 2026-12-08
+
+### Changed
+- **The catalog models download from DataZoo's Hugging Face mirror** (#72). `julia-1`, `laya-multilingual` and `laya-typed-decisions`
+  (all Apache-2.0) come byte-identical from [`datazoo/anofox-decide-models`](https://huggingface.co/datazoo/anofox-decide-models) at a pinned
+  commit. A 404 or connection error falls back to the pinned upstream URL; a size or SHA-256 mismatch never does. Existing caches are reused,
+  and a token only goes to the origin it was meant for. The new setting `anofox_decide_mirror_base_url` points elsewhere (`file:///` for a
+  staging directory, empty for upstream only). No quantized variants: q8_0 changed decisions in the evaluation.
+
 ## [2026.12.04] - 2026-12-03
 
 ### Fixed
