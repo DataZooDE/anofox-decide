@@ -210,7 +210,7 @@ skill. For in-repo development, load them with `claude --plugin-dir ./plugins/an
 
 ## Status
 
-The extension is calendar-versioned (this is `2026.12.04`) and is built and
+The extension is calendar-versioned (this is `2026.12.08`) and is built and
 tested on Linux (amd64, arm64), macOS (arm64) and Windows (amd64) against DuckDB 1.5.6 and DuckDB 2.0.1.
 What works today and what does not yet: [Providers](docs/api/02-providers.md#overview).
 
