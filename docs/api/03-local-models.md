@@ -6,6 +6,7 @@ For a GPU, see [GPU acceleration](04-gpu.md).
 
 - [The built-in catalog: Julia-1 and Laya](#the-built-in-catalog-julia-1-and-laya)
 - [Your own exported model](#your-own-exported-model)
+- [Mirror downloads](#mirror-downloads)
 - [Long text](#long-text)
 - [Batching rows](#batching-rows)
 - [Gated repositories](#gated-repositories)
@@ -28,8 +29,8 @@ SELECT decide_probability('I want my money back.', 'A refund is requested.', mod
 ```
 
 That is all: no registration, no Python, no `INSTALL httpfs`. The extension embeds the model graphs (about
-1 MB each, without weights); `decide_download` fetches the upstream weights from Hugging Face, pinned to a
-fixed revision, checks size and SHA-256 of every file, resumes an interrupted download, and keeps them in
+1 MB each, without weights); `decide_download` fetches byte-identical upstream weights through the
+[pinned mirror](#mirror-downloads), checks size and SHA-256 of every file, resumes an interrupted download, and keeps them in
 `~/.cache/anofox-decide` (change it with `SET anofox_decide_cache_dir = '<dir>'`). From then on nothing leaves
 your machine. `SELECT model, ready, hint FROM decide_models();` lists the five with `ready = false` and the
 call to run until they are downloaded, `decide_doctor()` reports them, and naming a model that is not
@@ -104,6 +105,40 @@ to keep a GPU busy: with one row per call a GPU waits, with a batch it does not.
 
 See [`examples/05_local_model.sql`](../../examples/05_local_model.sql).
 
+## Mirror downloads
+
+`julia-1`, `laya-multilingual` and `laya-typed-decisions` use
+[`datazoo/anofox-decide-models`](https://huggingface.co/datazoo/anofox-decide-models), one subfolder per model.
+Their weights and runtime sidecars keep exactly the catalog's original SHA-256 and size. Julia-1 stays F32;
+the pinned Laya files contain F16 tensors, widened losslessly to fp32 by the existing loader. No conversion
+or quantization job runs at first use. Julia 1.5 and Julia 2 still use their original upstream repositories.
+
+The mirror URL pins a commit, never `main`: `5a864c8837692ae6662a5afaad8bb67408897845`. A 404 or connection/read failure falls back
+to the original pinned upstream URL, with the same expected hash. SHA-256 or size mismatches, authorization
+errors and TLS verification failures stop the download; they do not retry another source.
+
+The cache remains `~/.cache/anofox-decide/<model>/<first-12-characters-of-upstream-revision>`.
+Already downloaded files are verified and reused without contacting either source. Partial downloads
+resume on the selected source; switching to upstream discards an incomplete mirror response first.
+
+Use a local upload staging directory without an HTTP server:
+
+```sql
+SET anofox_decide_mirror_base_url = 'file:///path/to/anofox-decide-models';
+CALL decide_download('julia-1');
+```
+
+The setting accepts an HTTP(S) repository root (including its pinned resolve path) or an absolute
+`file:///` directory. An empty string selects upstream only; `RESET anofox_decide_mirror_base_url` restores
+the pinned default. `enable_external_access` must remain enabled for downloads, including local copies.
+The [staging tool](../../tools/mirror_models/README.md) rebuilds the model cards, licenses, notices and
+manifest from pinned sources and never uploads.
+
+All three mirrored models are Apache-2.0. Original attribution is retained, plus the mirror location.
+**No quantized variants are offered:** Phase 6 changed 19/400 Julia-1, 8/400 Laya multilingual and 1/48 Laya
+typed-decisions ticket decisions. All fail the zero-change gate; adding a q8_0/q6_K alias requires new
+passing evidence.
+
 ## Gated repositories
 
 The catalog models are public: `decide_download` needs no login. A Hugging Face repository that is gated (you
@@ -118,3 +153,8 @@ CREATE SECRET (TYPE anofox_decide, SERVICE 'huggingface', API_KEY 'hf_...');
 or `export HF_TOKEN=hf_...` before starting DuckDB. The secret wins over `HF_TOKEN`. The token is sent only to
 `huggingface.co` (over HTTPS), never on to the CDN hosts that a download is redirected to, and without a token
 nothing changes.
+
+Mirror and upstream credentials are resolved independently for their own hosts. `HF_TOKEN` belongs only
+to `huggingface.co`; a custom mirror needs its own host-scoped `SERVICE 'huggingface'` secret if it requires
+authentication. Tokens are sent only over HTTPS (or HTTP loopback for local tests). A token is dropped
+permanently once a redirect leaves its origin, including a redirect back. Local `file://` reads use no token.

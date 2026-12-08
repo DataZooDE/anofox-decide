@@ -60,7 +60,7 @@ See [Evaluate and calibrate](../guides/03-evaluate-and-calibrate.md) for how to 
 | `decide_models()` | table | the registered models, whether each can be called now, what to do if not, the `device` a local model is scored on, and the `key_source` of a remote model |
 | `decide_doctor()` | table | `item`, `status` (`ok` / `warn` / `fail`), `detail`, `fix` for the whole setup |
 | `decide_services()` | table | every online service that takes a key (`service`, `display`, `default_host`, `env_var`, `secret_fields`, `key_found`, `key_source`; never the key): [API keys and secrets](02-providers.md#api-keys-and-secrets) |
-| `decide_download(model)` | table | download a local model's weights from Hugging Face into the cache directory, verified and resumable ([Local models](03-local-models.md)) |
+| `decide_download(model)` | table | download verified, resumable weights; Julia-1 and both Laya models use the pinned mirror with pinned upstream fallback, or a configured `file://` staging directory ([Mirror downloads](03-local-models.md#mirror-downloads)) |
 | `decide_token_count(text[, model])` | `BIGINT` | tokens `text` has for a local model, to find rows that do not fit its window ([Long text](03-local-models.md#long-text)) |
 | `decide_devices()` | table | the devices this machine can score local models on (cpu, and any NVIDIA, AMD or Apple GPU found), with `usable` and why not ([GPU](04-gpu.md)) |
 | `decide_backends()` | table | which device can serve which local model, and why not: the same check `anofox_decide_device = 'auto'` uses ([GPU](04-gpu.md)) |

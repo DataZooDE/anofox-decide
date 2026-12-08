@@ -76,6 +76,18 @@ interruption. They are kept in `~/.cache/anofox-decide` (`SET anofox_decide_cach
 `CREATE SECRET (TYPE anofox_decide, SERVICE 'huggingface', API_KEY 'hf_...')` or `HF_TOKEN`. The token
 goes to `huggingface.co` only.
 
+Julia-1 and both Laya variants use the pinned `datazoo/anofox-decide-models` mirror, then their pinned
+upstream on 404 or connection failure. SHA-256 mismatches are terminal. Existing caches retain the upstream
+revision and are reused. The mirror revision is an explicit TODO placeholder until upload; never replace it
+with `main`. Set `anofox_decide_mirror_base_url` to an HTTP(S) repository root or `file:///absolute/staging/root`;
+empty means upstream only. Mirror and fallback tokens are resolved independently by host, and are dropped
+on cross-origin redirects. Julia 1.5 and Julia 2 remain upstream.
+
+Weights are unchanged: Julia-1 F32; Laya F16 widened losslessly to fp32. No first-use conversion or quantized
+aliases. Phase 6 changed 19/400, 8/400 and 1/48 decisions respectively, failing the zero-change gate.
+Original Apache-2.0 attribution is retained alongside the mirror location. See
+[mirror downloads](https://github.com/DataZooDE/anofox-decide/blob/main/docs/api/03-local-models.md#mirror-downloads).
+
 ## Your own exported model
 
 Export a checkpoint (a fine-tune, another Laya variant) to ONNX once with `tools/export_julia` from the

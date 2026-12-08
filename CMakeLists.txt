@@ -169,9 +169,16 @@ if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.
     )
     target_link_libraries(anofox_decide_unittest_tests PRIVATE duckdb_static OpenSSL::SSL OpenSSL::Crypto)
 
+    # Keep OpenSSL's platform-specific link dependencies and imported-target scope for the deferred hookup.
+    add_library(anofox_decide_test_tls INTERFACE)
+    target_link_libraries(anofox_decide_test_tls INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+
     function(anofox_decide_register_cpp_tests)
         if(TARGET unittest)
             target_sources(unittest PRIVATE $<TARGET_OBJECTS:anofox_decide_unittest_tests>)
+            add_dependencies(unittest anofox_decide_fake_plugin anofox_decide_fake_plugin_bad_abi)
+            # TARGET_OBJECTS alone does not propagate the test library's link dependencies.
+            set_property(TARGET unittest APPEND PROPERTY LINK_LIBRARIES anofox_decide_test_tls)
         endif()
     endfunction()
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL anofox_decide_register_cpp_tests)
