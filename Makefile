@@ -37,6 +37,7 @@ BUILD_ROOT:=$(or $(DECIDE_BUILD_ROOT),build)
 DECIDE_TEST_ENV = DATAZOO_DISABLE_TELEMETRY=1
 # The offline suite must not depend on the developer's own API keys (they hide
 # missing-key and secret-lookup bugs): unset them for everything except test-live.
+DECIDE_ERRORS_REPEAT ?= 25
 DECIDE_OFFLINE_ENV = env -u TYPESAFE_API_KEY -u LIQUID_API_KEY -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u OPENAI_API_KEY -u GEMINI_API_KEY -u HF_TOKEN DATAZOO_DISABLE_TELEMETRY=1
 
 # The real-weight end-to-end suite for the in-process models; fails when weights, exports or the engine are missing
@@ -63,6 +64,12 @@ test_release_internal:
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_calibration_option.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_score.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_errors.test"
+	@# Issue #63: decide_errors.test once stopped without a result on Windows. Repeat it in fresh processes so a
+	@# rare crash shows up with its repetition and exit code (on Windows 3221225477 = 0xC0000005, access violation).
+	@for i in $$(seq 1 $(DECIDE_ERRORS_REPEAT)); do \
+		$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_errors.test" >"$(BUILD_ROOT)/release/decide_errors_repeat.log" 2>&1 \
+		|| { rc=$$?; echo "decide_errors.test failed on repetition $$i with exit code $$rc (issue #63):"; cat "$(BUILD_ROOT)/release/decide_errors_repeat.log"; exit $$rc; }; \
+	done; echo "decide_errors.test passed $(DECIDE_ERRORS_REPEAT) more times (issue #63)"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_diagnostics.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_decision.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_table.test"
