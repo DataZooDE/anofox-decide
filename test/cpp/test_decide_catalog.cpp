@@ -784,9 +784,8 @@ TEST_CASE("decide mirror defaults to the pinned datazoo repository", "[anofox_de
 	const string prefix = "https://huggingface.co/datazoo/anofox-decide-models/resolve/";
 	REQUIRE(base.rfind(prefix, 0) == 0);
 	const auto revision = base.substr(prefix.size());
-	// An explicit unpublished placeholder is allowed until the orchestrator uploads. No moving branch.
-	CHECK((revision == "TODO_HF_MIRROR_COMMIT" ||
-	       (revision.size() == 40 && revision.find_first_not_of("0123456789abcdef") == string::npos)));
+	// The published commit of datazoo/anofox-decide-models; never a moving branch.
+	CHECK(revision == "5a864c8837692ae6662a5afaad8bb67408897845");
 }
 
 TEST_CASE("decide mirror uses each model subfolder before upstream", "[anofox_decide][catalog][mirror]") {
