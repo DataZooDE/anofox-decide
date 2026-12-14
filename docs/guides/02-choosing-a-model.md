@@ -14,7 +14,7 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 |---|---|
 | Nothing yet | Use the built-in `stub` to try the SQL: `model := 'stub'` ([what it returns](01-getting-started.md#2-check-the-setup-and-pick-a-model)). |
 | A Liquid AI key ([D1](https://docs.liquid.ai/lfm/models/decision-models)) | `export LIQUID_API_KEY=...`, then register `d1.2` ([Getting Started](01-getting-started.md#2-check-the-setup-and-pick-a-model)). |
-| A Cloudflare account ([Clef](https://blog.cloudflare.com/clef-decision-models/) on Workers AI) | `export CLOUDFLARE_API_TOKEN=...` and `CLOUDFLARE_ACCOUNT_ID=...`, then `decide_register_model('clef', 'cloudflare')` ([Cloudflare Clef](../api/02-providers.md#cloudflare-clef)). |
+| A Cloudflare account ([Clef](https://blog.cloudflare.com/clef-decision-models/) on Workers AI) | `export CLOUDFLARE_API_TOKEN=...` and `CLOUDFLARE_ACCOUNT_ID=...`, then `decide_register_model('clef-2', 'cloudflare')` ([Cloudflare Clef](../api/02-providers.md#cloudflare-clef)). |
 | A TypeSafe key (Jev) | `export TYPESAFE_API_KEY=...`, then `decide_register_model('jev-latest', 'typesafe')`. |
 | An OpenAI key ([Decisions](https://developers.openai.com/api/docs/guides/decisions)) | `export OPENAI_API_KEY=...`, then `decide_register_model('gpt-6-luna', 'openai')` ([OpenAI Decisions](../api/02-providers.md#openai-decisions)). |
 | A Gemini API key | `export GEMINI_API_KEY=...`, then `decide_register_model('gemini-decision-1', 'gemini')` ([Gemini Decisions](../api/02-providers.md#gemini-decisions)). |

@@ -74,3 +74,17 @@ Recorded against the real API with a real token (responses sanitised in `test/fi
 - **Limits** (documentation, confirmed for the question count): 64 questions per request, 64k-token context, up to 4 images
   (not supported by `anofox_decide`).
 - Pricing: $0.24 per million input tokens (clef), $0.09 (clef-flash). No rate-limit headers were returned.
+
+## Cloudflare Clef 2 (14 Dec 2026)
+
+Hosted on Workers AI: `POST https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-2`
+(open weights: `Cloudflare/clef-2`, Apache 2.0, ~57B MoE `Qwen4-35B-A3B` + vision encoder + joint schema head).
+Recorded against the real API with a real token (sanitised in `test/fixtures/cloudflare/success_clef2_three.json`
+and `error_400_bad_model_clef2.json`):
+
+- **Wire format:** identical to `clef` / `clef-flash` (`{"result": {"model": "clef-2", "answers": ..., "usage": ...}, "success": true, "errors": [], "messages": []}`).
+  - `noul`, `choice` (accepts `null` criteria), and `score` (`score`, `legend` keyed `"0".."n-1"`, `probabilities` keyed `"0".."n-1"`, `confidence`) all parse identically.
+  - Body `model` must be `clef-2` (anything else: HTTP 400, code 5006, `'/model' failed test ^\s*(clef-2)\s*$`).
+  - Accepts both string `state` (including JSON-encoded strings) and JSON object `state` (comparable probabilities: 0.9941 vs 0.9928 on a structured refund ticket).
+- **Limits:** 64 questions per request (65 questions returns HTTP 422, code 3030: `questions: Dictionary should have at most 64 items after validation, not 65`), 65,536-token context, up to 32 images (not supported by `anofox_decide`).
+- **Latency & pricing:** ~0.22 s for the three-question example; $0.24 per million input tokens, $0 output tokens.

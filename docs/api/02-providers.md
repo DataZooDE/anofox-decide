@@ -19,7 +19,7 @@ Every provider answers all three question kinds (`binary`, `choice`, `score`).
 |---|---|---|---|---|
 | `typesafe` | TypeSafe Jev (`jev-latest`) | hosted API; opt-in via `anofox_decide_allow_remote` | `https://api.typesafe.ai` | `TYPESAFE_API_KEY` |
 | `liquid` | Liquid AI D1 (`d1.2`, `d1.2-ultra`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
-| `cloudflare` | Cloudflare Clef (`clef`), Clef-flash (`clef-flash`), Clef-omni (`clef-omni`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
+| `cloudflare` | Cloudflare Clef 2 (`clef-2`), Clef (`clef`), Clef-flash (`clef-flash`), Clef-omni (`clef-omni`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
 | `openai` | OpenAI Decisions (`gpt-6-luna`) | hosted API; same opt-in | `https://api.openai.com` | `OPENAI_API_KEY` |
 | `gemini` | Gemini Decisions (`gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
 | `microsoft` | Microsoft Decision (your deployment's name) | your Foundry deployment; same opt-in | you set it | a secret or `key_env` |
@@ -120,7 +120,8 @@ names the current ones. On our 200 tickets `d1.2-ultra` is level with Jev and `d
 ### Cloudflare Clef
 
 [Clef](https://blog.cloudflare.com/clef-decision-models/) is Cloudflare's open-weight family of decision models
-(Apache 2.0 weights on Hugging Face), served on Workers AI: `clef` (27B), the smaller `clef-flash` (9B) and `clef-omni` (a 30B
+(Apache 2.0 weights on Hugging Face), served on Workers AI: [`clef-2`](https://huggingface.co/Cloudflare/clef-2)
+(57B MoE built on Qwen4-35B-A3B), `clef` (27B), the smaller `clef-flash` (9B) and `clef-omni` (a 30B
 mixture of experts with 3B active). It
 speaks the same questions as the other hosted models, so the call is the same:
 
@@ -130,27 +131,34 @@ export CLOUDFLARE_ACCOUNT_ID=...     # the 32-character account id from your Clo
 ```
 ```sql
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash', 'clef-omni'; the id is the model name in the URL
+SELECT decide_register_model('clef-2', 'cloudflare');        -- or 'clef', 'clef-flash', 'clef-omni'; the id is the model name in the URL
 SELECT decide_choice('Checkout has been failing for every customer.', 'Which team should handle this?',
-                     ['billing', 'technical', 'sales'], model := 'clef');
--- the account id can also be given per model: decide_register_model('clef', 'cloudflare', MAP {'account_id': '<id>'})
+                     ['billing', 'technical', 'sales'], model := 'clef-2');
+-- the account id can also be given per model: decide_register_model('clef-2', 'cloudflare', MAP {'account_id': '<id>'})
 ```
 
 Things worth knowing:
 
-- **Cost and speed:** $0.24 per million input tokens for `clef`, $0.15 for `clef-omni` and $0.038 for `clef-flash`; one call took about
-  0.3 to 1 s in our runs. A request takes at most **64 questions** (a call with more is refused before anything is
-  sent) and a 64k-token text.
+- **Cost and speed:** $0.24 per million input tokens for `clef-2` and `clef`, $0.15 for `clef-omni` and $0.038 for `clef-flash`
+  (output tokens are $0); one call took about 0.2 to 1 s in our runs. A request takes at most **64 questions** (a call with
+  more is refused before anything is sent) and a 64k-token text.
 - **Quality:** see [How the models compare](../guides/02-choosing-a-model.md#how-the-models-compare). `clef`
   errs towards "no" at the 0.5 cut-off (specificity 95%); [Calibration](../guides/03-evaluate-and-calibrate.md#calibration)
   shows how to fit the cut-off to your own data.
 - **Errors:** Cloudflare answers a wrong token and a valid token of a different account with the same
   "Authentication error", so the message names both causes. A wrong model name is an HTTP 400 "No route for
-  that URI"; the message says the models are `clef`, `clef-flash` and `clef-omni`.
-- **Not supported:** Clef also accepts images (up to four per request), and Clef-omni audio and video; the functions here take text only. The
-  27B and 9B models are too large to run in-process like Julia-1 or Laya; to run them yourself, serve them behind a
-  System One compatible endpoint (see the model card for serving options) and register that endpoint with
-  provider `systemone`.
+  that URI"; the message says the models are `clef-2`, `clef`, `clef-flash` and `clef-omni`.
+- **Self-hosting (`Cloudflare/clef-2`):** The 57B MoE (`clef-2`), 30B, 27B and 9B weights are too large to run in-process
+  like Julia-1 or Laya. To run `Cloudflare/clef-2` on your own GPUs (for example via vLLM or another System One compatible
+  server; see the [Hugging Face model card](https://huggingface.co/Cloudflare/clef-2)), expose a System One endpoint and
+  register it with provider `systemone`:
+  ```sql
+  CREATE SECRET (TYPE anofox_decide, SERVICE 'systemone', API_KEY 'local', SCOPE '127.0.0.1');
+  SELECT decide_register_model('clef-2-local', 'systemone',
+                               MAP {'endpoint': 'http://127.0.0.1:8000', 'model': 'clef-2'});
+  ```
+- **Not supported:** Clef 2 accepts up to 32 images per request (Clef up to 4, Clef-omni audio and video); the functions
+  here take text (including JSON strings such as `to_json(row)::VARCHAR`) only.
 
 ### OpenAI Decisions
 

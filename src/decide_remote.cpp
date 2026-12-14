@@ -660,7 +660,7 @@ static vector<DecideAnswer> ParseSystemOneAnswers(const string &body, const vect
 
 vector<DecideAnswer> DecideParseResponseJson(const string &body, const vector<DecideQuestion> &questions,
                                              const string &function, const string &service, const string &model_id) {
-	return ParseSystemOneAnswers(body, questions, function, service, model_id, nullptr, false);
+	return ParseSystemOneAnswers(body, questions, function, service, model_id, nullptr, true);
 }
 
 vector<DecideAnswer> DecideParseGeminiResponseJson(const string &body, const vector<DecideQuestion> &questions,
@@ -1897,8 +1897,9 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		      "'gemini'); (use MAP {'model': 'gemini-decision-1'} to give the model another id)";
 	} else if (cloudflare_route) {
 		what = who + " does not know the model '" + cfg.model + "' (HTTP " + std::to_string(status) + ")" + srv;
-		fix = "Cloudflare serves the models 'clef', 'clef-flash' and 'clef-omni': SELECT decide_register_model('clef', 'cloudflare'); "
-		      "(use MAP {'model': 'clef-flash'} to give the model another id)";
+		fix = string("Cloudflare serves the models 'clef-2', 'clef', 'clef-flash' and 'clef-omni': ") +
+		      (cfg.model == id ? string("SELECT decide_register_model('clef-2', 'cloudflare');")
+		                       : "SELECT decide_register_model('" + id + "', 'cloudflare', MAP {'model': 'clef-2'});");
 	} else if (cfg.provider == "microsoft" && (status == 404 || status == 422)) {
 		what = who + " did not accept the deployment '" + cfg.model + "', the address or a question (HTTP " +
 		       std::to_string(status) + ")" + srv;
