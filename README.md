@@ -132,7 +132,7 @@ with real output and metrics: [Getting Started](docs/guides/01-getting-started.m
 |---|---|---|---|
 | TypeSafe Jev | `typesafe` | hosted API | `TYPESAFE_API_KEY` |
 | Liquid AI D1 (`d1.2`, `d1.2-ultra`) | `liquid` | hosted API | `LIQUID_API_KEY` |
-| Cloudflare Clef, Clef-flash, Clef-omni | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
+| Cloudflare Clef 2, Clef, Clef-flash, Clef-omni | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
 | OpenAI gpt-6-luna | `openai` | hosted API (OpenAI Decisions) | `OPENAI_API_KEY` |
 | Google gemini-decision-1 | `gemini` | hosted API (Gemini Decisions) | `GEMINI_API_KEY` |
 | Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | the deployment's endpoint and key |

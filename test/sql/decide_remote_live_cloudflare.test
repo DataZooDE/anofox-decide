@@ -6,6 +6,8 @@
 
 require anofox_decide
 
+require json
+
 require-env CLOUDFLARE_API_TOKEN
 
 require-env CLOUDFLARE_ACCOUNT_ID
@@ -15,6 +17,9 @@ LOAD anofox_decide
 
 statement ok
 SET anofox_decide_allow_remote=true
+
+statement ok
+SELECT decide_register_model('clef-2', 'cloudflare')
 
 statement ok
 SELECT decide_register_model('clef', 'cloudflare')
@@ -40,6 +45,86 @@ SELECT (p > 0.5)::INTEGER FROM (
 query I
 SELECT (team IN ('billing','technical','sales'))::INTEGER FROM (
   SELECT decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'clef-flash') AS team
+)
+----
+1
+
+# clef-2 (second-generation MoE model, Cloudflare/clef-2): all three question kinds, fan-out, structured JSON state,
+# batch discrimination over realistic support tickets, and Platt calibration under a custom id.
+query I
+SELECT (p > 0.8 AND p <= 1.0)::INTEGER FROM (
+  SELECT decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'clef-2') AS p
+)
+----
+1
+
+query T
+SELECT decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'clef-2')
+----
+billing
+
+query I
+SELECT decide_score('This is the third time and I am furious, nobody answers!', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'clef-2')
+     > decide_score('Thanks a lot, everything works great now.', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'clef-2')
+----
+true
+
+# Multi-question fan-out in one request: binary + choice + score on a realistic production incident.
+query I
+SELECT count(*) FROM decide_table(
+  'Production API returns 502 Bad Gateway across EU-West since 08:15 UTC; all enterprise checkouts are blocked.',
+  '[{"id":"urgent","kind":"binary","instruction":"Is this support request urgent?"},{"id":"team","kind":"choice","instruction":"Which team should handle this request?","options":["billing","technical","sales"]},{"id":"severity","kind":"score","instruction":"How severe is the customer impact?","levels":["No impact","Minor","Major","Critical"]}]',
+  model := 'clef-2'
+)
+WHERE model = 'clef-2'
+  AND (
+    (question_id = 'urgent' AND probability > 0.8)
+    OR (question_id = 'team' AND choice = 'technical' AND probability > 0.5)
+    OR (question_id = 'severity' AND score >= 2.0)
+  )
+----
+3
+
+# Structured JSON row state (common SQL workflow via to_json) scored by clef-2.
+query IT
+SELECT (decide_probability(state, 'A refund is requested.', model := 'clef-2') > 0.8)::INTEGER,
+       decide_choice(state, 'Which team owns this?', ['billing','defect','other'], model := 'clef-2')
+FROM (
+  SELECT to_json({
+    customer_tier: 'enterprise',
+    invoice_eur: 490,
+    channel: 'email',
+    message: 'We were billed twice for our Q4 renewal invoice #INV-8821; please refund the duplicate 490 EUR charge.'
+  })::VARCHAR AS state
+)
+----
+1	billing
+
+# Realistic batch table scoring (concurrent chunk execution) on labelled support tickets.
+# Measured on 14 Dec 2026 with clef-2: refund 8/8 (100%), team 6/8 (row 3 near-tie defect/other, row 4 product-defect
+# refund routed to defect). Floors match clef's (refund >= 0.85, team >= 6/8).
+query I
+SELECT decide_accuracy(decide_probability(text, 'A refund is requested.', model := 'clef-2'), refund, 0.5) >= 0.85
+FROM read_csv('test/fixtures/support_tickets.csv')
+----
+true
+
+query I
+SELECT count(*) >= 6 FROM (
+  SELECT team, decide_choice(text, 'Which team owns this?', ['billing','defect','other'], model := 'clef-2') AS got
+  FROM read_csv('test/fixtures/support_tickets.csv')
+) WHERE got = team
+----
+true
+
+# Custom model id with Platt calibration wrapping clef-2.
+statement ok
+SELECT decide_register_model('clef-2-cal', 'cloudflare', MAP {'model': 'clef-2', 'calibration': 'platt:2,0'})
+
+query I
+SELECT (p_cal > p_raw AND p_cal <= 1.0)::INTEGER FROM (
+  SELECT decide_probability('I want my money back, this product does not work.', 'A refund is requested.', model := 'clef-2') AS p_raw,
+         decide_probability('I want my money back, this product does not work.', 'A refund is requested.', model := 'clef-2-cal') AS p_cal
 )
 ----
 1
@@ -99,7 +184,7 @@ SELECT decide_register_model('clef-nope', 'cloudflare')
 statement error
 SELECT decide_probability('x', 'y', model := 'clef-nope')
 ----
-<REGEX>:.*does not know the model 'clef-nope' \(HTTP 400\).*'clef', 'clef-flash' and 'clef-omni'.*
+<REGEX>:.*does not know the model 'clef-nope' \(HTTP 400\).*'clef-2', 'clef', 'clef-flash' and 'clef-omni'.*
 
 # A stored secret always overrides the environment: a bogus one gives Cloudflare's 401, and the message names both causes.
 statement ok

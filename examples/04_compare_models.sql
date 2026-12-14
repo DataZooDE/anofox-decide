@@ -15,7 +15,7 @@ SET anofox_decide_allow_remote = true;
 
 SELECT decide_register_model('jev-latest', 'typesafe');
 SELECT decide_register_model('d1.2', 'liquid');
-SELECT decide_register_model('clef', 'cloudflare');
+SELECT decide_register_model('clef-2', 'cloudflare');
 -- A local server, keyless (see docs/api/02-providers.md):
 --   SELECT decide_register_model('strands-decider', 'strands');
 
@@ -28,8 +28,8 @@ UNION ALL
 SELECT 'd1.2', id, refund,
        decide_probability(text, 'A refund is requested.', model := 'd1.2') FROM tickets
 UNION ALL
-SELECT 'clef', id, refund,
-       decide_probability(text, 'A refund is requested.', model := 'clef') FROM tickets;
+SELECT 'clef-2', id, refund,
+       decide_probability(text, 'A refund is requested.', model := 'clef-2') FROM tickets;
 
 -- Accuracy, calibration and the share of confident answers per model. Judge on YOUR tickets:
 -- a handful of rows says little; use a few hundred labelled ones.

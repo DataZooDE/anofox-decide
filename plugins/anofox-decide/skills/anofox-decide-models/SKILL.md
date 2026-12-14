@@ -57,7 +57,7 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 | `stub` | `stub` | in-process, constants (0.5 / first option / middle level) | none |
 | `typesafe` | `jev-latest` | hosted | `TYPESAFE_API_KEY` |
 | `liquid` | `d1.2`, `d1.2-ultra` | hosted | `LIQUID_API_KEY` |
-| `cloudflare` | `clef` (27B), `clef-flash` (9B), `clef-omni` (30B MoE) | hosted, Workers AI; max 64 questions per request | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` |
+| `cloudflare` | `clef-2` (57B MoE), `clef` (27B), `clef-flash` (9B), `clef-omni` (30B MoE) | hosted, Workers AI; max 64 questions per request | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` |
 | `openai` | `gpt-6-luna` | hosted, OpenAI Decisions; up to 400 questions (raise `anofox_decide_max_questions`, default 100); may refuse | `OPENAI_API_KEY` |
 | `gemini` | `gemini-decision-1` | hosted, Gemini Decisions; up to 1000 questions (same setting); safety blocks are refusals | `GEMINI_API_KEY` |
 | `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
@@ -85,7 +85,7 @@ decide_unregister_model(id) -> BOOLEAN
 SET anofox_decide_allow_remote = true;                       -- explicit opt-in: the text goes to the provider
 SELECT decide_register_model('jev-latest', 'typesafe');
 SELECT decide_register_model('d1.2', 'liquid');
-SELECT decide_register_model('clef', 'cloudflare');          -- or 'clef-flash', 'clef-omni'
+SELECT decide_register_model('clef-2', 'cloudflare');        -- or 'clef', 'clef-flash', 'clef-omni'
 SELECT decide_register_model('gpt-6-luna', 'openai');
 SELECT decide_register_model('gemini-decision-1', 'gemini');
 SELECT decide_register_model('strands-decider', 'strands');  -- default endpoint http://127.0.0.1:8000

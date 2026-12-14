@@ -158,6 +158,16 @@ SELECT endpoint FROM decide_models() WHERE model = 'clef'
 ----
 https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/run/@cf/cloudflare/clef
 
+query I
+SELECT decide_register_model('clef-2', 'cloudflare', MAP {'account_id': '0123456789abcdef0123456789abcdef'})
+----
+1
+
+query T
+SELECT endpoint FROM decide_models() WHERE model = 'clef-2'
+----
+https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/run/@cf/cloudflare/clef-2
+
 statement error
 SELECT decide_register_model('bad-account', 'cloudflare', MAP {'account_id': 'not-an-id'})
 ----

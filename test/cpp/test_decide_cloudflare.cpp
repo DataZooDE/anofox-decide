@@ -156,9 +156,12 @@ TEST_CASE("cloudflare: the path carries the account id and the model, the key go
 	REQUIRE(server.last_path == cfg.path);
 	REQUIRE(server.last_auth == "Bearer cf-test-token");
 	REQUIRE_THAT(server.last_body, Contains("\"model\":\"clef\""));
-	// clef-flash is a different URL and a different body model
+	// clef-flash and clef-2 are different URLs and different body models
 	auto flash = env.Resolve(env.Target(server, "clef-flash"), "decide_many");
 	REQUIRE_THAT(flash.path, Contains("/ai/run/@cf/cloudflare/clef-flash"));
+	auto clef2 = env.Resolve(env.Target(server, "clef-2"), "decide_many");
+	REQUIRE(clef2.path == string("/client/v4/accounts/") + ACCOUNT + "/ai/run/@cf/cloudflare/clef-2");
+	REQUIRE(clef2.max_questions == 64);
 }
 
 TEST_CASE("cloudflare: the success body is wrapped in result, and all three kinds parse", "[anofox_decide][cloudflare]") {
@@ -179,6 +182,35 @@ TEST_CASE("cloudflare: the success body is wrapped in result, and all three kind
 	auto flash = DecideRemoteEvaluateOverHttp(flash_cfg, "Checkout has been failing.", ThreeKinds());
 	REQUIRE(flash[1].choice == "technical");
 	REQUIRE(flash[2].expected == Approx(2.7182));
+	// clef-2 recording (captured 14 Dec 2026)
+	WorkersAiServer clef2_server(200, Fixture("success_clef2_three.json"));
+	auto clef2_cfg = env.Resolve(env.Target(clef2_server, "clef-2"), "decide_many");
+	auto clef2 = DecideRemoteEvaluateOverHttp(clef2_cfg, "Checkout has been failing.", ThreeKinds());
+	REQUIRE(clef2.size() == 3);
+	REQUIRE(clef2[0].id == "urgent");
+	REQUIRE(clef2[0].probability == Approx(0.9964));
+	REQUIRE(clef2[1].choice == "technical");
+	REQUIRE(clef2[1].probability == Approx(0.979));
+	REQUIRE(clef2[1].confidence == Approx(0.9381));
+	REQUIRE(clef2[2].expected == Approx(2.9913));
+	REQUIRE(clef2[2].distribution.size() == 4);
+	REQUIRE(clef2[2].confidence == Approx(0.981));
+	REQUIRE(clef2[2].model == "clef-2");
+	REQUIRE_THAT(clef2_server.last_body, Contains("\"model\":\"clef-2\""));
+	REQUIRE_THAT(clef2_server.last_path, Contains("/ai/run/@cf/cloudflare/clef-2"));
+}
+
+TEST_CASE("cloudflare: a score legend that does not match the requested levels is rejected", "[anofox_decide][cloudflare]") {
+	const string bad_legend =
+	    R"({"result":{"model":"clef-2","answers":{"severity":{"type":"score","score":2.99,)"
+	    R"("legend":{"0":"No impact","1":"Major","2":"Minor","3":"Critical"},)"
+	    R"("probabilities":{"0":0.001,"1":0.001,"2":0.008,"3":0.99},"confidence":0.98}}},)"
+	    R"("success":true,"errors":[],"messages":[]})";
+	auto msg = Message([&]() {
+		DecideParseResponseJson(bad_legend, {ThreeKinds()[2]}, "decide_score",
+		                        "Cloudflare Clef at https://api.cloudflare.com", "clef-2");
+	});
+	REQUIRE_THAT(msg, Contains("its legend labels level 1 'Major', but level 1 is 'Minor'"));
 }
 
 TEST_CASE("cloudflare: the envelope unwraps for any provider, an unwrapped body still parses", "[anofox_decide][cloudflare]") {
@@ -204,6 +236,10 @@ TEST_CASE("cloudflare: errors[] is read, with the nested AiError text cleaned up
 	REQUIRE_THAT(bad_model, Contains("'/model' failed test"));
 	REQUIRE_THAT(bad_model, !Contains("AiError"));
 	REQUIRE_THAT(bad_model, !Contains("749a64c0"));
+	auto bad_model_clef2 = DecideExtractServerMessage(Fixture("error_400_bad_model_clef2.json"));
+	REQUIRE_THAT(bad_model_clef2, Contains("'/model' failed test"));
+	REQUIRE_THAT(bad_model_clef2, Contains("clef-2"));
+	REQUIRE_THAT(bad_model_clef2, !Contains("AiError"));
 }
 
 TEST_CASE("cloudflare: a 401 names both causes, since Cloudflare answers the same for a wrong token and a wrong account", "[anofox_decide][cloudflare]") {
@@ -224,8 +260,14 @@ TEST_CASE("cloudflare: a wrong model is HTTP 400 'No route', and the message say
 	auto cfg = env.Resolve(env.Target(server, "clef-nope"), "decide_probability");
 	auto msg = Message([&]() { DecideRemoteEvaluateOverHttp(cfg, "x", {ThreeKinds()[0]}); });
 	REQUIRE_THAT(msg, Contains("does not know the model 'clef-nope' (HTTP 400)"));
-	REQUIRE_THAT(msg, Contains("'clef', 'clef-flash' and 'clef-omni'"));
-	REQUIRE_THAT(msg, Contains("decide_register_model('clef', 'cloudflare')"));
+	REQUIRE_THAT(msg, Contains("'clef-2', 'clef', 'clef-flash' and 'clef-omni'"));
+	REQUIRE_THAT(msg, Contains("decide_register_model('clef-2', 'cloudflare')"));
+	// When registered under another id, the fix keeps the caller's id (aligned with Liquid).
+	auto custom_target = env.Target(server, "clef-nope");
+	custom_target.registered_id = "my-clef";
+	auto custom_cfg = env.Resolve(custom_target, "decide_probability");
+	auto custom_msg = Message([&]() { DecideRemoteEvaluateOverHttp(custom_cfg, "x", {ThreeKinds()[0]}); });
+	REQUIRE_THAT(custom_msg, Contains("decide_register_model('my-clef', 'cloudflare', MAP {'model': 'clef-2'})"));
 }
 
 TEST_CASE("cloudflare: more than 64 questions are refused before any request", "[anofox_decide][cloudflare]") {

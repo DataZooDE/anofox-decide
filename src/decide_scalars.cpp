@@ -860,7 +860,7 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		const string desc =
 		    "Register a model id for this database instance and return true. Providers: 'stub' (deterministic), "
 		    "'local' (ONNX graph and tokenizer paths, optional profile 'julia-1' or 'laya'), and the remote "
-		    "providers 'typesafe', 'liquid', 'cloudflare' (Clef on Workers AI: models 'clef', 'clef-flash' and 'clef-omni', "
+		    "providers 'typesafe', 'liquid', 'cloudflare' (Clef on Workers AI: models 'clef-2', 'clef', 'clef-flash' and 'clef-omni', "
 		    "account id from the account_id option, the secret's ACCOUNT_ID or CLOUDFLARE_ACCOUNT_ID), 'openai' (OpenAI Decisions, model "
 		    "'gpt-6-luna', key OPENAI_API_KEY; options input ('auto', 'text' or 'json': JSON state is sent as "
 		    "structured data) and prompt_cache_key; a refused answer is NULL), 'gemini' (Gemini Decisions, model "
