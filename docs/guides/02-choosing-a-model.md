@@ -17,7 +17,7 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 | A Cloudflare account ([Clef](https://blog.cloudflare.com/clef-decision-models/) on Workers AI) | `export CLOUDFLARE_API_TOKEN=...` and `CLOUDFLARE_ACCOUNT_ID=...`, then `decide_register_model('clef-2', 'cloudflare')` ([Cloudflare Clef](../api/02-providers.md#cloudflare-clef)). |
 | A TypeSafe key (Jev) | `export TYPESAFE_API_KEY=...`, then `decide_register_model('jev-latest', 'typesafe')`. |
 | An OpenAI key ([Decisions](https://developers.openai.com/api/docs/guides/decisions)) | `export OPENAI_API_KEY=...`, then `decide_register_model('gpt-6-luna', 'openai')` ([OpenAI Decisions](../api/02-providers.md#openai-decisions)). |
-| A Gemini API key | `export GEMINI_API_KEY=...`, then `decide_register_model('gemini-decision-1', 'gemini')` ([Gemini Decisions](../api/02-providers.md#gemini-decisions)). |
+| A Gemini API key | `export GEMINI_API_KEY=...`, then `decide_register_model('gemini-decision-2', 'gemini')` ([Gemini Decisions](../api/02-providers.md#gemini-decisions)). |
 | A Microsoft Decision deployment in Foundry | `decide_register_model('<deployment>', 'microsoft', MAP {'endpoint': 'https://<resource host>'})` ([Microsoft Decision](../api/02-providers.md#microsoft-decision)). |
 | An OpenRouter key (or want a free hosted model) | `export OPENROUTER_API_KEY=...`, then `decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter')` or `MAP {'model': 'liquid/d1.3-ultra'}` ([OpenRouter](../api/02-providers.md#openrouter)). |
 | A machine that can run a 2B model | Run [strands-decider](https://github.com/strands-labs/strands-decider) locally, no key: [Local servers](../api/02-providers.md#local-servers). |
@@ -28,7 +28,7 @@ does not work yet: [Providers](../api/02-providers.md#overview).
 
 | | Hosted API | Local server | In-process |
 |---|---|---|---|
-| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef 2 / Clef / Clef-flash / Clef-omni, OpenAI gpt-6-luna, Google gemini-decision-1, Microsoft Decision, OpenRouter (Perplexity Decider, Liquid D1.3 Ultra, etc.) | strands-decider, Kev, any System One server | Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions |
+| Models | TypeSafe Jev, Liquid AI D1, Cloudflare Clef 2 / Clef / Clef-flash / Clef-omni, OpenAI gpt-6-luna, Google gemini-decision-2 / gemini-decision-1, Microsoft Decision, OpenRouter (Perplexity Decider, Liquid D1.3 Ultra, etc.) | strands-decider, Kev, any System One server | Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions |
 | Your text goes to | the provider | your own server (`https://`, or `http://` on loopback) | nowhere: DuckDB scores it |
 | Setup | an API key and `SET anofox_decide_allow_remote = true` | start the server, register it, the same opt-in | `CALL decide_download('<model>')` once |
 | Concurrency | several requests at once ([`anofox_decide_max_concurrency`](../api/05-settings.md)) | the same setting; strands gets one at a time by default | CPU, or a GPU with a plugin ([GPU](../api/04-gpu.md)) |

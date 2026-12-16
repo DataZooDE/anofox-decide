@@ -93,6 +93,8 @@ def models(env, kev_url, strands_url):
                  ["OPENAI_API_KEY"]),
         "gemini": ("Gemini gemini-decision-1", "SELECT decide_register_model('gemini-decision-1', 'gemini');",
                    "gemini-decision-1", ["GEMINI_API_KEY"]),
+        "gemini-2": ("Gemini gemini-decision-2", "SELECT decide_register_model('gemini-decision-2', 'gemini');",
+                     "gemini-decision-2", ["GEMINI_API_KEY"]),
         "clef-2": ("Cloudflare Clef 2", "SELECT decide_register_model('clef-2', 'cloudflare');", "clef-2",
                    ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]),
         "clef": ("Cloudflare Clef", "SELECT decide_register_model('clef', 'cloudflare');", "clef",

@@ -154,8 +154,8 @@ const DecideRemoteProfile kRemoteProfiles[] = {
     // at most 400 questions per request.
     {"openai", "OpenAI", "https://api.openai.com", "/v1/decisions", "OPENAI_API_KEY", true, false, 8, 400,
      DecideWire::OPENAI_DECISIONS},
-    // Gemini Decisions (gemini-decision-1): System One shapes with "input", neutral question ids, the key in
-    // x-goog-api-key; at most 1000 questions per request.
+    // Gemini Decisions (gemini-decision-2, gemini-decision-1): System One shapes with "input", neutral question ids,
+    // the key in x-goog-api-key; at most 1000 questions per request.
     {"gemini", "Gemini", "https://generativelanguage.googleapis.com", "/v1beta/decisions", "GEMINI_API_KEY", true,
      false, 8, 1000, DecideWire::GEMINI_DECISIONS},
     // Microsoft Decision in Foundry: System One shapes at the customer's own resource host (so no default endpoint and
@@ -1918,8 +1918,10 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 	} else if (cfg.wire == DecideWire::GEMINI_DECISIONS && status == 404) {
 		// {"error":{"message":"Requested model not found. ...","code":"not_found"}}
 		what = who + " does not know the model '" + cfg.model + "' (HTTP 404)" + srv;
-		fix = "Gemini Decisions serves the model 'gemini-decision-1': SELECT decide_register_model('gemini-decision-1', "
-		      "'gemini'); (use MAP {'model': 'gemini-decision-1'} to give the model another id)";
+		fix = string("Gemini Decisions serves the models 'gemini-decision-2' and 'gemini-decision-1': ") +
+		      (cfg.model == id
+		           ? string("SELECT decide_register_model('gemini-decision-2', 'gemini');")
+		           : "SELECT decide_register_model('" + id + "', 'gemini', MAP {'model': 'gemini-decision-2'});");
 	} else if (cloudflare_route) {
 		what = who + " does not know the model '" + cfg.model + "' (HTTP " + std::to_string(status) + ")" + srv;
 		fix = string("Cloudflare serves the models 'clef-2', 'clef', 'clef-flash' and 'clef-omni': ") +

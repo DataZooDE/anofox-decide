@@ -1,7 +1,7 @@
 # name: test/sql/decide_remote_live_gemini.test
-# description: LIVE Gemini Decisions E2E (gemini-decision-1). Requires GEMINI_API_KEY in the environment and outbound
-#              HTTPS to generativelanguage.googleapis.com. NOT part of the default suite: run via `make test-live`
-#              (explicit SKIP without the key, never fake-green).
+# description: LIVE Gemini Decisions E2E (gemini-decision-2 and gemini-decision-1). Requires GEMINI_API_KEY in the
+#              environment and outbound HTTPS to generativelanguage.googleapis.com. NOT part of the default suite: run
+#              via `make test-live` (explicit SKIP without the key, never fake-green).
 # group: [anofox_decide]
 
 require anofox_decide
@@ -15,7 +15,61 @@ statement ok
 SET anofox_decide_allow_remote=true
 
 statement ok
+SELECT decide_register_model('gemini-decision-2', 'gemini')
+
+statement ok
 SELECT decide_register_model('gemini-decision-1', 'gemini')
+
+# gemini-decision-2: binary, choice, score monotonicity, multi-question fan-out with neutral id mapping,
+# and realistic concurrent batch scoring on support_tickets.csv (measured 16 Dec 2026: refund 8/8, team 8/8).
+query I
+SELECT (p > 0.8 AND p <= 1.0)::INTEGER FROM (
+  SELECT decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'gemini-decision-2') AS p
+)
+----
+1
+
+query T
+SELECT decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'gemini-decision-2')
+----
+billing
+
+query I
+SELECT decide_score('This is the third time and I am furious, nobody answers!', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'gemini-decision-2')
+     > decide_score('Thanks a lot, everything works great now.', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'gemini-decision-2')
+----
+true
+
+query I
+SELECT count(*) FROM decide_table(
+  'Checkout has been failing for every customer for the last hour.',
+  '[{"id":"is urgent?","kind":"binary","instruction":"Is this support request urgent?"},{"id":"team.v2","kind":"choice","instruction":"Which team should handle this request?","options":["billing","technical","sales"]},{"id":"Schwere (1-4)","kind":"score","instruction":"How severe is the customer impact?","levels":["No impact","Minor","Major","Critical"]}]',
+  model := 'gemini-decision-2'
+)
+WHERE model = 'gemini-decision-2'
+  AND (
+    (question_id = 'is urgent?' AND probability > 0.8)
+    OR (question_id = 'team.v2' AND choice = 'technical' AND probability > 0.5)
+    OR (question_id = 'Schwere (1-4)' AND score >= 2.0)
+  )
+----
+3
+
+query I
+SELECT decide_accuracy(coalesce(p, CASE WHEN refund THEN 0.0 ELSE 1.0 END), refund, 0.5) >= 0.85 FROM (
+  SELECT refund, decide_probability(text, 'A refund is requested.', model := 'gemini-decision-2') AS p
+  FROM read_csv('test/fixtures/support_tickets.csv')
+)
+----
+true
+
+query I
+SELECT count(*) >= 7 FROM (
+  SELECT team, decide_choice(text, 'Which team owns this?', ['billing','defect','other'], model := 'gemini-decision-2') AS got
+  FROM read_csv('test/fixtures/support_tickets.csv')
+) WHERE got = team
+----
+true
 
 query I
 SELECT (p > 0.5)::INTEGER FROM (
@@ -77,14 +131,14 @@ SELECT decide_accuracy(coalesce(p, CASE WHEN refund THEN 0.0 ELSE 1.0 END), refu
 ----
 true
 
-# An unknown model name: the message suggests gemini-decision-1.
+# An unknown model name: the message suggests gemini-decision-2 and keeps the caller's custom id.
 statement ok
 SELECT decide_register_model('gem-typo', 'gemini', MAP {'model': 'gemini-decision-9'})
 
 statement error
 SELECT decide_probability('x', 'y', model := 'gem-typo')
 ----
-<REGEX>:.*does not know the model 'gemini-decision-9' \(HTTP 404\).*decide_register_model\('gemini-decision-1', 'gemini'\).*
+<REGEX>:.*does not know the model 'gemini-decision-9' \(HTTP 404\).*'gemini-decision-2' and 'gemini-decision-1'.*decide_register_model\('gem-typo', 'gemini', MAP \{'model': 'gemini-decision-2'\}\).*
 
 # A wrong key in a secret (Gemini answers HTTP 400 API_KEY_INVALID): a key error naming the secret, never the key.
 statement ok

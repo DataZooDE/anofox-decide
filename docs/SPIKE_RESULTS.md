@@ -101,3 +101,12 @@ body `{"model": "<author>/<model>", "state", "questions"}`. Recorded against the
 - **Errors:**
   - unknown model: HTTP 400, `{"error":{"message":"Model <id> does not exist","code":400}}`;
   - invalid key: HTTP 401, `{"error":{"message":"User not found.","code":401}}`.
+
+## Gemini Decision 2 (16 Dec 2026)
+
+Hosted on Google Gemini Decisions API (`POST https://generativelanguage.googleapis.com/v1beta/decisions`,
+model `gemini-decision-2`, header `x-goog-api-key`) and via OpenRouter (`google/gemini-decision-2`,
+versioned `google/gemini-decision-2-20261215`). Recorded against the real API (`test/fixtures/gemini/three_kinds_v2.json`):
+
+- **Wire format:** identical to `gemini-decision-1` (`input`, neutral wire ids `q0..qn`, `noul` / `choice` / `score` with `legend` and `confidence`, no top-level `model` field, `total_output_tokens: 0`).
+- **Measured live:** ~0.33 s direct (~0.44 s via OpenRouter), 8/8 refund and 8/8 team routing on `test/fixtures/support_tickets.csv`; $0.10 per million input tokens, $0 output tokens.

@@ -178,6 +178,22 @@ TEST_CASE("gemini answers: the three kinds map back to the user's ids", "[anofox
 	REQUIRE(answers.size() == 3);
 	REQUIRE(answers[0].id == "is damaged?");
 	REQUIRE(answers[0].kind == "noul");
+
+	// Recorded gemini-decision-2 response (captured 16 Dec 2026): all three kinds map back to user ids.
+	vector<DecideQuestion> v2_qs = {
+	    Q("urgent", "noul"),
+	    Q("team", "choice", {"billing", "technical", "sales"}),
+	    Q("severity", "score", {"No impact", "Minor", "Major", "Critical"}),
+	};
+	auto v2 = DecideParseGeminiResponseJson(Fixture("three_kinds_v2.json"), v2_qs);
+	REQUIRE(v2.size() == 3);
+	REQUIRE(v2[0].id == "urgent");
+	REQUIRE(v2[0].probability == Approx(0.987463).epsilon(1e-4));
+	REQUIRE(v2[1].choice == "technical");
+	REQUIRE(v2[1].probability == Approx(0.942809).epsilon(1e-4));
+	REQUIRE(v2[2].expected == Approx(2.827363).epsilon(1e-4));
+	REQUIRE(v2[2].distribution.size() == 4);
+	REQUIRE(v2[2].confidence == Approx(0.807631).epsilon(1e-4));
 	REQUIRE(answers[0].probability == Approx(0.99));
 	REQUIRE(answers[1].id == "intent.v2");
 	REQUIRE(answers[1].choice == "refund");
@@ -288,16 +304,26 @@ TEST_CASE("gemini requests: x-goog-api-key, refusals on a safety block, Gemini e
 		REQUIRE_THAT(m, Contains("CREATE OR REPLACE SECRET (TYPE anofox_decide, SERVICE 'gemini', API_KEY '<key>')"));
 		REQUIRE_THAT(m, !Contains("AIza-test-gemini"));
 	}
-	SECTION("an unknown model (HTTP 404 not_found) suggests gemini-decision-1") {
+	SECTION("an unknown model (HTTP 404 not_found) suggests gemini-decision-2 and gemini-decision-1") {
 		auto t = GeminiTarget();
 		t.wire_model = "gemini-decision-9";
+		t.registered_id = "gemini-decision-9";
 		auto c = DecideResolveConfig(*con.context, t);
 		c.allow_remote = true;
 		auto m = Message([&]() {
 			DecideRemoteEvaluateWithTransport(c, "text", {Q("a", "noul")}, Reply(404, Fixture("error_404_model.json")));
 		});
 		REQUIRE_THAT(m, Contains("does not know the model 'gemini-decision-9' (HTTP 404)"));
-		REQUIRE_THAT(m, Contains("decide_register_model('gemini-decision-1', 'gemini')"));
+		REQUIRE_THAT(m, Contains("'gemini-decision-2' and 'gemini-decision-1'"));
+		REQUIRE_THAT(m, Contains("decide_register_model('gemini-decision-2', 'gemini')"));
+
+		t.registered_id = "my-gem";
+		auto c2 = DecideResolveConfig(*con.context, t);
+		c2.allow_remote = true;
+		auto m2 = Message([&]() {
+			DecideRemoteEvaluateWithTransport(c2, "text", {Q("a", "noul")}, Reply(404, Fixture("error_404_model.json")));
+		});
+		REQUIRE_THAT(m2, Contains("decide_register_model('my-gem', 'gemini', MAP {'model': 'gemini-decision-2'})"));
 	}
 	SECTION("other 400s report the server's message") {
 		auto m = Message([&]() {
