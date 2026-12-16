@@ -15,7 +15,9 @@ SELECT * FROM decide_doctor();
 
 -- REAL MODEL: register one, allow remote calls, and name it instead of 'stub' below.
 --   SET anofox_decide_allow_remote = true;                  -- remote models send your text to the provider
---   SELECT decide_register_model('d1.2', 'liquid');      -- key: export LIQUID_API_KEY=... first
+--   SELECT decide_register_model('d1.2', 'liquid');         -- key: export LIQUID_API_KEY=... first
+--   -- or free hosted via OpenRouter (export OPENROUTER_API_KEY=...):
+--   -- SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
 SET anofox_decide_model = 'stub';
 
 -- Binary: how likely is it that a statement holds? (0 to 1)

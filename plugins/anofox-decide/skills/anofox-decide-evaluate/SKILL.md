@@ -98,9 +98,11 @@ SELECT 'd1.2', id, refund,
        decide_probability(text, 'A refund is requested.', model := 'd1.2') FROM tickets;
 ```
 
-`jev-latest` (TypeSafe) and `d1` (Liquid) are **hosted** models: each row is a paid request, the text
+`jev-latest` (TypeSafe) and `d1.2` (Liquid) are **hosted** models: each row is a paid request, the text
 leaves the machine, and they need a key, `SET anofox_decide_allow_remote = true` and registration (see
-`anofox-decide-models`). Store `runs` once and compute every metric from the table. Local catalog models
+`anofox-decide-models`). To compare several hosted models (such as `perplexity/pplx-decider-v1.3:free`,
+`liquid/d1.3-ultra`, and `cloudflare/clef-2`) with one key, register them with provider `openrouter`. Store
+`runs` once and compute every metric from the table. Local catalog models
 (`laya-multilingual`, `laya-typed-decisions`, `julia-1`, `julia-1.5`, `julia-2`) cost nothing per row (see `anofox-decide-local`).
 
 For choice questions, compare `decide_choice(...) = label` with `avg(...::INT)` per model. For score

@@ -103,6 +103,9 @@ def models(env, kev_url, strands_url):
                       ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]),
         "jev": ("TypeSafe Jev", "SELECT decide_register_model('jev-latest', 'typesafe');", "jev-latest",
                 ["TYPESAFE_API_KEY"]),
+        "or-pplx": ("OpenRouter Perplexity Decider v1.3 (free)",
+                    "SELECT decide_register_model('or-pplx', 'openrouter', MAP {'model': 'perplexity/pplx-decider-v1.3:free'});",
+                    "or-pplx", ["OPENROUTER_API_KEY"]),
         "laya-ml": ("Laya multilingual",
                     f"SELECT decide_register_model('laya-ml','local','{esc(env.get('LAYA_ML_ONNX',''))}',"
                     f"'{esc(env.get('LAYA_ML_DIR',''))}/tokenizer/tokenizer.json','laya');", "laya-ml",

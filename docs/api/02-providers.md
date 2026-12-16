@@ -7,7 +7,7 @@ in one session with no `SET` in between. Which one to pick: [Choosing a model](.
 
 - [Overview](#overview)
 - [Registering a model](#registering-a-model)
-- [Hosted providers](#hosted-providers): [TypeSafe Jev](#typesafe-jev), [Liquid AI D1](#liquid-ai-d1), [Cloudflare Clef](#cloudflare-clef), [OpenAI Decisions](#openai-decisions), [Gemini Decisions](#gemini-decisions), [Microsoft Decision](#microsoft-decision)
+- [Hosted providers](#hosted-providers): [TypeSafe Jev](#typesafe-jev), [Liquid AI D1](#liquid-ai-d1), [Cloudflare Clef](#cloudflare-clef), [OpenAI Decisions](#openai-decisions), [Gemini Decisions](#gemini-decisions), [Microsoft Decision](#microsoft-decision), [OpenRouter](#openrouter)
 - [API keys and secrets](#api-keys-and-secrets)
 - [Local servers](#local-servers)
 
@@ -23,6 +23,7 @@ Every provider answers all three question kinds (`binary`, `choice`, `score`).
 | `openai` | OpenAI Decisions (`gpt-6-luna`) | hosted API; same opt-in | `https://api.openai.com` | `OPENAI_API_KEY` |
 | `gemini` | Gemini Decisions (`gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
 | `microsoft` | Microsoft Decision (your deployment's name) | your Foundry deployment; same opt-in | you set it | a secret or `key_env` |
+| `openrouter` | any decision model on [OpenRouter](https://openrouter.ai/rankings/decisions) (`<author>/<model>`, e.g. `perplexity/pplx-decider-v1.3:free`, `cloudflare/clef-2`) | hosted aggregator; same opt-in | `https://openrouter.ai` | `OPENROUTER_API_KEY` |
 | `strands` | [strands-decider](https://github.com/strands-labs/strands-decider) 2B | local server on loopback; same opt-in | `http://127.0.0.1:8000` | none |
 | `systemone` | any System One compatible server, e.g. [Kev](https://github.com/jaredpalmer/kev) | your endpoint (`https://`, or `http://` on loopback); same opt-in | you set it | required (any value for keyless servers such as Kev; or use provider `strands`): [Local servers](#local-servers) |
 | `local` | Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions | in-process on CPU (or a [GPU](04-gpu.md)), offline after setup | — | none ([Local models](03-local-models.md)) |
@@ -278,6 +279,47 @@ SELECT decide_register_model('triage-prod', 'microsoft', MAP {'endpoint': 'https
 - **Errors:** a wrong deployment name or address is an HTTP 404 or 422, and the message says what to check.
 - **Not supported:** images (Microsoft Decision accepts them; the functions here take text only).
 
+### OpenRouter
+
+[OpenRouter](https://openrouter.ai/rankings/decisions) exposes a System One endpoint (`POST /api/v1/systemone`)
+that routes any hosted decision model (`<author>/<model>`, including Perplexity Decider, TypeSafe Jev, Liquid D1,
+Cloudflare Clef 2, Gemini, OpenAI, Microsoft, Respan, Parallel, and more) through a single API key:
+
+| | |
+|---|---|
+| Provider | `openrouter` |
+| Model ids | `<author>/<model>`, e.g. `perplexity/pplx-decider-v1.3:free`, `cloudflare/clef-2`, `liquid/d1.3-ultra` |
+| Default endpoint | `https://openrouter.ai` (path `/api/v1/systemone`) |
+| Key | `OPENROUTER_API_KEY`, or `CREATE SECRET (TYPE anofox_decide, SERVICE 'openrouter', API_KEY '...')` |
+
+```bash
+export OPENROUTER_API_KEY=...        # before starting DuckDB
+```
+```sql
+SET anofox_decide_allow_remote = true;
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
+SELECT decide_choice('I was charged twice.', 'Which team should handle this?',
+                     ['billing', 'technical', 'sales'], model := 'perplexity/pplx-decider-v1.3:free');
+-- Give a model a shorter local id:
+SELECT decide_register_model('pplx-free', 'openrouter', MAP {'model': 'perplexity/pplx-decider-v1.3:free'});
+```
+
+Things worth knowing:
+
+- **One key, many models:** compare models from different authors side by side in one query without configuring
+  separate provider accounts. `perplexity/pplx-decider-v1.3:free` is free to call ($0/token).
+- **Liquid D1 on OpenRouter:** `liquid/d1.3-ultra` and `liquid/d1.2` are live on OpenRouter (`liquid/d1.2-ultra`
+  returns HTTP 404 on OpenRouter; on Liquid's direct API use `d1.2` / `d1.2-ultra`).
+- **Model ids:** always include the `<author>/` prefix (e.g. `cloudflare/clef-2`, `liquid/d1.3-ultra` — missing
+  the prefix is rejected at registration). An unknown model returns HTTP 400 or 404 and the error message links
+  to the rankings page.
+- **Returned `model` column & limits:** `decide_table` / `decide_many` report OpenRouter's versioned id (e.g.
+  `perplexity/pplx-decider-v1.3-20261112`, `liquid/d1.3-ultra-20261130`). Structured JSON state
+  (`to_json(row)::VARCHAR`) is supported as text. Upstream provider limits (such as Clef's 64-question cap) still
+  apply.
+- **Errors:** a wrong key returns HTTP 401 (`"User not found."`), naming where the key came from; insufficient
+  credits on paid models return HTTP 402 pointing to OpenRouter billing or `:free` models.
+
 <!--
   ADD MORE HOSTED PROVIDERS HERE.
   One "### <Service name>" section per provider, in the same shape as the ones above:
@@ -308,6 +350,7 @@ CREATE SECRET (TYPE anofox_decide, SERVICE 'huggingface', API_KEY 'hf_...');    
 | `openai` | `api.openai.com` | `OPENAI_API_KEY` | `API_KEY`, `SCOPE` (optional) |
 | `gemini` | `generativelanguage.googleapis.com` | `GEMINI_API_KEY` | `API_KEY`, `SCOPE` (optional) |
 | `microsoft` | none: your Foundry resource | none (use `key_env`) | `API_KEY`, `SCOPE` (required) |
+| `openrouter` | `openrouter.ai` | `OPENROUTER_API_KEY` | `API_KEY`, `SCOPE` (optional) |
 | `systemone` | none: your endpoint | none (use `key_env`) | `API_KEY`, `SCOPE` (required) |
 | `huggingface` | `huggingface.co` | `HF_TOKEN` | `API_KEY` (the access token), `SCOPE` (optional) |
 | `strands` | `127.0.0.1` | none | none: keyless |

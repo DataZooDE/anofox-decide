@@ -1,0 +1,140 @@
+# name: test/sql/decide_remote_live_openrouter.test
+# description: LIVE OpenRouter System One API E2E. Requires OPENROUTER_API_KEY (funded for paid models liquid/d1.3-ultra
+#              and cloudflare/clef-2) in the environment and outbound HTTPS to openrouter.ai. NOT part of the default
+#              suite: run via `make test-live` (explicit SKIP without the variable, never fake-green).
+# group: [anofox_decide]
+
+require anofox_decide
+
+require json
+
+require-env OPENROUTER_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote=true
+
+statement ok
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter')
+
+statement ok
+SELECT decide_register_model('cloudflare/clef-2', 'openrouter')
+
+statement ok
+SELECT decide_register_model('d1.3', 'openrouter', MAP {'model': 'liquid/d1.3-ultra'})
+
+# Single-question calls: binary, choice, and ordinal score monotonicity via Perplexity Decider V1.3 (free).
+query I
+SELECT (p > 0.8 AND p <= 1.0)::INTEGER FROM (
+  SELECT decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'perplexity/pplx-decider-v1.3:free') AS p
+)
+----
+1
+
+query T
+SELECT decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'perplexity/pplx-decider-v1.3:free')
+----
+billing
+
+query I
+SELECT decide_score('This is the third time and I am furious, nobody answers!', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'perplexity/pplx-decider-v1.3:free')
+     > decide_score('Thanks a lot, everything works great now.', 'How frustrated is the writer?', ['calm','frustrated','angry'], model := 'perplexity/pplx-decider-v1.3:free')
+----
+true
+
+# Multi-question fan-out in one request: binary + choice + score on a realistic production incident.
+query I
+SELECT count(*) FROM decide_table(
+  'Production API returns 502 Bad Gateway across EU-West since 08:15 UTC; all enterprise checkouts are blocked.',
+  '[{"id":"urgent","kind":"binary","instruction":"Is this support request urgent?"},{"id":"team","kind":"choice","instruction":"Which team should handle this request?","options":["billing","technical","sales"]},{"id":"severity","kind":"score","instruction":"How severe is the customer impact?","levels":["No impact","Minor","Major","Critical"]}]',
+  model := 'perplexity/pplx-decider-v1.3:free'
+)
+WHERE (question_id = 'urgent' AND probability > 0.8)
+   OR (question_id = 'team' AND choice = 'technical' AND probability > 0.5)
+   OR (question_id = 'severity' AND score >= 2.0)
+----
+3
+
+# Structured JSON row state (common SQL workflow via to_json).
+query IT
+SELECT (decide_probability(state, 'A refund is requested.', model := 'perplexity/pplx-decider-v1.3:free') > 0.8)::INTEGER,
+       decide_choice(state, 'Which team owns this?', ['billing','defect','other'], model := 'perplexity/pplx-decider-v1.3:free')
+FROM (
+  SELECT to_json({
+    customer_tier: 'enterprise',
+    invoice_eur: 490,
+    channel: 'email',
+    message: 'We were billed twice for our Q4 renewal invoice #INV-8821; please refund the duplicate 490 EUR charge.'
+  })::VARCHAR AS state
+)
+----
+1	billing
+
+# Realistic batch table scoring (concurrent chunk execution) on labelled support tickets.
+# Measured on 15 Dec 2026 with perplexity/pplx-decider-v1.3:free: refund 8/8 (100%), team 8/8 (100%).
+query I
+SELECT decide_accuracy(decide_probability(text, 'A refund is requested.', model := 'perplexity/pplx-decider-v1.3:free'), refund, 0.5) >= 0.85
+FROM read_csv('test/fixtures/support_tickets.csv')
+----
+true
+
+query I
+SELECT count(*) >= 7 FROM (
+  SELECT team, decide_choice(text, 'Which team owns this?', ['billing','defect','other'], model := 'perplexity/pplx-decider-v1.3:free') AS got
+  FROM read_csv('test/fixtures/support_tickets.csv')
+) WHERE got = team
+----
+true
+
+# Cross-provider routing through the same OpenRouter key: Liquid D1.3 Ultra (aliased) and Cloudflare Clef 2.
+query IT
+SELECT (decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'd1.3') > 0.8)::INTEGER,
+       decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'd1.3')
+----
+1	billing
+
+query IT
+SELECT (decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'cloudflare/clef-2') > 0.8)::INTEGER,
+       decide_choice('My invoice charges twice the agreed amount.', 'Which team should handle this request?', ['billing','technical','sales'], model := 'cloudflare/clef-2')
+----
+1	billing
+
+# Custom model id with Platt calibration.
+statement ok
+SELECT decide_register_model('or-pplx-cal', 'openrouter', MAP {'model': 'perplexity/pplx-decider-v1.3:free', 'calibration': 'platt:2,0'})
+
+query I
+SELECT (p_cal >= p_raw AND p_cal <= 1.0)::INTEGER FROM (
+  SELECT decide_probability('I want my money back, this product does not work.', 'A refund is requested.', model := 'perplexity/pplx-decider-v1.3:free') AS p_raw,
+         decide_probability('I want my money back, this product does not work.', 'A refund is requested.', model := 'or-pplx-cal') AS p_cal
+)
+----
+1
+
+# Unknown model id returns HTTP 400 with the <author>/<model> guidance.
+statement ok
+SELECT decide_register_model('openrouter/does-not-exist-model', 'openrouter')
+
+statement error
+SELECT decide_probability('x', 'y', model := 'openrouter/does-not-exist-model')
+----
+<REGEX>:.*does not know the model 'openrouter/does-not-exist-model' \(HTTP 400\).*openrouter\.ai/rankings/decisions.*
+
+# A stored secret overrides OPENROUTER_API_KEY: a bogus one gives HTTP 401, and dropping it restores the env var.
+statement ok
+CREATE SECRET or_bogus (TYPE anofox_decide, SERVICE 'openrouter', API_KEY 'sk-or-v1-invalid')
+
+statement error
+SELECT decide_probability('x', 'y', model := 'perplexity/pplx-decider-v1.3:free')
+----
+<REGEX>:.*rejected the API key \(HTTP 401\).*
+
+statement ok
+DROP SECRET or_bogus
+
+query I
+SELECT (decide_probability('Checkout has been failing for every customer for the last hour.', 'Is this support request urgent?', model := 'perplexity/pplx-decider-v1.3:free') > 0.8)::INTEGER
+----
+1

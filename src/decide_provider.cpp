@@ -271,6 +271,18 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 			    "SELECT decide_register_model('<deployment name>', 'microsoft', MAP {'endpoint': 'https://<resource host>'}); "
 			    "(copy the host from the deployment's details page, without the path)"));
 		}
+		if (provider == "openrouter") {
+			const string &wire = options.wire_model.empty() ? id : options.wire_model;
+			const auto slash = wire.find('/');
+			if (slash == string::npos || slash == 0 || slash + 1 >= wire.size()) {
+				throw InvalidInputException(DecideMsg(
+				    fn, "OpenRouter model id '" + wire + "' must include an '<author>/' prefix",
+				    "use '<author>/<model>' from https://openrouter.ai/rankings/decisions, e.g. "
+				    "SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter'); "
+				    "or give it a short local id: SELECT decide_register_model('" +
+				        id + "', 'openrouter', MAP {'model': 'liquid/d1.3-ultra'});"));
+			}
+		}
 		if (!*remote_profile->default_endpoint && options.endpoint.empty()) {
 			throw InvalidInputException(DecideMsg(
 			    fn, "provider '" + provider + "' needs the address of your server",

@@ -499,7 +499,7 @@ void DecideRegisterModelFun(DataChunk &args, ExpressionState &state, Vector &res
 			if (args.data[1].GetValue(i).IsNull() || map_v.IsNull()) {
 				throw InvalidInputException(DecideMsg("decide_register_model", "the provider or the options MAP is NULL",
 				                                      "pass both, e.g. SELECT decide_register_model('m', 'liquid', "
-				                                      "MAP {'model': 'd1'});"));
+				                                      "MAP {'model': 'd1.2'});"));
 			}
 			for (auto &entry : MapValue::GetChildren(map_v)) {
 				auto &kv = StructValue::GetChildren(entry);
@@ -865,7 +865,8 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		    "'gpt-6-luna', key OPENAI_API_KEY; options input ('auto', 'text' or 'json': JSON state is sent as "
 		    "structured data) and prompt_cache_key; a refused answer is NULL), 'gemini' (Gemini Decisions, model "
 		    "'gemini-decision-1', key GEMINI_API_KEY; a safety block is NULL), 'microsoft' (Microsoft Decision: your deployment's "
-		    "name and its endpoint), 'systemone' and 'strands' (optional "
+		    "name and its endpoint), 'openrouter' (OpenRouter System One aggregator, key OPENROUTER_API_KEY, model ids "
+		    "'<author>/<model>' e.g. 'perplexity/pplx-decider-v1.3:free'), 'systemone' and 'strands' (optional "
 		    "options MAP with endpoint, path, model, key_env, criteria, account_id). The options MAP also takes "
 		    "calibration, 'platt:a,b', for any provider: it rescales that model's yes/no probabilities (fit a and b "
 		    "with decide_fit_calibration). Duplicate ids, unsupported providers and unreadable files raise "

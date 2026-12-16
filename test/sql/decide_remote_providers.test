@@ -69,7 +69,7 @@ SELECT decide_register_model('opt-local', 'stub', MAP {'endpoint': 'https://x.ex
 statement error
 SELECT decide_register_model('nope', 'anthropic')
 ----
-<REGEX>:.*not supported.*liquid.*openai.*gemini.*microsoft.*systemone.*
+<REGEX>:.*not supported.*liquid.*openai.*gemini.*microsoft.*openrouter.*systemone.*
 
 # Calls stay behind the explicit allow_remote opt-in.
 statement error
@@ -332,3 +332,33 @@ query II
 SELECT ready, key_source FROM decide_models() WHERE model = 'my-decision'
 ----
 true	the stored secret 'ms_test' (service microsoft)
+
+# --- OpenRouter ---
+
+statement error
+SELECT decide_register_model('d1.3-ultra', 'openrouter')
+----
+<REGEX>:.*OpenRouter model id 'd1\.3-ultra' must include an '<author>/' prefix.*
+
+query I
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter')
+----
+1
+
+query TT
+SELECT endpoint, wire_model FROM decide_models() WHERE model = 'perplexity/pplx-decider-v1.3:free'
+----
+https://openrouter.ai/api/v1/systemone	perplexity/pplx-decider-v1.3:free
+
+statement error
+SELECT decide_probability('x', 'y', model := 'perplexity/pplx-decider-v1.3:free')
+----
+<REGEX>:.*no API key for OpenRouter at openrouter\.ai.*SERVICE 'openrouter', API_KEY '<key>'.*OPENROUTER_API_KEY.*
+
+statement ok
+CREATE SECRET or_test (TYPE anofox_decide, SERVICE 'openrouter', API_KEY 'not-real')
+
+query II
+SELECT ready, key_source FROM decide_models() WHERE model = 'perplexity/pplx-decider-v1.3:free'
+----
+true	the stored secret 'or_test' (service openrouter)
