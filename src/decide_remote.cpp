@@ -163,6 +163,10 @@ const DecideRemoteProfile kRemoteProfiles[] = {
     // criteria only as name -> description strings, so every option is sent as its own description. Written from the
     // documentation (learn.microsoft.com, 2026-10-07); not verified against a live deployment.
     {"microsoft", "Microsoft Decision", "", "/providers/microsoft/v1/systemone", "", true, true, 8, 0, S1},
+    // OpenRouter System One aggregator: routes decision models (<author>/<model>, e.g.
+    // perplexity/pplx-decider-v1.3:free, cloudflare/clef-2) through one API key.
+    {"openrouter", "OpenRouter", "https://openrouter.ai", "/api/v1/systemone", "OPENROUTER_API_KEY", true, false, 8, 0,
+     S1},
     // Generic System One-compatible server (e.g. Kev): the model supplies the endpoint.
     {"systemone", "System One endpoint", "", "/v1/systemone", "", true, false, 8, 0, S1},
     // strands-decider (`strands-decider serve`): a local, keyless server on loopback whose schema
@@ -1733,6 +1737,17 @@ string DecideExtractServerMessage(const string &body, const string &api_key) {
 				if (msg.empty()) {
 					msg = str_of(yyjson_obj_get(err, "detail"));
 				}
+				// OpenRouter nests upstream provider errors under error.metadata.{raw, provider_name}.
+				auto meta = yyjson_obj_get(err, "metadata");
+				if (meta && yyjson_is_obj(meta)) {
+					const string raw = str_of(yyjson_obj_get(meta, "raw"));
+					const string pname = str_of(yyjson_obj_get(meta, "provider_name"));
+					if (!raw.empty()) {
+						msg = (pname.empty() ? string() : pname + ": ") + raw;
+					} else if (!pname.empty() && !msg.empty()) {
+						msg = pname + ": " + msg;
+					}
+				}
 				if (!msg.empty() && !type.empty()) {
 					msg += " [" + type + "]";
 				}
@@ -1840,7 +1855,17 @@ static bool ModelProblem(const string &server_msg) {
 	}
 	return low.find("model") != string::npos &&
 	       (low.find("unknown") != string::npos || low.find("not exist") != string::npos ||
-	        low.find("not found") != string::npos || low.find("invalid") != string::npos);
+	        low.find("not found") != string::npos || low.find("invalid") != string::npos ||
+	        low.find("not a valid") != string::npos);
+}
+
+static bool ContainsCI(const string &haystack, const char *needle_lower) {
+	string low;
+	low.reserve(haystack.size());
+	for (unsigned char c : haystack) {
+		low.push_back((char)std::tolower(c));
+	}
+	return low.find(needle_lower) != string::npos;
 }
 
 DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status, const string &body, int attempts,
@@ -1907,6 +1932,22 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		      "host of that resource: SELECT decide_register_model('" + id + "', 'microsoft', MAP {'model': "
 		      "'<deployment name>', 'endpoint': 'https://<resource host>'}); (under another id if '" + id +
 		      "' is taken: decide_unregister_model('" + id + "') frees it)";
+	} else if (cfg.provider == "openrouter" && (status == 400 || status == 404 || status == 422) &&
+	           (ModelProblem(server) || ContainsCI(server, "no endpoints found"))) {
+		what = who + " does not know the model '" + cfg.model + "' (HTTP " + std::to_string(status) + ")" + srv;
+		fix = string("OpenRouter model ids use '<author>/<model>' (see https://openrouter.ai/rankings/decisions), e.g. ") +
+		      (cfg.model == id
+		           ? string("SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');")
+		           : "SELECT decide_register_model('" + id +
+		                 "', 'openrouter', MAP {'model': 'perplexity/pplx-decider-v1.3:free'}); "
+		                 "(under another id if '" +
+		                 id + "' is taken: decide_unregister_model('" + id + "') frees it)");
+	} else if (status == 402) {
+		what = who + " refused the request for insufficient credits (HTTP 402)" + srv;
+		fix = cfg.provider == "openrouter"
+		          ? "add credits at https://openrouter.ai/settings/credits, or use a free model such as "
+		            "'perplexity/pplx-decider-v1.3:free'"
+		          : "check your account balance or billing plan with " + cfg.display;
 	} else if (status == 401) {
 		what = who + " rejected the API key (HTTP 401)" + srv;
 		fix = (cfg.key_source.empty() ? string("check the API key") : "the key came from " + cfg.key_source) +

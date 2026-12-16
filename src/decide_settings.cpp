@@ -1,4 +1,5 @@
 #include "decide_errors.hpp"
+#include "decide_remote.hpp"
 #include "decide_registration.hpp"
 
 #include "duckdb/main/config.hpp"
@@ -186,9 +187,8 @@ void ValidateEndpoint(ClientContext &context, SetScope scope, Value &parameter) 
 void RegisterDecideSettings(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("anofox_decide_allow_remote",
-	                          "Off by default. When on, remote models (typesafe, liquid, cloudflare, openai, gemini, systemone, strands) "
-	                          "may be "
-	                          "called, which sends the text you score to their endpoints",
+	                          "Off by default. When on, remote models (" + DecideRemoteProviderList() +
+	                              ") may be called, which sends the text you score to their endpoints",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateAllowRemote);
 	config.AddExtensionOption("anofox_decide_timeout_ms",
 	                          "Per-request timeout for remote model calls, in milliseconds (default 30000)",

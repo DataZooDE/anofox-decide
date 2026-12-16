@@ -38,7 +38,7 @@ DECIDE_TEST_ENV = DATAZOO_DISABLE_TELEMETRY=1
 # The offline suite must not depend on the developer's own API keys (they hide
 # missing-key and secret-lookup bugs): unset them for everything except test-live.
 DECIDE_ERRORS_REPEAT ?= 25
-DECIDE_OFFLINE_ENV = env -u TYPESAFE_API_KEY -u LIQUID_API_KEY -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u OPENAI_API_KEY -u GEMINI_API_KEY -u HF_TOKEN DATAZOO_DISABLE_TELEMETRY=1
+DECIDE_OFFLINE_ENV = env -u TYPESAFE_API_KEY -u LIQUID_API_KEY -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u OPENAI_API_KEY -u GEMINI_API_KEY -u OPENROUTER_API_KEY -u HF_TOKEN DATAZOO_DISABLE_TELEMETRY=1
 
 # The real-weight end-to-end suite for the in-process models; fails when weights, exports or the engine are missing
 # (docs/GGML_DECIDE.md): make e2e_local
@@ -112,6 +112,7 @@ test-live:
 	if [ -z "$$OPENAI_API_KEY" ]; then echo "SKIP: OPENAI_API_KEY not set — OpenAI Decisions live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_openai.test"; fi
 	if [ -z "$$GEMINI_API_KEY" ]; then echo "SKIP: GEMINI_API_KEY not set — Gemini Decisions live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_gemini.test"; fi
 	if [ -z "$$MICROSOFT_DECISION_API_KEY" ] || [ -z "$$MICROSOFT_DECISION_ENDPOINT" ] || [ -z "$$MICROSOFT_DECISION_DEPLOYMENT" ]; then echo "SKIP: MICROSOFT_DECISION_* not set — Microsoft Decision live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_microsoft.test"; fi
+	if [ -z "$$OPENROUTER_API_KEY" ]; then echo "SKIP: OPENROUTER_API_KEY not set — OpenRouter live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_openrouter.test"; fi
 
 # anofox-visualization picks up the contract producers (#34, DoD): the built artifact next to a released
 # anofox_visualization in the official DuckDB CLI. Needs network (CLI and extension download).

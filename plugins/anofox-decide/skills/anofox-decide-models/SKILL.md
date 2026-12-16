@@ -6,7 +6,7 @@ description: >
   per-model options MAP (endpoint, path, model, key_env, criteria, calibration, account_id, input,
   prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1),
   cloudflare (Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
-  gemini-decision-1), microsoft (Microsoft Decision in Foundry), systemone (Kev or any System One server), strands (strands-decider), and
+  gemini-decision-1), microsoft (Microsoft Decision in Foundry), openrouter (any decision model via OpenRouter), systemone (Kev or any System One server), strands (strands-decider), and
   local (Julia-1 / 1.5, Laya). Covers the anofox_decide_allow_remote opt-in, the anofox_decide_model
   default, API keys as DuckDB secrets (CREATE SECRET TYPE anofox_decide, SERVICE ...) or env vars
   and their precedence, decide_services, decide_models, decide_doctor, every anofox_decide_*
@@ -61,6 +61,7 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 | `openai` | `gpt-6-luna` | hosted, OpenAI Decisions; up to 400 questions (raise `anofox_decide_max_questions`, default 100); may refuse | `OPENAI_API_KEY` |
 | `gemini` | `gemini-decision-1` | hosted, Gemini Decisions; up to 1000 questions (same setting); safety blocks are refusals | `GEMINI_API_KEY` |
 | `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
+| `openrouter` | `<author>/<model>` (e.g. `perplexity/pplx-decider-v1.3:free` ($0), `liquid/d1.3-ultra`, `liquid/d1.2`, `cloudflare/clef-2`) | hosted aggregator (`openrouter.ai/api/v1/systemone`) | `OPENROUTER_API_KEY` |
 | `strands` | your id | local server, default `http://127.0.0.1:8000`; max 24 options | none |
 | `systemone` | your id | any System One server (e.g. Kev) at your `endpoint` | required (any value for keyless servers) |
 | `local` | `julia-1`, `julia-1.5`, `julia-2`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
@@ -88,6 +89,8 @@ SELECT decide_register_model('d1.2', 'liquid');
 SELECT decide_register_model('clef-2', 'cloudflare');        -- or 'clef', 'clef-flash', 'clef-omni'
 SELECT decide_register_model('gpt-6-luna', 'openai');
 SELECT decide_register_model('gemini-decision-1', 'gemini');
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
+SELECT decide_register_model('d1.3', 'openrouter', MAP {'model': 'liquid/d1.3-ultra'});        -- short local alias
 SELECT decide_register_model('strands-decider', 'strands');  -- default endpoint http://127.0.0.1:8000
 
 -- per-model options
@@ -124,6 +127,7 @@ One secret type, `anofox_decide`, holds the key for any service. `SERVICE` names
 -- one secret per service: give each a name (an unnamed secret takes the one default name)
 CREATE SECRET gemini_key (TYPE anofox_decide, SERVICE 'gemini', API_KEY 'AIza-example');
 CREATE SECRET cf_key (TYPE anofox_decide, SERVICE 'cloudflare', API_KEY 'cf-example', ACCOUNT_ID '0123456789abcdef0123456789abcdef');
+CREATE SECRET or_key (TYPE anofox_decide, SERVICE 'openrouter', API_KEY 'sk-or-example');
 CREATE SECRET kev_key (TYPE anofox_decide, SERVICE 'systemone', API_KEY 'local', SCOPE '127.0.0.1');   -- Kev ignores the value
 CREATE SECRET hf_key (TYPE anofox_decide, SERVICE 'huggingface', API_KEY 'hf_example');               -- gated downloads only
 CREATE OR REPLACE SECRET gemini_key (TYPE anofox_decide, SERVICE 'gemini', API_KEY 'AIza-rotated');    -- replace a key
@@ -131,8 +135,8 @@ SELECT service, env_var, key_found, key_source FROM decide_services();   -- neve
 ```
 
 Or export the env var before starting DuckDB: `export LIQUID_API_KEY=...`. The services are `typesafe`,
-`liquid`, `cloudflare`, `openai`, `gemini`, `systemone` (needs `SCOPE` = your host; no env var, use
-`key_env`), `huggingface` (`HF_TOKEN`) and `strands` (keyless).
+`liquid`, `cloudflare`, `openai`, `gemini`, `microsoft` (needs `SCOPE`), `openrouter` (`OPENROUTER_API_KEY`),
+`systemone` (needs `SCOPE` = your host; no env var, use `key_env`), `huggingface` (`HF_TOKEN`) and `strands` (keyless).
 
 **Precedence, highest first:**
 1. a stored secret for the endpoint host. A `SERVICE` secret applies only to that service and its default
@@ -173,7 +177,8 @@ Every error has the shape `<function>: <what went wrong>. Fix: <what to run>`. R
 | `no API key for <service> at <host>` | `CREATE SECRET <name> (TYPE anofox_decide, SERVICE '<service>', API_KEY '...')`, plus `SCOPE '<host>'` (host only, no scheme or path) when the model's endpoint is not the provider's default host, and always for `systemone`. Or export the env var (default host only) or the model's `key_env`. A keyless local server uses provider `strands` |
 | `rejected the API key (HTTP 401)` (Gemini: 400) | replace it: `CREATE OR REPLACE SECRET ...` |
 | `Authentication error (code 10000)` (Cloudflare) | wrong token, or a token of another account: check `CLOUDFLARE_ACCOUNT_ID` and the token's Workers AI Read+Edit |
-| `does not know the model ... (HTTP 404)` | register with `MAP {'model': '<provider model name>'}` |
+| `does not know the model ... (HTTP 400 / 404)` | register with `MAP {'model': '<provider model name>'}` (OpenRouter requires `<author>/<model>`) |
+| `insufficient credits (HTTP 402)` | add credits at `openrouter.ai/settings/credits` or use `'perplexity/pplx-decider-v1.3:free'` |
 | `HTTP 422` | for a `criteria` complaint: `MAP {'criteria': 'name'}` |
 | `HTTP 429` | `SET anofox_decide_max_concurrency = 2;` / `SET anofox_decide_max_retries = 8;` |
 | `nothing is listening on 127.0.0.1:<port>` | start the local server |

@@ -35,7 +35,7 @@ thread per core adds no arithmetic and slows every step), so `SET threads = 1` m
 
 | Variable | Used for |
 |---|---|
-| `TYPESAFE_API_KEY`, `LIQUID_API_KEY`, `CLOUDFLARE_API_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | the hosted providers' keys, on their default hosts only; a stored secret wins over them ([API keys](02-providers.md#api-keys-and-secrets)) |
+| `TYPESAFE_API_KEY`, `LIQUID_API_KEY`, `CLOUDFLARE_API_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | the hosted providers' keys, on their default hosts only; a stored secret wins over them ([API keys](02-providers.md#api-keys-and-secrets)) |
 | `HF_TOKEN` | a Hugging Face access token for `decide_download` from gated repositories, sent to `huggingface.co` only ([Gated repositories](03-local-models.md#gated-repositories)) |
 | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account in the Workers AI URL, unless a model sets `account_id` or the secret has `ACCOUNT_ID` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | a proxy for remote models (`HTTPS_PROXY` for `https://` endpoints, `HTTP_PROXY` for `http://`, `ALL_PROXY` as the fallback) and for `decide_download`; `NO_PROXY` lists hosts to reach directly. The lowercase forms are also read; `localhost`, `127.0.0.1` and `::1` are never proxied |

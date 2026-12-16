@@ -88,3 +88,16 @@ and `error_400_bad_model_clef2.json`):
   - Accepts both string `state` (including JSON-encoded strings) and JSON object `state` (comparable probabilities: 0.9941 vs 0.9928 on a structured refund ticket).
 - **Limits:** 64 questions per request (65 questions returns HTTP 422, code 3030: `questions: Dictionary should have at most 64 items after validation, not 65`), 65,536-token context, up to 32 images (not supported by `anofox_decide`).
 - **Latency & pricing:** ~0.22 s for the three-question example; $0.24 per million input tokens, $0 output tokens.
+
+## OpenRouter System One API (15 Dec 2026)
+
+Hosted aggregator: `POST https://openrouter.ai/api/v1/systemone`, `Authorization: Bearer $OPENROUTER_API_KEY`,
+body `{"model": "<author>/<model>", "state", "questions"}`. Recorded against the real API (sanitised in
+`test/fixtures/openrouter/`):
+
+- **Wire format:** unwrapped System One (`{"model": "<versioned-id>", "answers": ..., "usage": ..., "id": ..., "provider": ...}`).
+  - Tested live with `perplexity/pplx-decider-v1.3:free` (~0.43 s, $0 cost, 8/8 refund & 8/8 team on `support_tickets.csv`) and `cloudflare/clef-2` (~0.22 s, identical probabilities to direct Workers AI).
+  - `noul`, `choice` (with `null` criteria), and `score` (`score`, `legend` keyed `"0".."n-1"`, `probabilities` keyed `"0".."n-1"`, `confidence`) all parse identically.
+- **Errors:**
+  - unknown model: HTTP 400, `{"error":{"message":"Model <id> does not exist","code":400}}`;
+  - invalid key: HTTP 401, `{"error":{"message":"User not found.","code":401}}`.
