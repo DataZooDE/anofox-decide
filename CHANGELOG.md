@@ -6,6 +6,16 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.16] - 2026-12-16
+
+### Added
+- **Gemini Decision 2 (`gemini-decision-2`)** (#78): live-verified support for Google's `gemini-decision-2` on the Gemini Decisions API (`POST /v1beta/decisions`, and `google/gemini-decision-2` via OpenRouter), recorded fixture, updated 404 model hints, docs/skills/eval harness (`gemini-2`), and live E2E coverage.
+- **OpenRouter provider (`openrouter`)** (#76): first-class System One aggregator at `POST https://openrouter.ai/api/v1/systemone` (`OPENROUTER_API_KEY` or `CREATE SECRET (... SERVICE 'openrouter')`). Unlocks any decision model on `openrouter.ai/rankings/decisions` (`perplexity/pplx-decider-v1.3:free`, `liquid/d1.3-ultra`, `liquid/d1.2`, `cloudflare/clef-2`, `google/gemini-decision-2`, etc.) through one key. Includes registration-time `<author>/<model>` validation, HTTP 402 insufficient-credits guidance, upstream `error.metadata.{provider_name, raw}` extraction, updated docs/examples/skills, and live E2E coverage.
+- **Cloudflare Clef 2 (`clef-2`)** (#75): live-verified support for `Cloudflare/clef-2` (`@cf/cloudflare/clef-2`) on Workers AI (plus self-hosting docs via `systemone`), recorded fixtures, and live E2E coverage across `binary`, `choice`, `score`, `decide_table` fan-out, structured JSON state, batch scoring, and Platt calibration.
+
+### Changed
+- **Provider alignment** (#75, #76, #78): System One response parsing now validates `score` `legend` maps when present (matching Gemini); Cloudflare, Gemini, and OpenRouter wrong-model hints list all current models and preserve custom registered IDs (matching Liquid); `anofox_decide_allow_remote` builds its provider list dynamically from `DecideRemoteProviderList()`.
+
 ## [2026.12.08] - 2026-12-08
 
 ### Changed
