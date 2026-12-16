@@ -21,7 +21,7 @@ Every provider answers all three question kinds (`binary`, `choice`, `score`).
 | `liquid` | Liquid AI D1 (`d1.2`, `d1.2-ultra`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
 | `cloudflare` | Cloudflare Clef 2 (`clef-2`), Clef (`clef`), Clef-flash (`clef-flash`), Clef-omni (`clef-omni`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
 | `openai` | OpenAI Decisions (`gpt-6-luna`) | hosted API; same opt-in | `https://api.openai.com` | `OPENAI_API_KEY` |
-| `gemini` | Gemini Decisions (`gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
+| `gemini` | Gemini Decisions (`gemini-decision-2`, `gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
 | `microsoft` | Microsoft Decision (your deployment's name) | your Foundry deployment; same opt-in | you set it | a secret or `key_env` |
 | `openrouter` | any decision model on [OpenRouter](https://openrouter.ai/rankings/decisions) (`<author>/<model>`, e.g. `perplexity/pplx-decider-v1.3:free`, `cloudflare/clef-2`) | hosted aggregator; same opt-in | `https://openrouter.ai` | `OPENROUTER_API_KEY` |
 | `strands` | [strands-decider](https://github.com/strands-labs/strands-decider) 2B | local server on loopback; same opt-in | `http://127.0.0.1:8000` | none |
@@ -210,13 +210,13 @@ Things worth knowing:
 
 ### Gemini Decisions
 
-[Gemini Decisions](https://ai.google.dev/gemini-api/docs) (`POST /v1beta/decisions`, model `gemini-decision-1`)
+[Gemini Decisions](https://ai.google.dev/gemini-api/docs) (`POST /v1beta/decisions`, models `gemini-decision-2` and `gemini-decision-1`)
 answers the same three question kinds, so the call is the same:
 
 | | |
 |---|---|
 | Provider | `gemini` |
-| Model id | `gemini-decision-1` |
+| Model ids | `gemini-decision-2`, `gemini-decision-1` |
 | Default endpoint | `https://generativelanguage.googleapis.com` (path `/v1beta/decisions`) |
 | Key | `GEMINI_API_KEY`, or `CREATE SECRET (TYPE anofox_decide, SERVICE 'gemini', API_KEY '...')` |
 
@@ -225,9 +225,9 @@ export GEMINI_API_KEY=...            # before starting DuckDB (a key from aistud
 ```
 ```sql
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('gemini-decision-1', 'gemini');   -- the id is the model name on the wire
+SELECT decide_register_model('gemini-decision-2', 'gemini');   -- or 'gemini-decision-1'; the id is the model name on the wire
 SELECT decide_choice('I was charged twice.', 'Which team should handle this?',
-                     ['billing', 'technical', 'sales'], model := 'gemini-decision-1');
+                     ['billing', 'technical', 'sales'], model := 'gemini-decision-2');
 ```
 
 Things worth knowing:
@@ -247,7 +247,7 @@ Things worth knowing:
   batch API.
 - **Answers:** the response names no model, so the `model` column shows the registered id. A structured state
   (`to_json(row)`) is sent as text.
-- **Errors:** a model name Gemini does not know is an HTTP 404, and the message names `gemini-decision-1`.
+- **Errors:** a model name Gemini does not know is an HTTP 404, and the message names `gemini-decision-2` and `gemini-decision-1`.
 - **Options:** `endpoint`, `path`, `model`, `key_env` and `calibration`; `criteria` does not apply (choice
   options are always sent without descriptions).
 - **Not supported:** images, audio and PDFs (multimodal input), media `resolution`, and the Vertex AI endpoint.

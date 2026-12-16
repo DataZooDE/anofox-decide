@@ -270,6 +270,16 @@ SELECT endpoint, wire_model FROM decide_models() WHERE model = 'gemini-decision-
 ----
 https://generativelanguage.googleapis.com/v1beta/decisions	gemini-decision-1
 
+query I
+SELECT decide_register_model('gemini-decision-2', 'gemini')
+----
+1
+
+query TT
+SELECT endpoint, wire_model FROM decide_models() WHERE model = 'gemini-decision-2'
+----
+https://generativelanguage.googleapis.com/v1beta/decisions	gemini-decision-2
+
 statement error
 SELECT decide_register_model('gem-criteria', 'gemini', MAP {'criteria': 'name'})
 ----
