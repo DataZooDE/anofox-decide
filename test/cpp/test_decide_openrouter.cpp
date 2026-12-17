@@ -190,6 +190,27 @@ TEST_CASE("openrouter: profile defaults and recorded responses parse across prov
 	REQUIRE(clef2[1].choice == "technical");
 	REQUIRE(clef2[2].expected == Approx(2.9913));
 	REQUIRE(clef2[2].model == "cloudflare/clef-2-20261211");
+
+	// NVIDIA Nemotron 3.5 Decision 8B via OpenRouter
+	OpenRouterServer nem_server(200, Fixture("success_nemotron_three.json"));
+	auto nem_cfg = env.Resolve(env.Target(nem_server, "nvidia/nemotron-3.5-decision-8b"), "decide_many");
+	auto nem = DecideRemoteEvaluateOverHttp(nem_cfg, "Checkout has been failing.", ThreeKinds());
+	REQUIRE(nem.size() == 3);
+	REQUIRE(nem[0].probability == Approx(0.994445).epsilon(1e-4));
+	REQUIRE(nem[1].choice == "technical");
+	REQUIRE(nem[1].probability == Approx(0.977565).epsilon(1e-4));
+	REQUIRE(nem[2].expected == Approx(2.849536).epsilon(1e-4));
+	REQUIRE(nem[2].model == "nvidia/nemotron-3.5-decision-8b-20261208");
+
+	// Perplexity Guardian 1 Decider via OpenRouter
+	OpenRouterServer guard_server(200, Fixture("success_guardian_three.json"));
+	auto guard_cfg = env.Resolve(env.Target(guard_server, "perplexity/guardian-1-decider"), "decide_many");
+	auto guard = DecideRemoteEvaluateOverHttp(guard_cfg, "Checkout has been failing.", ThreeKinds());
+	REQUIRE(guard.size() == 3);
+	REQUIRE(guard[0].probability == Approx(0.999222).epsilon(1e-4));
+	REQUIRE(guard[1].choice == "technical");
+	REQUIRE(guard[2].expected == Approx(2.963848).epsilon(1e-4));
+	REQUIRE(guard[2].model == "perplexity/guardian-1-decider-20261216");
 }
 
 TEST_CASE("openrouter: wrong model and wrong key errors are actionable and never leak the key",

@@ -263,5 +263,26 @@ and Rotten Tomatoes ("The review is positive."). Accuracy; yes/no at the 0.5 cut
   or 2 s with `anofox_decide_batch_tokens = 16384`.
 - **Julia-1.5 is not a drop-in replacement for Julia-1**: much better at yes/no questions, worse at choosing (it sends most tickets to
   "account"). Both stay in the catalog.
+
+## December 2026 refresh: Perplexity, Nemotron 3.5, Liquid D1.3, Clef 2 and Gemini Decision 2 (17 Dec 2026)
+
+The same 200 Bitext tickets (seed `20260930`) and the same two questions, scored through `tools/eval/run_eval.py`:
+
+| Model | Provider | Refund accuracy [95% CI] | Balanced acc | Recall | Specificity | AUROC | Brier | ECE | Routing accuracy [95% CI] | Routing macro recall | Wall time |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Perplexity Decider v1.3 (`:free`) | `openrouter` | 97.0% [94-99] | 97.4% | 98% | 96% | 0.999 | 0.017 | 0.044 | 92.0% [87-95] | 90.0% | 9 s |
+| Perplexity Guardian 1 Decider | `openrouter` | 96.5% [93-98] | 97.5% | 100% | 95% | 0.999 | 0.020 | 0.044 | 87.5% [82-91] | 88.2% | 11 s |
+| TypeSafe Jev (`jev-1.14.0`) | `typesafe` | 95.5% [92-98] | 94.4% | 92% | 97% | 0.991 | 0.055 | 0.124 | 90.5% [86-94] | 89.9% | 4 s |
+| NVIDIA Nemotron 3.5 Decision 8B | `openrouter` | 95.5% [92-98] | 95.8% | 97% | 95% | 0.991 | 0.037 | 0.038 | 85.0% [79-89] | 85.1% | 33 s |
+| Liquid D1.3 Ultra | `liquid` | 94.5% [90-97] | 96.1% | 100% | 92% | 0.990 | 0.045 | 0.059 | 92.5% [88-95] | 91.8% | 6 s |
+| Liquid D1.3 | `liquid` | 93.5% [89-96] | 93.9% | 95% | 93% | 0.988 | 0.049 | 0.074 | 92.0% [87-95] | 93.1% | 6 s |
+| Cloudflare Clef 2 | `cloudflare` | 87.0% [82-91] | 86.0% | 83% | 89% | 0.944 | 0.105 | 0.116 | 81.5% [76-86] | 83.5% | 5 s |
+| Google `gemini-decision-2` | `openrouter` | 82.0% [76-87] | 86.7% | 98% | 75% | 0.961 | 0.121 | 0.199 | 91.0% [86-94] | 89.1% | 5 s |
+
+- **Perplexity Decider v1.3 (`perplexity/pplx-decider-v1.3:free`)** leads refund accuracy (97.0%, AUROC 0.999, Brier 0.017) and ties near the top on routing (92.0%) at $0/token. **Guardian 1 Decider** matches it on refund (96.5%, 100% recall) and adds strong safety/prompt-injection guardrails.
+- **Liquid D1.3 Ultra** leads routing (92.5%) and finds every refund (100% recall, Brier 0.045); **D1.3** improves routing sharply over D1.2 (92.0% vs 85.0%).
+- **NVIDIA Nemotron 3.5 Decision 8B** (open weights, OpenMDW v1.1) matches Jev on refund (95.5%) with the lowest ECE (0.038) of any model tested.
+- **Cloudflare Clef 2** improves refund recall over Clef 1 (83% vs 63%, accuracy 87.0% vs 85.0%) in 5 s.
+- **Google `gemini-decision-2`** (scored via OpenRouter because direct AI Studio hit its monthly spend cap) routes well (91.0%) and catches 98% of refunds, but over-predicts "yes" at 0.5 (specificity 75%) — fit Platt calibration before thresholding at 0.5.
 - **Describing the options helps more than switching models** for routing with Laya multilingual (+25.5 points) and Julia-1.
 - Laya multilingual's 55.5% on Rotten Tomatoes is a cut-off problem, not a ranking one (AUROC 0.902): calibrate it.

@@ -786,7 +786,6 @@ TEST_CASE("liquid: an unknown model names the current D1 models", "[anofox_decid
 	auto info = DecideFormatHttpError(cfg, 404, body, 1, 0.1);
 	REQUIRE(info.user_error);
 	REQUIRE_THAT(info.message, Contains("does not know the model 'd1:free' (HTTP 404)"));
-	REQUIRE_THAT(info.message, Contains("Liquid serves 'd1.2' and 'd1.2-ultra'"));
-	REQUIRE_THAT(info.message, Contains("they replace 'd1', 'd1.1' and 'd1-ultra'"));
-	REQUIRE_THAT(info.message, Contains("SELECT decide_register_model('d1.2', 'liquid');"));
+	REQUIRE_THAT(info.message, Contains("Liquid serves 'd1.3', 'd1.3-ultra', 'd1.2' and 'd1.2-ultra'"));
+	REQUIRE_THAT(info.message, Contains("SELECT decide_register_model('d1.3', 'liquid');"));
 }

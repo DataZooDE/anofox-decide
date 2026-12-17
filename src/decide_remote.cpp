@@ -1895,9 +1895,9 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		// {"error": {"message": "The model `d1:free` does not exist.", "type": "not_found_error"}}
 		what = who + " does not know the model '" + cfg.model + "' (HTTP 404)" + srv;
 		// Registered under the wire name: register the right name. Under an own id: keep the id, fix the name.
-		fix = string("Liquid serves 'd1.2' and 'd1.2-ultra' (they replace 'd1', 'd1.1' and 'd1-ultra'): ") +
-		      (cfg.model == id ? string("SELECT decide_register_model('d1.2', 'liquid');")
-		                       : "SELECT decide_register_model('" + id + "', 'liquid', MAP {'model': 'd1.2'});");
+		fix = string("Liquid serves 'd1.3', 'd1.3-ultra', 'd1.2' and 'd1.2-ultra': ") +
+		      (cfg.model == id ? string("SELECT decide_register_model('d1.3', 'liquid');")
+		                       : "SELECT decide_register_model('" + id + "', 'liquid', MAP {'model': 'd1.3'});");
 	} else if (cfg.wire == DecideWire::OPENAI_DECISIONS && status == 404 &&
 	           server.find("does not exist or you do not have access") != string::npos) {
 		// {"error": {"message": "The model `x` does not exist or you do not have access to it.", "code":

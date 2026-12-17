@@ -41,7 +41,7 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
    the files too. `decide_models()` / `decide_doctor()` show a missing key or a missing opt-in. A wrong
    remote model name or a rejected key shows only on the first call.
 5. **The id is the model name on the wire** unless you set `MAP {'model': '...'}`. Liquid's current ids are
-   `d1.2` and `d1.2-ultra`; `d1`, `d1.1` and `d1-ultra` are deprecated but still answer, `d1:free` is HTTP 404.
+   `d1.3`, `d1.3-ultra`, `d1.2` and `d1.2-ultra`; `d1` and `d1:free` are retired (HTTP 404).
 6. **Ids are unique.** Registering an existing id fails. Call `decide_unregister_model('<id>')` first.
 7. **Keys: a secret beats an env var.** A key is never sent to a host it was not configured for. Do not
    put keys in SQL that you share. Prefer env vars or `CREATE SECRET` with a value read outside the script.
@@ -56,19 +56,21 @@ functions (see `anofox-decide-questions`), so swapping a model never changes the
 |---|---|---|---|
 | `stub` | `stub` | in-process, constants (0.5 / first option / middle level) | none |
 | `typesafe` | `jev-latest` | hosted | `TYPESAFE_API_KEY` |
-| `liquid` | `d1.2`, `d1.2-ultra` | hosted | `LIQUID_API_KEY` |
+| `liquid` | `d1.3`, `d1.3-ultra`, `d1.2`, `d1.2-ultra` | hosted | `LIQUID_API_KEY` |
 | `cloudflare` | `clef-2` (57B MoE), `clef` (27B), `clef-flash` (9B), `clef-omni` (30B MoE) | hosted, Workers AI; max 64 questions per request | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` |
 | `openai` | `gpt-6-luna` | hosted, OpenAI Decisions; up to 400 questions (raise `anofox_decide_max_questions`, default 100); may refuse | `OPENAI_API_KEY` |
 | `gemini` | `gemini-decision-2`, `gemini-decision-1` | hosted, Gemini Decisions; up to 1000 questions (same setting); safety blocks are refusals | `GEMINI_API_KEY` |
 | `microsoft` | your Foundry deployment's name | hosted in your Foundry resource: `endpoint` required; not verified live yet | a secret with `SCOPE`, or `key_env` |
-| `openrouter` | `<author>/<model>` (e.g. `perplexity/pplx-decider-v1.3:free` ($0), `liquid/d1.3-ultra`, `liquid/d1.2`, `cloudflare/clef-2`) | hosted aggregator (`openrouter.ai/api/v1/systemone`) | `OPENROUTER_API_KEY` |
+| `openrouter` | `<author>/<model>` (e.g. `perplexity/pplx-decider-v1.3:free` ($0), `perplexity/guardian-1-decider`, `nvidia/nemotron-3.5-decision-8b`, `liquid/d1.3-ultra`, `cloudflare/clef-2`, `google/gemini-decision-2`) | hosted aggregator (`openrouter.ai/api/v1/systemone`) | `OPENROUTER_API_KEY` |
 | `strands` | your id | local server, default `http://127.0.0.1:8000`; max 24 options | none |
 | `systemone` | your id | any System One server (e.g. Kev) at your `endpoint` | required (any value for keyless servers) |
 | `local` | `julia-1`, `julia-1.5`, `julia-2`, `laya-multilingual`, `laya-typed-decisions`, or your own ONNX export | in-process, offline | none |
 
-**Which model?** On the project's 200-ticket evaluation, TypeSafe Jev was the most accurate overall.
-gemini-decision-1 and Liquid's `d1.2-ultra` were level with it in separate runs, `d1.2` on yes/no questions, and Clef and
-gpt-6-luna route well. At the 0.5 cut-off, Gemini over-predicts "yes" and Clef and gpt-6-luna err towards "no": calibrate
+**Which model?** On the project's 200-ticket evaluation, Perplexity Decider v1.3 (`perplexity/pplx-decider-v1.3:free`
+via `openrouter`, $0/token) led refund accuracy (97.0%, AUROC 0.999) and matched top routers (92.0%); Liquid
+`d1.3-ultra` led routing (92.5%, 100% refund recall); TypeSafe Jev (`jev-1.14.0`), NVIDIA Nemotron 3.5 Decision 8B
+(lowest ECE, 0.038), and Perplexity Guardian 1 Decider (100% refund recall + guardrails) were all at 95.5–96.5% on
+refund. At the 0.5 cut-off, Gemini over-predicts "yes" and Clef and gpt-6-luna err towards "no": calibrate
 them, or pick the threshold from labelled data (see `anofox-decide-evaluate`). In-process, Laya multilingual is the best refund
 detector (on par with Jev) and `julia-2` the best all-rounder, above all with described options, but 2 to 4 times slower and
 4.6 GB in memory. The other Julia models are small and well behind: `julia-1.5` for yes/no questions, `julia-1` for choices.

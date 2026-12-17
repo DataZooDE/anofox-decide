@@ -18,7 +18,7 @@ Every provider answers all three question kinds (`binary`, `choice`, `score`).
 | Provider | Service and model ids | Runs | Default endpoint | Key |
 |---|---|---|---|---|
 | `typesafe` | TypeSafe Jev (`jev-latest`) | hosted API; opt-in via `anofox_decide_allow_remote` | `https://api.typesafe.ai` | `TYPESAFE_API_KEY` |
-| `liquid` | Liquid AI D1 (`d1.2`, `d1.2-ultra`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
+| `liquid` | Liquid AI D1 (`d1.3`, `d1.3-ultra`, `d1.2`, `d1.2-ultra`) | hosted API; same opt-in | `https://api.liquid.ai` | `LIQUID_API_KEY` |
 | `cloudflare` | Cloudflare Clef 2 (`clef-2`), Clef (`clef`), Clef-flash (`clef-flash`), Clef-omni (`clef-omni`) | hosted API (Workers AI); same opt-in | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` |
 | `openai` | OpenAI Decisions (`gpt-6-luna`) | hosted API; same opt-in | `https://api.openai.com` | `OPENAI_API_KEY` |
 | `gemini` | Gemini Decisions (`gemini-decision-2`, `gemini-decision-1`) | hosted API; same opt-in | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
@@ -99,7 +99,7 @@ other providers take a per-model `endpoint`.
 | | |
 |---|---|
 | Provider | `liquid` |
-| Model ids | `d1.2`, `d1.2-ultra` ([D1](https://docs.liquid.ai/lfm/models/decision-models)) |
+| Model ids | `d1.3`, `d1.3-ultra`, `d1.2`, `d1.2-ultra` ([D1](https://docs.liquid.ai/lfm/models/decision-models)) |
 | Default endpoint | `https://api.liquid.ai` |
 | Key | `LIQUID_API_KEY`, or a secret scoped to `api.liquid.ai` |
 
@@ -108,15 +108,14 @@ export LIQUID_API_KEY=...            # before starting DuckDB
 ```
 ```sql
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('d1.2', 'liquid');               -- the id is the model name on the wire
-SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2'});   -- or another id
+SELECT decide_register_model('d1.3', 'liquid');               -- or 'd1.3-ultra', 'd1.2', 'd1.2-ultra'
+SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.3-ultra'});   -- or another id
 ```
 
-`d1.2` replaces `d1` and `d1.1`, and `d1.2-ultra` replaces `d1-ultra`. Liquid has deprecated the old ids but still
-serves them, so a model registered as `d1` keeps working. The oldest id, `d1:free`, answers HTTP 404, and the message
-names the current ones. On our 200 tickets `d1.2-ultra` is level with Jev and `d1.2` is level on yes/no questions
-([How the models compare](../guides/02-choosing-a-model.md#how-the-models-compare)). The old `d1:free` over-predicted refunds; a fitted
-[calibration](../guides/03-evaluate-and-calibrate.md#calibration) corrects the cut-off.
+`d1.3` and `d1.3-ultra` are the current models (`d1.2` and `d1.2-ultra` also still answer). The retired ids
+`d1` and `d1:free` answer HTTP 404, and the message names the current ones. On our 200 tickets `d1.3-ultra`
+leads routing (92.5%) and finds every refund (100% recall, Brier 0.045), and `d1.3` improves routing over `d1.2`
+([How the models compare](../guides/02-choosing-a-model.md#how-the-models-compare)).
 
 ### Cloudflare Clef
 
@@ -288,7 +287,7 @@ Cloudflare Clef 2, Gemini, OpenAI, Microsoft, Respan, Parallel, and more) throug
 | | |
 |---|---|
 | Provider | `openrouter` |
-| Model ids | `<author>/<model>`, e.g. `perplexity/pplx-decider-v1.3:free`, `cloudflare/clef-2`, `liquid/d1.3-ultra` |
+| Model ids | `<author>/<model>`, e.g. `perplexity/pplx-decider-v1.3:free`, `perplexity/guardian-1-decider`, `nvidia/nemotron-3.5-decision-8b`, `liquid/d1.3-ultra`, `cloudflare/clef-2`, `google/gemini-decision-2` |
 | Default endpoint | `https://openrouter.ai` (path `/api/v1/systemone`) |
 | Key | `OPENROUTER_API_KEY`, or `CREATE SECRET (TYPE anofox_decide, SERVICE 'openrouter', API_KEY '...')` |
 
@@ -398,8 +397,8 @@ needed for gated repositories: [Local models](03-local-models.md#gated-repositor
 
 ## Local servers
 
-[strands-decider](https://github.com/strands-labs/strands-decider) (Apache 2.0; a 1.9B Qwen3.5 torso with
-a pointer head) needs no key. A choice question may have at most 24 options on this model. It listens on
+[strands-decider](https://github.com/strands-labs/strands-decider) (Apache 2.0; 2B Qwen3.5 and Gemma 4
+decision checkpoints) needs no key. A choice question may have at most 24 options on the 2B model. It listens on
 loopback without authentication, so keep it local:
 
 ```bash
@@ -420,5 +419,18 @@ Kev (Qwen3.5 + LoRA, Apache 2.0) is run the same way: `python -m kev.serve --run
 since it ignores the value but the provider requires one:
 `CREATE SECRET (TYPE anofox_decide, SERVICE 'systemone', API_KEY 'local', SCOPE '127.0.0.1')`. Kev-4B, 9B and 27B are more
 accurate than 0.8B and need a GPU or a large Mac.
+
+**Self-hosting open-weight GPU decision models (NVIDIA Nemotron 3.5 Decision 8B, Perplexity Decider):**
+[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)
+(8.49B, OpenMDW v1.1; also `-NVFP4` for Blackwell GPUs) and Perplexity's open-weight Decider checkpoints can be
+served behind SGLang or vLLM with a System One endpoint (`/v1/systemone`) and registered with provider `systemone`:
+
+```sql
+SET anofox_decide_allow_remote = true;
+CREATE SECRET (TYPE anofox_decide, SERVICE 'systemone', API_KEY 'local', SCOPE '127.0.0.1');
+SELECT decide_register_model('nemotron-local', 'systemone',
+                             MAP {'endpoint': 'http://127.0.0.1:8000',
+                                  'model': 'nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16'});
+```
 
 How many requests run at once, per provider: [`anofox_decide_max_concurrency`](05-settings.md).
