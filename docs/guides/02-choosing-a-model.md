@@ -42,7 +42,14 @@ Measured on 200 labelled tickets from the public Bitext customer-support dataset
 
 | Model | Runs | Refund accuracy | Refund AUROC | Routing accuracy |
 |---|---|---|---|---|
+| Perplexity Decider v1.3 (`openrouter`, `:free`)⁴ | hosted API ($0) | 97.0% | 0.999 | 92.0% |
+| Perplexity Guardian 1 Decider (`openrouter`)⁴ | hosted API | 96.5% | 0.999 | 87.5% |
 | TypeSafe Jev (`typesafe`) | hosted API | 93.0% | 0.984 | 92.0% |
+| NVIDIA Nemotron 3.5 Decision 8B (`openrouter`)⁴ | hosted / self-hosted | 95.5% | 0.991 | 85.0% |
+| Liquid D1.3 Ultra (`liquid`)⁴ | hosted API | 94.5% | 0.990 | 92.5% |
+| Liquid D1.3 (`liquid`)⁴ | hosted API | 93.5% | 0.988 | 92.0% |
+| Cloudflare Clef 2 (`cloudflare`)⁴ | hosted API | 87.0% | 0.944 | 81.5% |
+| Google gemini-decision-2 (`gemini` / `openrouter`)⁴ | hosted API | 82.0% | 0.961 | 91.0% |
 | Laya multilingual | local, in-process | 92.0% | 0.970 | 62.0% |
 | Laya typed-decisions | local, in-process | 88.5% | 0.978 | 76.0% |
 | Cloudflare Clef (`cloudflare`) | hosted API | 85.0% | 0.951 | 88.0% |
@@ -70,6 +77,9 @@ but says "yes" too often at the 0.5 cut-off ([details](../EVALUATION.md#gemini-g
 ³ Measured on 2 Dec 2026 in a separate run of the same 200 tickets, where Jev scored 96.5% / 0.992 / 91.0%: D1.2 Ultra is
 level with Jev on both questions, D1.2 on refund only, and Clef-omni is behind both and behind Clef
 ([details](../EVALUATION.md#liquid-d12-and-cloudflare-clef-omni-2-dec-2026)).
+
+⁴ Measured on 17 Dec 2026 on the same 200 tickets, where Jev (`jev-1.14.0`) scored 95.5% / 0.991 / 90.5%
+([details](../EVALUATION.md#december-2026-refresh-perplexity-nemotron-35-liquid-d13-clef-2-and-gemini-decision-2-17-dec-2026)).
 
 Always-no scores 70% on refund and always-billing 45% on routing. Jev is the most accurate overall;
 Clef is the third-best router (not significantly different from Jev) and a solid, conservative refund detector

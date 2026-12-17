@@ -131,12 +131,12 @@ with real output and metrics: [Getting Started](docs/guides/01-getting-started.m
 | Model | Provider | Runs | Needs |
 |---|---|---|---|
 | TypeSafe Jev | `typesafe` | hosted API | `TYPESAFE_API_KEY` |
-| Liquid AI D1 (`d1.2`, `d1.2-ultra`) | `liquid` | hosted API | `LIQUID_API_KEY` |
+| Liquid AI D1 (`d1.3`, `d1.3-ultra`, `d1.2`, `d1.2-ultra`) | `liquid` | hosted API | `LIQUID_API_KEY` |
 | Cloudflare Clef 2, Clef, Clef-flash, Clef-omni | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
 | OpenAI gpt-6-luna | `openai` | hosted API (OpenAI Decisions) | `OPENAI_API_KEY` |
 | Google gemini-decision-2, gemini-decision-1 | `gemini` | hosted API (Gemini Decisions) | `GEMINI_API_KEY` |
 | Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | the deployment's endpoint and key |
-| OpenRouter (Perplexity Decider, Jev, D1, Clef 2, ...) | `openrouter` | hosted aggregator (`openrouter.ai`) | `OPENROUTER_API_KEY` |
+| OpenRouter (Perplexity Decider & Guardian, Nemotron 3.5, Jev, D1, Clef 2, ...) | `openrouter` | hosted aggregator (`openrouter.ai`) | `OPENROUTER_API_KEY` |
 | strands-decider 2B | `strands` | local server | no key |
 | Kev, or any System One server | `systemone` | your server | a key: required (any value for keyless servers such as Kev; or use provider `strands`) |
 | Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions | `local` | in-process, offline | `decide_download` once |
