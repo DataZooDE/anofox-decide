@@ -1109,6 +1109,196 @@ string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals
 	return out;
 }
 
+string StripOuterQuotes(const string &s) {
+	if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+		return s.substr(1, s.size() - 2);
+	}
+	return s;
+}
+
+bool IsNoneLiteral(const string &opt) {
+	auto u = StringUtil::Upper(StripOuterQuotes(opt));
+	return u == "NONE";
+}
+
+// Convert "t0.\"VendorID\"" or "t0.\"passenger_count\"" into a clean human-readable label
+// like "VendorID (vendor id)" or "passenger_count (passenger count)" so NLI / decision models
+// match natural language words ("passengers", "vendor", "fare") reliably.
+string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, string> &col_comments) {
+	if (IsNoneLiteral(raw_opt)) {
+		return "NONE (none / omit)";
+	}
+	string col = raw_opt;
+	auto dot = col.rfind('.');
+	if (dot != string::npos) {
+		col = col.substr(dot + 1);
+	}
+	col = StripOuterQuotes(col);
+	string words;
+	for (size_t i = 0; i < col.size(); ++i) {
+		char c = col[i];
+		if (c == '_' || c == '-' || c == ' ') {
+			if (!words.empty() && words.back() != ' ') {
+				words.push_back(' ');
+			}
+			continue;
+		}
+		if (i > 0 && std::isupper(static_cast<unsigned char>(c))) {
+			char prev = col[i - 1];
+			bool prev_lower = std::islower(static_cast<unsigned char>(prev)) != 0;
+			bool next_lower = (i + 1 < col.size() && std::islower(static_cast<unsigned char>(col[i + 1])) != 0);
+			if ((prev_lower || (std::isupper(static_cast<unsigned char>(prev)) && next_lower)) && !words.empty() &&
+			    words.back() != ' ') {
+				words.push_back(' ');
+			}
+		}
+		words.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+	}
+	string label = col;
+	if (!words.empty() && !StringUtil::CIEquals(words, col)) {
+		label += " (" + words + ")";
+	}
+	auto cit = col_comments.find(StringUtil::Lower(col));
+	if (cit != col_comments.end() && !cit->second.empty()) {
+		label += " - " + cit->second;
+	}
+	return label;
+}
+
+string HumanizeClauseSql(const string &clause_sql, const vector<SlotMeta> &metas,
+                         const unordered_map<string, ResolvedSlotValue> &resolved) {
+	string out = clause_sql;
+	for (const auto &m : metas) {
+		if (m.slot.kind != DecideSlotKind::TYPED_LITERAL) {
+			continue;
+		}
+		string pat = "__anofox_slot_typed('" + m.slot.slot_name + "', '" + m.slot.typed_kind + "')";
+		string repl = m.slot.slot_name.empty() ? m.slot.typed_kind : m.slot.slot_name;
+		auto rit = resolved.find(m.slot.sentinel_id);
+		if (rit != resolved.end() && !rit->second.chosen_str.empty()) {
+			repl = rit->second.chosen_str;
+		}
+		out = StringUtil::Replace(out, pat, repl);
+	}
+	return out;
+}
+
+void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_map<string, string> &col_comments,
+                                 DecideQuestion &q, vector<string> &raw_opts_out) {
+	raw_opts_out = s.options;
+	q.kind = "choice";
+	q.options.clear();
+	const string sname = StringUtil::Lower(s.slot_name);
+
+	if (s.kind == DecideSlotKind::CALL_CHOICE) {
+		q.instruction = "Which aggregation does the user ask for?";
+		for (const auto &opt : s.options) {
+			const string u = StringUtil::Upper(opt);
+			if (u == "SUM") {
+				q.options.push_back("sum / total");
+			} else if (u == "AVG") {
+				q.options.push_back("average / mean");
+			} else if (u == "MIN") {
+				q.options.push_back("minimum / lowest");
+			} else if (u == "MAX") {
+				q.options.push_back("maximum / highest");
+			} else if (u == "COUNT") {
+				q.options.push_back("count of rows");
+			} else if (u == "MEDIAN") {
+				q.options.push_back("median");
+			} else {
+				q.options.push_back(opt);
+			}
+		}
+		return;
+	}
+
+	if (s.kind == DecideSlotKind::ORDER_DIRECTION) {
+		q.instruction = "How should the results be sorted?";
+		for (const auto &opt : s.options) {
+			const string u = StringUtil::Upper(opt);
+			if (u == "DESC") {
+				q.options.push_back("descending (highest / top first)");
+			} else if (u == "ASC") {
+				q.options.push_back("ascending (lowest / bottom first)");
+			} else {
+				q.options.push_back(opt);
+			}
+		}
+		return;
+	}
+
+	if (s.kind == DecideSlotKind::TABLE_CHOICE) {
+		q.instruction = "Which table contains the data needed to answer the user's request?";
+		q.options = s.options;
+		return;
+	}
+
+	// CHOICE_EXPR specializations
+	bool looks_like_period = (sname == "period");
+	if (!looks_like_period) {
+		for (const auto &opt : s.options) {
+			if (StringUtil::Lower(opt).find("date_trunc(") != string::npos) {
+				looks_like_period = true;
+				break;
+			}
+		}
+	}
+
+	if (looks_like_period) {
+		q.instruction = "Which time period breakdown is requested (or no time grouping)?";
+		for (const auto &opt : s.options) {
+			const string lo = StringUtil::Lower(opt);
+			if (IsNoneLiteral(opt)) {
+				q.options.push_back("NONE (no time grouping)");
+			} else if (lo.find("'day'") != string::npos) {
+				q.options.push_back("daily (by day)");
+			} else if (lo.find("'week'") != string::npos) {
+				q.options.push_back("weekly (by week)");
+			} else if (lo.find("'month'") != string::npos) {
+				q.options.push_back("monthly (by month)");
+			} else if (lo.find("'quarter'") != string::npos) {
+				q.options.push_back("quarterly (by quarter)");
+			} else if (lo.find("'year'") != string::npos) {
+				q.options.push_back("yearly (by year)");
+			} else {
+				q.options.push_back(opt);
+			}
+		}
+		return;
+	}
+
+	if (sname == "dim") {
+		q.instruction = "Which grouping dimension ('by X' or 'per X') does the user ask for?";
+		for (const auto &opt : s.options) {
+			q.options.push_back(IsNoneLiteral(opt) ? "NONE (no grouping dimension)"
+			                                       : HumanizeColumnOption(opt, col_comments));
+		}
+		return;
+	}
+
+	if (sname == "metric" || sname == "filter_metric") {
+		q.instruction = (sname == "metric") ? "Which numeric column does the user want to measure?"
+		                                    : "Which numeric column does the user filter on?";
+		for (const auto &opt : s.options) {
+			q.options.push_back(HumanizeColumnOption(opt, col_comments));
+		}
+		return;
+	}
+
+	if (sname == "grain") {
+		q.instruction = "Which time grain (day, week, month, quarter, year) matches the user's request?";
+		q.options = s.options;
+		return;
+	}
+
+	q.instruction = "Which option for '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) +
+	                "' best matches the user's request?";
+	for (const auto &opt : s.options) {
+		q.options.push_back(IsNoneLiteral(opt) ? "NONE (omit / none)" : opt);
+	}
+}
+
 } // namespace
 
 unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out) {
@@ -1145,6 +1335,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	auto entry = DecideResolveModel(context, "decide_sql", model_id, from_setting, options.local_only);
 
 	string template_sql;
+	string schema_context;
+	unordered_map<string, string> col_comments;
 	double stage1_conf = 1.0;
 
 	if (options.template_sql.has_value() && !options.template_sql->empty()) {
@@ -1277,6 +1469,20 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		}
 
 		template_sql = SynthesizeTablePegTemplate(winner, fk_neighbors, options.scope);
+		schema_context = winner.OptionDescription();
+		for (const auto &col : winner.columns) {
+			if (!col.comment.empty()) {
+				col_comments[StringUtil::Lower(col.name)] = col.comment;
+			}
+		}
+		for (const auto &nb : fk_neighbors) {
+			schema_context += "\nRelated table: " + nb.OptionDescription();
+			for (const auto &col : nb.columns) {
+				if (!col.comment.empty()) {
+					col_comments[StringUtil::Lower(col.name)] = col.comment;
+				}
+			}
+		}
 	}
 
 	// Parse template into sentinel AST + slot descriptors
@@ -1405,6 +1611,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	// Build batched DecideEvaluate questions for all active unresolved slots
 	vector<DecideQuestion> batch;
 	vector<idx_t> batch_meta_idx;
+	vector<vector<string>> batch_raw_options;
 	for (idx_t i = 0; i < metas.size(); i++) {
 		const auto &m = metas[i];
 		const auto &s = m.slot;
@@ -1427,23 +1634,26 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 		DecideQuestion q;
 		q.id = s.sentinel_id;
+		vector<string> raw_opts;
 		bool add = false;
 
 		switch (s.kind) {
 		case DecideSlotKind::OPTIONAL_JOIN:
 			q.kind = "noul";
-			q.instruction = "Does the question require joining: " + s.clause_sql + "?";
+			q.instruction = "The user's request requires joining " + s.clause_sql + ".";
 			add = true;
 			break;
 		case DecideSlotKind::OPTIONAL_WHERE:
 		case DecideSlotKind::OPTIONAL_AND:
 			q.kind = "noul";
-			q.instruction = "Does the question require filtering by: " + s.clause_sql + "?";
+			q.instruction =
+			    "The user's request explicitly filters by " + HumanizeClauseSql(s.clause_sql, metas, resolved) + ".";
 			add = true;
 			break;
 		case DecideSlotKind::OPTIONAL_LIMIT:
 			q.kind = "noul";
-			q.instruction = "Does the question ask for a row limit (" + s.clause_sql + ")?";
+			q.instruction =
+			    "The user's request asks for a row limit (" + HumanizeClauseSql(s.clause_sql, metas, resolved) + ").";
 			add = true;
 			break;
 		case DecideSlotKind::CHOICE_EXPR:
@@ -1455,9 +1665,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				rv.chosen_str = s.options[0];
 				resolved[s.sentinel_id] = std::move(rv);
 			} else if (s.options.size() >= 2) {
-				q.kind = "choice";
-				q.instruction = "Choose best option for slot '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) + "'";
-				q.options = s.options;
+				BuildSemanticChoiceQuestion(s, col_comments, q, raw_opts);
 				add = true;
 			}
 			break;
@@ -1468,10 +1676,12 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				resolved[s.sentinel_id] = std::move(rv);
 			} else if (m.subquery_options.size() >= 2) {
 				q.kind = "choice";
-				q.instruction = "Choose value for filter '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) + "'";
+				q.instruction = "Which filter value for '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) +
+				                "' matches the user's request?";
 				idx_t limit = std::min<idx_t>(m.subquery_options.size(), 24);
 				for (idx_t k = 0; k < limit; k++) {
 					q.options.push_back(m.subquery_options[k]);
+					raw_opts.push_back(m.subquery_options[k]);
 				}
 				add = true;
 			}
@@ -1479,7 +1689,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		case DecideSlotKind::TYPED_LITERAL:
 			if (s.typed_kind == "BOOL") {
 				q.kind = "noul";
-				q.instruction = "Should boolean parameter '" + s.slot_name + "' be true?";
+				q.instruction = "The boolean parameter '" + s.slot_name + "' should be true.";
 				add = true;
 			} else if (s.typed_kind == "NUMBER" && literals.numbers.size() >= 2) {
 				bool in_limit = false;
@@ -1503,7 +1713,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					q.kind = "choice";
 					q.instruction = "Which number from the prompt belongs in '" + s.slot_name + "'?";
 					for (const auto &n : matching) {
-						q.options.push_back(n.context_hint.empty() ? n.raw : n.context_hint);
+						string lbl = n.context_hint.empty() ? n.raw : n.context_hint;
+						q.options.push_back(lbl);
+						raw_opts.push_back(lbl);
 					}
 					add = true;
 				}
@@ -1511,7 +1723,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				q.kind = "choice";
 				q.instruction = "Which date span from the prompt belongs in '" + s.slot_name + "'?";
 				for (const auto &d : literals.date_spans) {
-					q.options.push_back(d.from_iso + " .. " + d.to_iso + " (" + d.label + ")");
+					string lbl = d.from_iso + " .. " + d.to_iso + " (" + d.label + ")";
+					q.options.push_back(lbl);
+					raw_opts.push_back(lbl);
 				}
 				add = true;
 			} else if (s.typed_kind == "TEXT" && literals.strings.size() >= 2) {
@@ -1519,6 +1733,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				q.instruction = "Which text value from the prompt belongs in '" + s.slot_name + "'?";
 				for (const auto &sv : literals.strings) {
 					q.options.push_back(sv.value);
+					raw_opts.push_back(sv.value);
 				}
 				add = true;
 			}
@@ -1527,6 +1742,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		if (add) {
 			batch.push_back(std::move(q));
 			batch_meta_idx.push_back(i);
+			batch_raw_options.push_back(std::move(raw_opts));
 		}
 	}
 
@@ -1538,12 +1754,14 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	}
 
 	if (!batch.empty()) {
+		// Keep state tightly focused on the user's natural-language request (no long raw schema/template
+		// dump that dilutes attention or introduces first-column positional bias on compact NLI models).
 		std::ostringstream state_os;
-		state_os << "Natural language question: " << options.prompt << "\n";
+		state_os << options.prompt;
 		if (!literals.suggested_grain.empty()) {
-			state_os << "Suggested time grain: " << literals.suggested_grain << "\n";
+			state_os << " (time grain: " << literals.suggested_grain << ")";
 		}
-		state_os << "SQL Template:\n" << template_sql;
+		(void)schema_context;
 
 		batch_answers = DecideEvaluate(context, entry, state_os.str(), batch, "decide_sql", options.local_only);
 		for (idx_t i = 0; i < batch.size() && i < batch_answers.size(); i++) {
@@ -1553,18 +1771,23 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			ResolvedSlotValue rv;
 			rv.probability = ans.probability;
 			if (batch[i].kind == "noul") {
-				rv.bool_val = (ans.probability >= 0.5);
+				const double noul_thresh =
+				    (s.kind == DecideSlotKind::OPTIONAL_JOIN && options.min_confidence > 0.0) ? 0.55 : 0.5;
+				rv.bool_val = (ans.probability >= noul_thresh);
 				rv.chosen_str = rv.bool_val ? "true" : "false";
 				prob_sum += rv.bool_val ? ans.probability : (1.0 - ans.probability);
 				if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "BOOL") {
 					rv.expr_override = duckdb_compat::ParsedConstant(Value::BOOLEAN(rv.bool_val));
 				}
 			} else {
-				// Validate model choice against declared options (security: never trust arbitrary strings)
+				// Strictly map model choice back to declared raw SQL option (security: never trust arbitrary strings)
 				string validated_choice;
-				for (const auto &opt : batch[i].options) {
-					if (opt == ans.choice || StringUtil::CIEquals(opt, ans.choice)) {
-						validated_choice = opt;
+				const auto &disp_opts = batch[i].options;
+				const auto &raw_opts = batch_raw_options[i];
+				for (idx_t k = 0; k < disp_opts.size() && k < raw_opts.size(); k++) {
+					if (disp_opts[k] == ans.choice || StringUtil::CIEquals(disp_opts[k], ans.choice) ||
+					    raw_opts[k] == ans.choice || StringUtil::CIEquals(raw_opts[k], ans.choice)) {
+						validated_choice = raw_opts[k];
 						break;
 					}
 				}
@@ -1692,14 +1915,15 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			}
 			vs << "\n";
 		}
-		if (!result.slots.empty()) {
-			vs << "Resolved bindings: ";
-			for (idx_t i = 0; i < result.slots.size(); i++) {
-				if (i > 0) {
-					vs << ", ";
-				}
-				vs << result.slots[i].first << "=" << result.slots[i].second;
+		bool wrote_binding = false;
+		for (const auto &kv : result.slots) {
+			if (kv.second.empty() || StringUtil::StartsWith(kv.first, "__anofox_slot_") || IsNoneLiteral(kv.second)) {
+				continue;
 			}
+			vs << (wrote_binding ? ", " : "Resolved bindings: ") << kv.first << "=" << kv.second;
+			wrote_binding = true;
+		}
+		if (wrote_binding) {
 			vs << "\n";
 		}
 		vs << "Compiled SQL: " << result.sql;

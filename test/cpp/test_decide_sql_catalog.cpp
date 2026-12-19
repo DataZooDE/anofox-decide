@@ -381,6 +381,60 @@ TEST_CASE("SynthesizeTablePegTemplate skips unrelated/self neighbors and handles
 	REQUIRE_THAT(deg_tpl, Contains("GROUP BY ALL"));
 }
 
+TEST_CASE("SynthesizeTablePegTemplate handles wide NYC Yellow Taxi schema with optional ?period, integer ID ?dim, and selectable ?metric",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE yellow_taxi (
+			VendorID BIGINT,
+			tpep_pickup_datetime TIMESTAMP,
+			tpep_dropoff_datetime TIMESTAMP,
+			passenger_count BIGINT,
+			trip_distance DOUBLE,
+			RatecodeID BIGINT,
+			store_and_fwd_flag VARCHAR,
+			PULocationID INTEGER,
+			DOLocationID INTEGER,
+			payment_type BIGINT,
+			fare_amount DOUBLE,
+			extra DOUBLE,
+			mta_tax DOUBLE,
+			tip_amount DOUBLE,
+			tolls_amount DOUBLE,
+			improvement_surcharge DOUBLE,
+			total_amount DOUBLE,
+			congestion_surcharge DOUBLE,
+			Airport_fee DOUBLE
+		);
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	auto *taxi = FindRel(rels, "yellow_taxi");
+	REQUIRE(taxi != nullptr);
+
+	auto tpl = SynthesizeTablePegTemplate(*taxi, {}, scope);
+	// Time period must be OPTIONAL (includes NONE, not mandatory ?grain)
+	REQUIRE_THAT(tpl, Contains("?period[NONE, date_trunc('day', t0.\"tpep_pickup_datetime\")"));
+	REQUIRE(tpl.find("?grain[") == string::npos);
+	// Integer/ID/type columns must appear in ?dim[...]
+	REQUIRE_THAT(tpl, Contains("t0.\"VendorID\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"payment_type\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"PULocationID\""));
+	// Multiple numeric measures must emit selectable ?metric[...] inside ?agg[...]
+	REQUIRE_THAT(tpl, Contains("?agg[SUM, AVG, MIN, MAX, COUNT](?metric["));
+	REQUIRE_THAT(tpl, Contains("t0.\"passenger_count\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"trip_distance\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"fare_amount\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"tip_amount\""));
+	REQUIRE_THAT(tpl, Contains("t0.\"total_amount\""));
+}
+
 TEST_CASE("DecideIntrospectCatalog handles schema filtering, broken views, odd identifiers, and quotes in samples",
           "[decide_sql_catalog][anofox_decide]") {
 	DuckDB db(nullptr);

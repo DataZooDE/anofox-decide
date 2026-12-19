@@ -217,7 +217,7 @@ TEST_CASE("ExecuteDecideSql prunes false optional clauses, NONE items, and orpha
 					}
 					std::string opt_s(s);
 					all_opts.push_back(opt_s);
-					if (opt_s == "NONE" || opt_s == "\"NONE\"") {
+					if (opt_s == "NONE" || opt_s == "\"NONE\"" || opt_s.rfind("NONE (", 0) == 0) {
 						chosen = opt_s;
 					}
 				}
@@ -464,7 +464,7 @@ TEST_CASE("ExecuteDecideSql BOOL, qualified TABLE_CHOICE, Top-5 vs over-500, ope
 						}
 						std::string opt_s(s);
 						all_opts.push_back(opt_s);
-						if (opt_s == "NONE" || opt_s == "\"NONE\"") {
+						if (opt_s == "NONE" || opt_s == "\"NONE\"" || opt_s.rfind("NONE (", 0) == 0) {
 							chosen = opt_s;
 						}
 					}

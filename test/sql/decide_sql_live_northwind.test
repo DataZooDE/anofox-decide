@@ -108,7 +108,7 @@ SELECT ship_country, total_orders
 FROM decide_query(
     'Order count by ship_country in 1997',
     template := $$
-        SELECT o.ship_country, ?agg[COUNT, SUM] (o.order_id) AS total_orders
+        SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
         FROM orders o
         WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
         GROUP BY ALL
@@ -156,7 +156,7 @@ SELECT ship_country, total_orders
 FROM decide_query(
     'Order count by ship_country in 1997',
     template := $$
-        SELECT o.ship_country, ?agg[COUNT, SUM] (o.order_id) AS total_orders
+        SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
         FROM orders o
         WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
         GROUP BY ALL
@@ -169,3 +169,59 @@ FROM decide_query(
 ----
 Austria	2
 Germany	1
+
+# 5. Live zero-template NYC Yellow Taxi schema E2E (19 columns, attached catalog y.y)
+statement ok
+ATTACH ':memory:' AS y;
+
+statement ok
+CREATE TABLE y.y (
+    VendorID BIGINT,
+    tpep_pickup_datetime TIMESTAMP,
+    tpep_dropoff_datetime TIMESTAMP,
+    passenger_count BIGINT,
+    trip_distance DOUBLE,
+    RatecodeID BIGINT,
+    store_and_fwd_flag VARCHAR,
+    PULocationID INTEGER,
+    DOLocationID INTEGER,
+    payment_type BIGINT,
+    fare_amount DOUBLE,
+    extra DOUBLE,
+    mta_tax DOUBLE,
+    tip_amount DOUBLE,
+    tolls_amount DOUBLE,
+    improvement_surcharge DOUBLE,
+    total_amount DOUBLE,
+    congestion_surcharge DOUBLE,
+    Airport_fee DOUBLE
+);
+
+statement ok
+INSERT INTO y.y VALUES
+    (1, TIMESTAMP '2025-01-05 08:00:00', TIMESTAMP '2025-01-05 08:15:00', 2, 3.5, 1, 'N', 132, 236, 1, 18.0, 1.0, 0.5, 3.5, 0.0, 1.0, 24.0, 2.5, 0.0),
+    (1, TIMESTAMP '2025-01-12 09:00:00', TIMESTAMP '2025-01-12 09:20:00', 4, 5.0, 1, 'N', 132, 161, 1, 25.0, 1.0, 0.5, 5.0, 0.0, 1.0, 32.5, 2.5, 0.0),
+    (2, TIMESTAMP '2025-02-03 14:00:00', TIMESTAMP '2025-02-03 14:10:00', 1, 1.5, 1, 'N', 161, 237, 2, 10.0, 0.0, 0.5, 0.0, 0.0, 1.0, 11.5, 2.5, 0.0),
+    (2, TIMESTAMP '2025-02-18 19:30:00', TIMESTAMP '2025-02-18 19:55:00', 3, 6.2, 2, 'N', 236, 132, 1, 52.0, 0.0, 0.5, 10.0, 6.55, 1.0, 70.05, 2.5, 1.75);
+
+statement ok
+SET current_dialect = 'decide';
+
+query IR
+SELECT breakdown, metric_value
+FROM (DECIDE 'Average number of passangers per vendor' WITH (tables = ['y.y'], model = 'd1.2'))
+ORDER BY breakdown;
+----
+1	3.0
+2	2.0
+
+query IR
+SELECT breakdown, metric_value
+FROM (DECIDE 'Average number of passangers per vendor' WITH (tables = ['y.y'], model = 'laya-multilingual', local_only = true))
+ORDER BY breakdown;
+----
+1	3.0
+2	2.0
+
+statement ok
+RESET current_dialect;

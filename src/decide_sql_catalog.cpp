@@ -154,7 +154,42 @@ bool IsForeignKeyColumn(const DecideSqlRelation &rel, const string &col_name) {
 
 bool IsIdLikeColumn(const string &col_name) {
 	const string lower = StringUtil::Lower(col_name);
-	return lower == "id" || StringUtil::EndsWith(lower, "_id");
+	if (lower == "id" || StringUtil::EndsWith(lower, "_id")) {
+		return true;
+	}
+	// Detect camelCase / PascalCase *ID or *Id (e.g. VendorID, RatecodeID, PULocationID)
+	// without matching English words like "paid", "valid", "solid".
+	if (col_name.size() >= 3 && (StringUtil::EndsWith(col_name, "ID") || StringUtil::EndsWith(col_name, "Id"))) {
+		return true;
+	}
+	return false;
+}
+
+bool IsIntegerTypeName(const string &type_name) {
+	const string upper = StringUtil::Upper(type_name);
+	return upper == "TINYINT" || upper == "SMALLINT" || upper == "INTEGER" || upper == "BIGINT" ||
+	       upper == "HUGEINT" || upper == "UTINYINT" || upper == "USMALLINT" || upper == "UINTEGER" ||
+	       upper == "UBIGINT" || upper == "UHUGEINT" || upper == "INT" || upper == "INT1" || upper == "INT2" ||
+	       upper == "INT4" || upper == "INT8";
+}
+
+bool IsCategoricalNumericColumn(const DecideSqlRelation &rel, const DecideSqlColumn &col) {
+	if (col.category != "numeric" || !IsIntegerTypeName(col.type_name)) {
+		return false;
+	}
+	if (col.is_pk || IsForeignKeyColumn(rel, col.name) || IsIdLikeColumn(col.name)) {
+		return true;
+	}
+	const string lower = StringUtil::Lower(col.name);
+	static const char *const kCatHints[] = {"type",   "code",     "flag",   "status", "category", "zone",
+	                                        "region", "country",  "vendor", "rate",   "payment",  "location",
+	                                        "class",  "group",    "tier",   "level",  "channel",  "kind"};
+	for (const char *hint : kCatHints) {
+		if (lower.find(hint) != string::npos) {
+			return true;
+		}
+	}
+	return false;
 }
 
 string MakeUniqueSlotName(const string &base_name, std::unordered_set<string> &used_names) {
@@ -549,9 +584,14 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	}
 
 	const DecideSqlColumn *first_temporal = nullptr;
-	const DecideSqlColumn *first_numeric = nullptr;
 	const DecideSqlColumn *first_string = nullptr;
 	vector<string> dim_candidates;
+	std::unordered_set<string> dim_seen;
+	auto add_dim = [&](const string &expr, size_t max_dims) {
+		if (dim_candidates.size() < max_dims && dim_seen.insert(StringUtil::Lower(expr)).second) {
+			dim_candidates.push_back(expr);
+		}
+	};
 
 	for (const auto &col : primary.columns) {
 		if (!first_temporal && col.category == "temporal") {
@@ -560,51 +600,62 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		if (!first_string && col.category == "string") {
 			first_string = &col;
 		}
-		if ((col.category == "string" || col.category == "boolean") && dim_candidates.size() < 4) {
-			dim_candidates.push_back(primary_alias + "." + QuoteIdent(col.name));
+		if (col.category == "string" || col.category == "boolean") {
+			add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
+		}
+	}
+	// Include integer ID / code / type / categorical columns in ?dim[...] (e.g. VendorID, payment_type, PULocationID).
+	for (const auto &col : primary.columns) {
+		if (IsCategoricalNumericColumn(primary, col)) {
+			add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
 		}
 	}
 
-	// Pick numeric measure: prefer non-PK, non-FK, non-ID columns first.
+	// Collect numeric measure candidates: prefer non-PK, non-FK, non-ID, non-categorical numeric columns first.
+	vector<const DecideSqlColumn *> measure_candidates;
 	for (const auto &col : primary.columns) {
 		if (col.category == "numeric" && !col.is_pk && !IsForeignKeyColumn(primary, col.name) &&
-		    !IsIdLikeColumn(col.name)) {
-			first_numeric = &col;
-			break;
+		    !IsIdLikeColumn(col.name) && !IsCategoricalNumericColumn(primary, col)) {
+			if (measure_candidates.size() < 16) {
+				measure_candidates.push_back(&col);
+			}
 		}
 	}
-	if (!first_numeric) {
+	if (measure_candidates.empty()) {
+		for (const auto &col : primary.columns) {
+			if (col.category == "numeric" && !col.is_pk && !IsForeignKeyColumn(primary, col.name) &&
+			    !IsIdLikeColumn(col.name)) {
+				if (measure_candidates.size() < 16) {
+					measure_candidates.push_back(&col);
+				}
+			}
+		}
+	}
+	if (measure_candidates.empty()) {
 		for (const auto &col : primary.columns) {
 			if (col.category == "numeric" && !col.is_pk && !IsForeignKeyColumn(primary, col.name)) {
-				first_numeric = &col;
-				break;
+				if (measure_candidates.size() < 16) {
+					measure_candidates.push_back(&col);
+				}
 			}
 		}
 	}
-	if (!first_numeric) {
-		for (const auto &col : primary.columns) {
-			if (col.category == "numeric" && !col.is_pk) {
-				first_numeric = &col;
-				break;
-			}
-		}
-	}
-	if (!first_numeric) {
+	if (measure_candidates.empty()) {
 		for (const auto &col : primary.columns) {
 			if (col.category == "numeric") {
-				first_numeric = &col;
-				break;
+				if (measure_candidates.size() < 16) {
+					measure_candidates.push_back(&col);
+				}
 			}
 		}
 	}
-
 	for (const auto &jn : joined_neighbors) {
-		if (dim_candidates.size() >= 6) {
+		if (dim_candidates.size() >= 18) {
 			break;
 		}
 		for (const auto &col : jn.rel->columns) {
-			if (col.category == "string" && dim_candidates.size() < 6) {
-				dim_candidates.push_back(jn.alias + "." + QuoteIdent(col.name));
+			if (col.category == "string") {
+				add_dim(jn.alias + "." + QuoteIdent(col.name), 18);
 				break;
 			}
 		}
@@ -613,8 +664,10 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	os << "SELECT\n";
 	bool need_comma = false;
 	if (first_temporal) {
-		os << "    date_trunc(?grain['day', 'week', 'month', 'quarter', 'year'], " << primary_alias << "."
-		   << QuoteIdent(first_temporal->name) << ") AS period";
+		const string tcol = primary_alias + "." + QuoteIdent(first_temporal->name);
+		os << "    ?period[NONE, date_trunc('day', " << tcol << "), date_trunc('week', " << tcol
+		   << "), date_trunc('month', " << tcol << "), date_trunc('quarter', " << tcol << "), date_trunc('year', "
+		   << tcol << ")] AS period";
 		need_comma = true;
 	}
 	if (!dim_candidates.empty()) {
@@ -631,9 +684,18 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	if (need_comma) {
 		os << ",\n";
 	}
-	if (first_numeric) {
-		os << "    ?agg[SUM, AVG, MIN, MAX, COUNT](" << primary_alias << "." << QuoteIdent(first_numeric->name)
+	if (measure_candidates.size() == 1) {
+		os << "    ?agg[SUM, AVG, MIN, MAX, COUNT](" << primary_alias << "." << QuoteIdent(measure_candidates[0]->name)
 		   << ") AS metric_value\n";
+	} else if (measure_candidates.size() >= 2) {
+		os << "    ?agg[SUM, AVG, MIN, MAX, COUNT](?metric[";
+		for (size_t i = 0; i < measure_candidates.size(); ++i) {
+			if (i > 0) {
+				os << ", ";
+			}
+			os << primary_alias << "." << QuoteIdent(measure_candidates[i]->name);
+		}
+		os << "]) AS metric_value\n";
 	} else {
 		os << "    ?agg[COUNT](*) AS metric_value\n";
 	}
@@ -644,8 +706,19 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		predicates.push_back(primary_alias + "." + QuoteIdent(first_temporal->name) +
 		                     " BETWEEN ?from:DATE AND ?to:DATE");
 	}
-	if (first_numeric) {
-		predicates.push_back(primary_alias + "." + QuoteIdent(first_numeric->name) + " >= ?min_val:NUMBER");
+	if (measure_candidates.size() == 1) {
+		predicates.push_back(primary_alias + "." + QuoteIdent(measure_candidates[0]->name) + " >= ?min_val:NUMBER");
+	} else if (measure_candidates.size() >= 2) {
+		std::ostringstream fp;
+		fp << "?filter_metric[";
+		for (size_t i = 0; i < measure_candidates.size(); ++i) {
+			if (i > 0) {
+				fp << ", ";
+			}
+			fp << primary_alias << "." << QuoteIdent(measure_candidates[i]->name);
+		}
+		fp << "] >= ?min_val:NUMBER";
+		predicates.push_back(fp.str());
 	}
 	if (first_string) {
 		predicates.push_back(BuildStringFilterPredicate(primary_alias, *first_string, used_slot_names));
