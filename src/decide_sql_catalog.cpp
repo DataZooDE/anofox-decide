@@ -85,8 +85,7 @@ string BuildQualifiedSql(const string &catalog, const string &schema, const stri
 
 string BuildDisplayName(const string &catalog, const string &schema, const string &name,
                         const string &default_catalog) {
-	const bool is_default_cat =
-	    catalog.empty() || StringUtil::CIEquals(catalog, default_catalog) || StringUtil::CIEquals(catalog, "memory");
+	const bool is_default_cat = catalog.empty() || StringUtil::CIEquals(catalog, default_catalog);
 	const bool is_main_schema = schema.empty() || StringUtil::CIEquals(schema, "main");
 	if (is_default_cat && is_main_schema) {
 		return name;
@@ -137,6 +136,56 @@ void AppendUniqueFk(vector<DecideSqlForeignKey> &fks, const DecideSqlForeignKey 
 		}
 	}
 	fks.push_back(edge);
+}
+
+bool IsForeignKeyColumn(const DecideSqlRelation &rel, const string &col_name) {
+	for (const auto &fk : rel.foreign_keys) {
+		if (!StringUtil::CIEquals(fk.from_relation, rel.qualified_sql)) {
+			continue;
+		}
+		for (const auto &fc : fk.from_columns) {
+			if (StringUtil::CIEquals(fc, col_name)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool IsIdLikeColumn(const string &col_name) {
+	const string lower = StringUtil::Lower(col_name);
+	return lower == "id" || StringUtil::EndsWith(lower, "_id");
+}
+
+string MakeUniqueSlotName(const string &base_name, std::unordered_set<string> &used_names) {
+	string candidate = SanitizeSlotIdentifier(base_name);
+	if (used_names.insert(candidate).second) {
+		return candidate;
+	}
+	for (idx_t idx = 2;; ++idx) {
+		string numbered = candidate + "_" + std::to_string(idx);
+		if (used_names.insert(numbered).second) {
+			return numbered;
+		}
+	}
+}
+
+string BuildStringFilterPredicate(const string &alias, const DecideSqlColumn &col,
+                                  std::unordered_set<string> &used_slot_names) {
+	const string slot_name = MakeUniqueSlotName(col.name, used_slot_names);
+	if (!col.sample_values.empty()) {
+		std::ostringstream pred;
+		pred << alias << "." << QuoteIdent(col.name) << " = ?filter_" << slot_name << "[";
+		for (size_t s = 0; s < col.sample_values.size(); ++s) {
+			if (s > 0) {
+				pred << ", ";
+			}
+			pred << QuoteSqlStringLiteral(col.sample_values[s]);
+		}
+		pred << "]";
+		return pred.str();
+	}
+	return alias + "." + QuoteIdent(col.name) + " = ?filter_" + slot_name + ":TEXT";
 }
 
 bool FindJoinCondition(const DecideSqlRelation &primary, const DecideSqlRelation &neighbor,
@@ -237,30 +286,34 @@ void DecidePopulateSampleValues(ClientContext &context, DecideSqlRelation &rel, 
 	if (limit == 0 || !context.db || rel.qualified_sql.empty()) {
 		return;
 	}
-	Connection sample_conn(*context.db);
-	for (auto &col : rel.columns) {
-		if (col.category != "string") {
-			continue;
-		}
-		const string qcol = QuoteIdent(col.name);
-		const string sql = "SELECT DISTINCT CAST(" + qcol + " AS VARCHAR) FROM " + rel.qualified_sql + " WHERE " +
-		                   qcol + " IS NOT NULL ORDER BY 1 LIMIT " + std::to_string(limit);
-		try {
-			auto res = sample_conn.Query(sql);
-			if (!res || res->HasError()) {
+	try {
+		Connection sample_conn(*context.db);
+		for (auto &col : rel.columns) {
+			if (col.category != "string") {
 				continue;
 			}
-			auto rows = ::duckdb_compat::FetchRows(*res);
-			col.sample_values.clear();
-			col.sample_values.reserve(rows.size());
-			for (const auto &row : rows) {
-				if (!row.empty() && !row[0].IsNull()) {
-					col.sample_values.push_back(row[0].ToString());
+			const string qcol = QuoteIdent(col.name);
+			const string sql = "SELECT DISTINCT CAST(" + qcol + " AS VARCHAR) FROM " + rel.qualified_sql + " WHERE " +
+			                   qcol + " IS NOT NULL ORDER BY 1 LIMIT " + std::to_string(limit);
+			try {
+				auto res = sample_conn.Query(sql);
+				if (!res || res->HasError()) {
+					continue;
 				}
+				auto rows = ::duckdb_compat::FetchRows(*res);
+				col.sample_values.clear();
+				col.sample_values.reserve(rows.size());
+				for (const auto &row : rows) {
+					if (!row.empty() && !row[0].IsNull()) {
+						col.sample_values.push_back(row[0].ToString());
+					}
+				}
+			} catch (...) {
+				// Sampling is best-effort; never abort introspection on a failing column query.
 			}
-		} catch (...) {
-			// Sampling is best-effort; never abort introspection on a failing column query.
 		}
+	} catch (...) {
+		// Connection construction or DB access failed; leave sample_values untouched.
 	}
 }
 
@@ -305,6 +358,7 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 			continue;
 		}
 
+		vector<reference<CatalogEntry>> entries;
 		try {
 			schema.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
 				if (entry.internal) {
@@ -313,124 +367,131 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 				if (entry.type != CatalogType::TABLE_ENTRY && entry.type != CatalogType::VIEW_ENTRY) {
 					return;
 				}
-
-				try {
-					const string entry_name = ::duckdb_compat::Str(entry.name);
-					DecideSqlRelation rel;
-					rel.catalog = cat_name;
-					rel.schema = sch_name;
-					rel.name = entry_name;
-					rel.qualified_sql = BuildQualifiedSql(cat_name, sch_name, entry_name);
-					rel.display_name = BuildDisplayName(cat_name, sch_name, entry_name, default_catalog);
-					rel.is_view = (entry.type == CatalogType::VIEW_ENTRY);
-					if (!entry.comment.IsNull()) {
-						rel.comment = entry.comment.ToString();
-					}
-
-					if (!MatchesScopeTables(rel, scope.tables)) {
-						return;
-					}
-
-					if (entry.type == CatalogType::TABLE_ENTRY) {
-						auto &table = entry.Cast<TableCatalogEntry>();
-						vector<string> pk_cols;
-
-						for (const auto &constraint : table.GetConstraints()) {
-							if (!constraint) {
-								continue;
-							}
-							if (constraint->type == ConstraintType::UNIQUE) {
-								auto &unique = constraint->Cast<UniqueConstraint>();
-								if (!unique.IsPrimaryKey()) {
-									continue;
-								}
-								if (unique.HasIndex()) {
-									pk_cols.push_back(
-									    ::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
-								} else {
-									for (auto &c : ::duckdb_compat::Strs(unique.GetColumnNames())) {
-										pk_cols.push_back(c);
-									}
-								}
-							} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
-								auto &fk = constraint->Cast<ForeignKeyConstraint>();
-								auto fk_cols = ::duckdb_compat::Strs(fk.fk_columns);
-								auto ref_pk_cols = ::duckdb_compat::Strs(fk.pk_columns);
-								string other_schema = ::duckdb_compat::Str(fk.info.schema);
-								if (other_schema.empty()) {
-									other_schema = sch_name;
-								}
-								const string other_table = ::duckdb_compat::Str(fk.info.table);
-								const string other_qualified =
-								    BuildQualifiedSql(cat_name, other_schema, other_table);
-
-								DecideSqlForeignKey edge;
-								if (fk.info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
-									edge.from_relation = other_qualified;
-									edge.from_columns = std::move(fk_cols);
-									edge.to_relation = rel.qualified_sql;
-									edge.to_columns = std::move(ref_pk_cols);
-								} else {
-									edge.from_relation = rel.qualified_sql;
-									edge.from_columns = std::move(fk_cols);
-									edge.to_relation = other_qualified;
-									edge.to_columns = std::move(ref_pk_cols);
-								}
-								AppendUniqueFk(rel.foreign_keys, edge);
-							}
-						}
-
-						for (const auto &col_def : table.GetColumns().Logical()) {
-							DecideSqlColumn col;
-							col.name = ::duckdb_compat::Str(col_def.GetName());
-							col.type_name = col_def.GetType().ToString();
-							col.category = CategorizeType(col_def.GetType());
-							if (!col_def.Comment().IsNull()) {
-								col.comment = col_def.Comment().ToString();
-							}
-							col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
-							rel.columns.push_back(std::move(col));
-						}
-					} else {
-						auto &view = entry.Cast<ViewCatalogEntry>();
-						view.BindView(context);
-						auto info = view.GetColumnInfo();
-						if (info) {
-							const idx_t col_count = std::min(info->names.size(), info->types.size());
-							for (idx_t i = 0; i < col_count; ++i) {
-								DecideSqlColumn col;
-								col.name = ::duckdb_compat::Str(info->names[i]);
-								col.type_name = info->types[i].ToString();
-								col.category = CategorizeType(info->types[i]);
-								auto cmt = view.GetColumnComment(i);
-								if (!cmt.IsNull()) {
-									col.comment = cmt.ToString();
-								}
-								rel.columns.push_back(std::move(col));
-							}
-						}
-					}
-
-					relations.push_back(std::move(rel));
-				} catch (const std::exception &ex) {
-					if (skipped_notes) {
-						skipped_notes->push_back(cat_name + "." + sch_name + "." + ::duckdb_compat::Str(entry.name) +
-						                         ": " + ex.what());
-					}
-				} catch (...) {
-					if (skipped_notes) {
-						skipped_notes->push_back(cat_name + "." + sch_name + "." + ::duckdb_compat::Str(entry.name) +
-						                         ": unknown error");
-					}
-				}
+				entries.push_back(entry);
 			});
 		} catch (const std::exception &ex) {
 			if (skipped_notes) {
 				skipped_notes->push_back(cat_name + "." + sch_name + ": " + ex.what());
 			}
+			continue;
 		} catch (...) {
 			if (skipped_notes) {
 				skipped_notes->push_back(cat_name + "." + sch_name + ": unknown error");
+			}
+			continue;
+		}
+
+		// Inspect & bind entries AFTER schema.Scan releases the CatalogSet lock.
+		for (auto &entry_ref : entries) {
+			auto &entry = entry_ref.get();
+			try {
+				const string entry_name = ::duckdb_compat::Str(entry.name);
+				DecideSqlRelation rel;
+				rel.catalog = cat_name;
+				rel.schema = sch_name;
+				rel.name = entry_name;
+				rel.qualified_sql = BuildQualifiedSql(cat_name, sch_name, entry_name);
+				rel.display_name = BuildDisplayName(cat_name, sch_name, entry_name, default_catalog);
+				rel.is_view = (entry.type == CatalogType::VIEW_ENTRY);
+				if (!entry.comment.IsNull()) {
+					rel.comment = entry.comment.ToString();
+				}
+
+				if (!MatchesScopeTables(rel, scope.tables)) {
+					continue;
+				}
+
+				if (entry.type == CatalogType::TABLE_ENTRY) {
+					auto &table = entry.Cast<TableCatalogEntry>();
+					vector<string> pk_cols;
+
+					for (const auto &constraint : table.GetConstraints()) {
+						if (!constraint) {
+							continue;
+						}
+						if (constraint->type == ConstraintType::UNIQUE) {
+							auto &unique = constraint->Cast<UniqueConstraint>();
+							if (!unique.IsPrimaryKey()) {
+								continue;
+							}
+							if (unique.HasIndex()) {
+								pk_cols.push_back(
+								    ::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
+							} else {
+								for (auto &c : ::duckdb_compat::Strs(unique.GetColumnNames())) {
+									pk_cols.push_back(c);
+								}
+							}
+						} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
+							auto &fk = constraint->Cast<ForeignKeyConstraint>();
+							auto fk_cols = ::duckdb_compat::Strs(fk.fk_columns);
+							auto ref_pk_cols = ::duckdb_compat::Strs(fk.pk_columns);
+							string other_schema = ::duckdb_compat::Str(fk.info.schema);
+							if (other_schema.empty()) {
+								other_schema = sch_name;
+							}
+							const string other_table = ::duckdb_compat::Str(fk.info.table);
+							const string other_qualified =
+							    BuildQualifiedSql(cat_name, other_schema, other_table);
+
+							DecideSqlForeignKey edge;
+							if (fk.info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
+								edge.from_relation = other_qualified;
+								edge.from_columns = std::move(fk_cols);
+								edge.to_relation = rel.qualified_sql;
+								edge.to_columns = std::move(ref_pk_cols);
+							} else {
+								edge.from_relation = rel.qualified_sql;
+								edge.from_columns = std::move(fk_cols);
+								edge.to_relation = other_qualified;
+								edge.to_columns = std::move(ref_pk_cols);
+							}
+							AppendUniqueFk(rel.foreign_keys, edge);
+						}
+					}
+
+					for (const auto &col_def : table.GetColumns().Logical()) {
+						DecideSqlColumn col;
+						col.name = ::duckdb_compat::Str(col_def.GetName());
+						col.type_name = col_def.GetType().ToString();
+						col.category = CategorizeType(col_def.GetType());
+						if (!col_def.Comment().IsNull()) {
+							col.comment = col_def.Comment().ToString();
+						}
+						col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
+						rel.columns.push_back(std::move(col));
+					}
+				} else {
+					auto &view = entry.Cast<ViewCatalogEntry>();
+					view.BindView(context, BindViewAction::FORCE_REBIND);
+					auto info = view.GetColumnInfo();
+					if (info) {
+						const idx_t col_count = std::min(info->names.size(), info->types.size());
+						for (idx_t i = 0; i < col_count; ++i) {
+							DecideSqlColumn col;
+							col.name = ::duckdb_compat::Str(info->names[i]);
+							col.type_name = info->types[i].ToString();
+							col.category = CategorizeType(info->types[i]);
+							auto cmt = view.GetColumnComment(i);
+							if (!cmt.IsNull()) {
+								col.comment = cmt.ToString();
+							}
+							rel.columns.push_back(std::move(col));
+						}
+					}
+				}
+
+				relations.push_back(std::move(rel));
+			} catch (const std::exception &ex) {
+				if (skipped_notes) {
+					skipped_notes->push_back(cat_name + "." + sch_name + "." + ::duckdb_compat::Str(entry.name) +
+					                         ": " + ex.what());
+				}
+			} catch (...) {
+				if (skipped_notes) {
+					skipped_notes->push_back(cat_name + "." + sch_name + "." + ::duckdb_compat::Str(entry.name) +
+					                         ": unknown error");
+				}
 			}
 		}
 	}
@@ -456,23 +517,33 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 
 	os << "FROM " << primary.qualified_sql << " AS " << primary_alias << "\n";
 
-	for (size_t i = 0; i < fk_neighbors.size(); ++i) {
-		const auto &neighbor = fk_neighbors[i];
-		const string neighbor_alias = "t" + std::to_string(i + 1);
+	struct JoinedNeighbor {
+		const DecideSqlRelation *rel;
+		string alias;
 		vector<std::pair<string, string>> on_pairs;
-		FindJoinCondition(primary, neighbor, on_pairs);
+	};
 
-		os << "JOIN? " << neighbor.qualified_sql << " AS " << neighbor_alias << " ON ";
-		if (on_pairs.empty()) {
-			os << "TRUE";
-		} else {
-			for (size_t p = 0; p < on_pairs.size(); ++p) {
-				if (p > 0) {
-					os << " AND ";
-				}
-				os << primary_alias << "." << QuoteIdent(on_pairs[p].first) << " = " << neighbor_alias << "."
-				   << QuoteIdent(on_pairs[p].second);
+	vector<JoinedNeighbor> joined_neighbors;
+	for (const auto &neighbor : fk_neighbors) {
+		if (StringUtil::CIEquals(neighbor.qualified_sql, primary.qualified_sql)) {
+			continue;
+		}
+		vector<std::pair<string, string>> on_pairs;
+		if (!FindJoinCondition(primary, neighbor, on_pairs) || on_pairs.empty()) {
+			continue;
+		}
+		const string neighbor_alias = "t" + std::to_string(joined_neighbors.size() + 1);
+		joined_neighbors.push_back({&neighbor, neighbor_alias, std::move(on_pairs)});
+	}
+
+	for (const auto &jn : joined_neighbors) {
+		os << "JOIN? " << jn.rel->qualified_sql << " AS " << jn.alias << " ON ";
+		for (size_t p = 0; p < jn.on_pairs.size(); ++p) {
+			if (p > 0) {
+				os << " AND ";
 			}
+			os << primary_alias << "." << QuoteIdent(jn.on_pairs[p].first) << " = " << jn.alias << "."
+			   << QuoteIdent(jn.on_pairs[p].second);
 		}
 		os << "\n";
 	}
@@ -486,14 +557,36 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		if (!first_temporal && col.category == "temporal") {
 			first_temporal = &col;
 		}
-		if (!first_numeric && col.category == "numeric" && !col.is_pk) {
-			first_numeric = &col;
-		}
 		if (!first_string && col.category == "string") {
 			first_string = &col;
 		}
 		if ((col.category == "string" || col.category == "boolean") && dim_candidates.size() < 4) {
 			dim_candidates.push_back(primary_alias + "." + QuoteIdent(col.name));
+		}
+	}
+
+	// Pick numeric measure: prefer non-PK, non-FK, non-ID columns first.
+	for (const auto &col : primary.columns) {
+		if (col.category == "numeric" && !col.is_pk && !IsForeignKeyColumn(primary, col.name) &&
+		    !IsIdLikeColumn(col.name)) {
+			first_numeric = &col;
+			break;
+		}
+	}
+	if (!first_numeric) {
+		for (const auto &col : primary.columns) {
+			if (col.category == "numeric" && !col.is_pk && !IsForeignKeyColumn(primary, col.name)) {
+				first_numeric = &col;
+				break;
+			}
+		}
+	}
+	if (!first_numeric) {
+		for (const auto &col : primary.columns) {
+			if (col.category == "numeric" && !col.is_pk) {
+				first_numeric = &col;
+				break;
+			}
 		}
 	}
 	if (!first_numeric) {
@@ -504,11 +597,14 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 			}
 		}
 	}
-	for (size_t i = 0; i < fk_neighbors.size() && dim_candidates.size() < 6; ++i) {
-		const string neighbor_alias = "t" + std::to_string(i + 1);
-		for (const auto &col : fk_neighbors[i].columns) {
+
+	for (const auto &jn : joined_neighbors) {
+		if (dim_candidates.size() >= 6) {
+			break;
+		}
+		for (const auto &col : jn.rel->columns) {
 			if (col.category == "string" && dim_candidates.size() < 6) {
-				dim_candidates.push_back(neighbor_alias + "." + QuoteIdent(col.name));
+				dim_candidates.push_back(jn.alias + "." + QuoteIdent(col.name));
 				break;
 			}
 		}
@@ -543,6 +639,7 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	}
 
 	vector<string> predicates;
+	std::unordered_set<string> used_slot_names;
 	if (first_temporal) {
 		predicates.push_back(primary_alias + "." + QuoteIdent(first_temporal->name) +
 		                     " BETWEEN ?from:DATE AND ?to:DATE");
@@ -551,21 +648,14 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		predicates.push_back(primary_alias + "." + QuoteIdent(first_numeric->name) + " >= ?min_val:NUMBER");
 	}
 	if (first_string) {
-		const string slot_name = SanitizeSlotIdentifier(first_string->name);
-		if (!first_string->sample_values.empty()) {
-			std::ostringstream pred;
-			pred << primary_alias << "." << QuoteIdent(first_string->name) << " = ?filter_" << slot_name << "[";
-			for (size_t s = 0; s < first_string->sample_values.size(); ++s) {
-				if (s > 0) {
-					pred << ", ";
-				}
-				pred << QuoteSqlStringLiteral(first_string->sample_values[s]);
+		predicates.push_back(BuildStringFilterPredicate(primary_alias, *first_string, used_slot_names));
+	}
+	for (const auto &jn : joined_neighbors) {
+		for (const auto &col : jn.rel->columns) {
+			if (col.category == "string") {
+				predicates.push_back(BuildStringFilterPredicate(jn.alias, col, used_slot_names));
+				break;
 			}
-			pred << "]";
-			predicates.push_back(pred.str());
-		} else {
-			predicates.push_back(primary_alias + "." + QuoteIdent(first_string->name) + " = ?filter_" + slot_name +
-			                     ":TEXT");
 		}
 	}
 

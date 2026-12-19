@@ -310,11 +310,122 @@ TEST_CASE("SynthesizeTablePegTemplate emits valid PEG SQL template with FK JOIN?
 	REQUIRE_THAT(tpl, Contains("FROM "));
 	REQUIRE_THAT(tpl, Contains("JOIN? "));
 	REQUIRE_THAT(tpl, Contains("SELECT"));
-	REQUIRE_THAT(tpl, Contains("?agg[SUM, AVG, MIN, MAX, COUNT]("));
+	REQUIRE_THAT(tpl, Contains("?agg[SUM, AVG, MIN, MAX, COUNT](t0.\"amount\")"));
+	REQUIRE(tpl.find("?agg[SUM, AVG, MIN, MAX, COUNT](t0.\"vendor_id\")") == string::npos);
+	REQUIRE_THAT(tpl, Contains("t0.\"amount\" >= ?min_val:NUMBER"));
+	REQUIRE_THAT(tpl, Contains("t1.\"name\" = ?filter_"));
 	REQUIRE_THAT(tpl, Contains("WHERE? "));
 	REQUIRE_THAT(tpl, Contains("AND? "));
 	REQUIRE_THAT(tpl, Contains("GROUP BY ALL"));
 	REQUIRE_THAT(tpl, Contains("ORDER BY "));
 	REQUIRE_THAT(tpl, Contains("?dir[DESC, ASC]"));
 	REQUIRE_THAT(tpl, Contains("LIMIT? ?top_n:NUMBER"));
+}
+
+TEST_CASE("SynthesizeTablePegTemplate skips unrelated/self neighbors and handles degenerate tables",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE vendors (
+			vendor_id INTEGER PRIMARY KEY,
+			name VARCHAR NOT NULL
+		);
+		CREATE TABLE card_spend (
+			spend_id BIGINT PRIMARY KEY,
+			vendor_id INTEGER REFERENCES vendors(vendor_id),
+			amount DOUBLE
+		);
+		CREATE TABLE unrelated (
+			uid INTEGER PRIMARY KEY,
+			label VARCHAR
+		);
+		CREATE TABLE flags_only (
+			flag BOOLEAN,
+			raw_data BLOB
+		);
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	auto *card_spend = FindRel(rels, "card_spend");
+	auto *vendors = FindRel(rels, "vendors");
+	auto *unrelated = FindRel(rels, "unrelated");
+	auto *flags_only = FindRel(rels, "flags_only");
+	REQUIRE(card_spend != nullptr);
+	REQUIRE(vendors != nullptr);
+	REQUIRE(unrelated != nullptr);
+	REQUIRE(flags_only != nullptr);
+
+	// Parent-side FK_TYPE_PRIMARY_KEY_TABLE direction on vendors->foreign_keys
+	REQUIRE(vendors->foreign_keys.size() == 1);
+	REQUIRE(vendors->foreign_keys[0].from_relation == card_spend->qualified_sql);
+	REQUIRE(vendors->foreign_keys[0].to_relation == vendors->qualified_sql);
+	REQUIRE(vendors->foreign_keys[0].from_columns == vector<string> {"vendor_id"});
+	REQUIRE(vendors->foreign_keys[0].to_columns == vector<string> {"vendor_id"});
+
+	// Passing self + unrelated + valid FK neighbor must not emit ON TRUE or self-join
+	auto tpl = SynthesizeTablePegTemplate(*card_spend, {*card_spend, *unrelated, *vendors}, scope);
+	REQUIRE(tpl.find("ON TRUE") == string::npos);
+	REQUIRE(tpl.find("unrelated") == string::npos);
+	REQUIRE_THAT(tpl, Contains("JOIN? " + vendors->qualified_sql + " AS t1 ON t0.\"vendor_id\" = t1.\"vendor_id\""));
+	REQUIRE_THAT(tpl, Contains("t1.\"name\" = ?filter_"));
+
+	// Degenerate table with no temporal/numeric/string columns falls back to ?agg[COUNT](*)
+	auto deg_tpl = SynthesizeTablePegTemplate(*flags_only, {}, scope);
+	REQUIRE_THAT(deg_tpl, Contains("?agg[COUNT](*) AS metric_value"));
+	REQUIRE_THAT(deg_tpl, Contains("GROUP BY ALL"));
+}
+
+TEST_CASE("DecideIntrospectCatalog handles schema filtering, broken views, odd identifiers, and quotes in samples",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE SCHEMA analytics;
+		CREATE TABLE analytics."odd""tbl space" (
+			"odd""col space" VARCHAR,
+			val INTEGER
+		);
+		INSERT INTO analytics."odd""tbl space" VALUES ('O''Reilly', 1), ('Acme', 2);
+
+		CREATE TABLE base_tbl (id INTEGER);
+		CREATE VIEW broken_view AS SELECT id FROM base_tbl;
+		DROP TABLE base_tbl;
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.schema = "analytics";
+	scope.sample_values = true;
+	scope.sample_limit = 10;
+	vector<string> skipped_notes;
+	auto rels = DecideIntrospectCatalog(*con.context, scope, &skipped_notes);
+	con.context->transaction.Commit();
+
+	REQUIRE(rels.size() == 1);
+	REQUIRE(rels[0].schema == "analytics");
+	REQUIRE(rels[0].name == "odd\"tbl space");
+	REQUIRE_THAT(rels[0].qualified_sql, Contains("\"odd\"\"tbl space\""));
+	REQUIRE(!rels[0].columns.empty());
+	REQUIRE(rels[0].columns[0].sample_values == vector<string> {"Acme", "O'Reilly"});
+
+	auto tpl = SynthesizeTablePegTemplate(rels[0], {}, scope);
+	REQUIRE_THAT(tpl, Contains("'O''Reilly'"));
+
+	// Introspecting main schema with broken_view must not abort and must record skipped_notes
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope main_scope;
+	main_scope.schema = "main";
+	vector<string> main_notes;
+	auto main_rels = DecideIntrospectCatalog(*con.context, main_scope, &main_notes);
+	con.context->transaction.Commit();
+
+	REQUIRE(main_rels.empty());
+	REQUIRE(!main_notes.empty());
 }
