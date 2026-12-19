@@ -1474,7 +1474,13 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 
 void RegisterDecidePegDialect(DatabaseInstance &db) {
 #if ANOFOX_HAS_PEG_DIALECT_HEADERS
-	(void)RegisterDialectImpl(db, 0);
+	try {
+		(void)RegisterDialectImpl(db, 0);
+	} catch (InvalidInputException &ex) {
+		if (string(ex.what()).find("already registered") == string::npos) {
+			throw;
+		}
+	}
 #else
 	(void)db;
 #endif
