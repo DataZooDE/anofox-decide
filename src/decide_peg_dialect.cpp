@@ -48,6 +48,7 @@ namespace {
 
 // Sentinel function names shared between the DuckDB 2.0 PEG DialectExtension and the 1.5.6 token desugarer.
 constexpr const char *SENTINEL_SLOT_EXPR = "__anofox_slot_expr";
+constexpr const char *SENTINEL_SLOT_WILDCARD = "__anofox_slot_wildcard";
 constexpr const char *SENTINEL_SLOT_CALL = "__anofox_slot_call";
 constexpr const char *SENTINEL_SLOT_SUBQUERY = "__anofox_slot_subquery";
 constexpr const char *SENTINEL_SLOT_TYPED = "__anofox_slot_typed";
@@ -254,7 +255,14 @@ void CollectSlotsFromExpression(const ParsedExpression &expr, vector<DecideTempl
 		const auto &fn = expr.Cast<FunctionExpression>();
 		const auto fname = StringUtil::Lower(GetFnName(fn));
 		const auto children = GetFnChildPtrs(fn);
-		if (fname == SENTINEL_SLOT_EXPR && children.size() >= 2) {
+		if (fname == SENTINEL_SLOT_WILDCARD && children.size() >= 1) {
+			DecideTemplateSlot slot;
+			slot.kind = DecideSlotKind::CHOICE_WILDCARD;
+			slot.slot_name = ExtractStringArg(*children[0]);
+			slot.sentinel_id = "__anofox_slot_" + std::to_string(slots.size());
+			slots.push_back(std::move(slot));
+			return;
+		} else if (fname == SENTINEL_SLOT_EXPR && children.size() >= 2) {
 			DecideTemplateSlot slot;
 			slot.kind = DecideSlotKind::CHOICE_EXPR;
 			slot.slot_name = ExtractStringArg(*children[0]);
@@ -484,6 +492,129 @@ static arena_ptr<TransformProcess> TransformDecideWithOptionProcess(PEGTransform
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideWithOptionExpr);
 }
 
+static FunctionArgument MakeNamedStringArg(const char *field_name, const string &value) {
+	auto expr = ConstantExpression::String(value);
+	expr->SetAlias(Identifier(field_name));
+	return FunctionArgument(Identifier(field_name), std::move(expr));
+}
+
+static arena_ptr<TransformResultValue> TransformDecideChoiceEntryExpr(PEGTransformer &transformer,
+                                                                      ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto name_id = transformer.Transform<Identifier>(list_pr, 0);
+	string description;
+	if (list_pr.Child<OptionalParseResult>(1).HasResult()) {
+		description = transformer.Transform<string>(list_pr.Child<OptionalParseResult>(1).GetResult());
+	}
+	auto &stmt_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(3));
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(stmt_pr);
+
+	vector<FunctionArgument> struct_args;
+	struct_args.push_back(MakeNamedStringArg("name", name_id.GetIdentifierName()));
+	struct_args.push_back(MakeNamedStringArg("description", description));
+	struct_args.push_back(MakeNamedStringArg("sql", inner_stmt->ToString()));
+	auto struct_expr = make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(struct_args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(struct_expr)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideChoiceEntryProcess(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideChoiceEntryExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideChooseBlockExpr(PEGTransformer &transformer,
+                                                                      ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(1));
+	auto entry_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+
+	vector<unique_ptr<ParsedExpression>> items;
+	items.reserve(entry_prs.size());
+	for (auto &entry_pr : entry_prs) {
+		items.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(entry_pr.get()));
+	}
+	auto list_expr = make_uniq<FunctionExpression>(Identifier("list_value"), std::move(items));
+	list_expr->SetAlias(Identifier("templates"));
+	FunctionArgument arg(Identifier("templates"), std::move(list_expr));
+	return transformer.MakeResult<FunctionArgument>(std::move(arg));
+}
+
+static arena_ptr<TransformProcess> TransformDecideChooseBlockProcess(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideChooseBlockExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePartEntryExpr(PEGTransformer &transformer,
+                                                                    ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto name_id = transformer.Transform<Identifier>(list_pr, 0);
+	string description;
+	if (list_pr.Child<OptionalParseResult>(1).HasResult()) {
+		description = transformer.Transform<string>(list_pr.Child<OptionalParseResult>(1).GetResult());
+	}
+	string join_on;
+	if (list_pr.Child<OptionalParseResult>(2).HasResult()) {
+		auto &on_list = list_pr.Child<OptionalParseResult>(2).GetResult().Cast<ListParseResult>();
+		auto &on_expr_pr = PEGTransformerFactory::ExtractResultFromParens(on_list.GetChild(1));
+		auto on_expr = transformer.Transform<unique_ptr<ParsedExpression>>(on_expr_pr);
+		join_on = on_expr->ToString();
+	}
+	auto &stmt_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(4));
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(stmt_pr);
+
+	vector<FunctionArgument> struct_args;
+	struct_args.push_back(MakeNamedStringArg("name", name_id.GetIdentifierName()));
+	struct_args.push_back(MakeNamedStringArg("description", description));
+	struct_args.push_back(MakeNamedStringArg("on", join_on));
+	struct_args.push_back(MakeNamedStringArg("sql", inner_stmt->ToString()));
+	auto struct_expr = make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(struct_args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(struct_expr)));
+}
+
+static arena_ptr<TransformProcess> TransformDecidePartEntryProcess(PEGTransformer &transformer,
+                                                                   ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecidePartEntryExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePartsBlockExpr(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(1));
+	auto entry_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+
+	vector<unique_ptr<ParsedExpression>> items;
+	items.reserve(entry_prs.size());
+	for (auto &entry_pr : entry_prs) {
+		items.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(entry_pr.get()));
+	}
+	auto list_expr = make_uniq<FunctionExpression>(Identifier("list_value"), std::move(items));
+	list_expr->SetAlias(Identifier("parts"));
+	FunctionArgument arg(Identifier("parts"), std::move(list_expr));
+	return transformer.MakeResult<FunctionArgument>(std::move(arg));
+}
+
+static arena_ptr<TransformProcess> TransformDecidePartsBlockProcess(PEGTransformer &transformer,
+                                                                    ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecidePartsBlockExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideCombineBlockExpr(PEGTransformer &transformer,
+                                                                       ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &stmt_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(1));
+	auto combine_stmt = transformer.Transform<unique_ptr<SelectStatement>>(stmt_pr);
+	return transformer.MakeResult<FunctionArgument>(MakeNamedStringArg("combine", combine_stmt->ToString()));
+}
+
+static arena_ptr<TransformProcess> TransformDecideCombineBlockProcess(PEGTransformer &transformer,
+                                                                      ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideCombineBlockExpr);
+}
+
 static arena_ptr<TransformResultValue> TransformDecideSelectAtomExpr(PEGTransformer &transformer,
                                                                      ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -503,12 +634,23 @@ static arena_ptr<TransformResultValue> TransformDecideSelectAtomExpr(PEGTransfor
 		}
 	}
 
-	auto &tmpl_opt = list_pr.Child<OptionalParseResult>(4);
-	if (tmpl_opt.HasResult()) {
-		auto tmpl_stmt = transformer.Transform<unique_ptr<SelectStatement>>(tmpl_opt.GetResult());
-		auto tmpl_expr = ConstantExpression::String(tmpl_stmt->ToString());
-		tmpl_expr->SetAlias(Identifier("template"));
-		fn_args.emplace_back(Identifier("template"), std::move(tmpl_expr));
+	auto &body_opt = list_pr.Child<OptionalParseResult>(4);
+	if (body_opt.HasResult()) {
+		auto &choice_pr = body_opt.GetResult().Cast<ChoiceParseResult>();
+		auto &body_inner = choice_pr.GetResult();
+		if (body_inner.Name() == "DecideChooseBlock") {
+			fn_args.push_back(transformer.Transform<FunctionArgument>(body_inner));
+		} else if (body_inner.Name() == "DecidePartsBody") {
+			auto &parts_body = body_inner.Cast<ListParseResult>();
+			fn_args.push_back(transformer.Transform<FunctionArgument>(parts_body.GetChild(0)));
+			auto &combine_opt = parts_body.Child<OptionalParseResult>(1);
+			if (combine_opt.HasResult()) {
+				fn_args.push_back(transformer.Transform<FunctionArgument>(combine_opt.GetResult()));
+			}
+		} else {
+			auto tmpl_stmt = transformer.Transform<unique_ptr<SelectStatement>>(body_inner);
+			fn_args.push_back(MakeNamedStringArg("template", tmpl_stmt->ToString()));
+		}
 	}
 
 	auto tf_ref = make_uniq<TableFunctionRef>();
@@ -653,6 +795,27 @@ static arena_ptr<TransformResultValue> TransformDecideSlotCallExpr(PEGTransforme
 static arena_ptr<TransformProcess> TransformDecideSlotCallProcess(PEGTransformer &transformer,
                                                                   ParseResult &parse_result) {
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideSlotCallExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideSlotWildcardExpr(PEGTransformer &transformer,
+                                                                       ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	optional<Identifier> slot_id;
+	if (list_pr.Child<OptionalParseResult>(1).HasResult()) {
+		slot_id = transformer.Transform<Identifier>(list_pr.Child<OptionalParseResult>(1).GetResult());
+	}
+	const string slot_name = slot_id ? slot_id->GetIdentifierName() : string();
+
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(slot_name));
+	auto result = make_uniq<FunctionExpression>(Identifier(SENTINEL_SLOT_WILDCARD), std::move(args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(result)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideSlotWildcardProcess(PEGTransformer &transformer,
+                                                                          ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideSlotWildcardExpr);
 }
 
 static arena_ptr<TransformResultValue> TransformDecideSlotChoiceExpr(PEGTransformer &transformer,
@@ -889,7 +1052,18 @@ public:
 		g.AddRule("DecideSqlFlag <- 'SQL'");
 		g.AddRule("DecideWithOption <- ColLabelOrString ('=' / ':=') Expression", TransformDecideWithOptionProcess);
 		g.AddRule("DecideWithOptions <- 'WITH' Parens(List(DecideWithOption))");
-		g.AddRule("DecideSelectAtom <- 'DECIDE' DecideSqlFlag? StringLiteral DecideWithOptions? SelectStatementInternal?",
+		g.AddRule("DecideChoiceEntry <- ColLabel StringLiteral? ':' Parens(SelectStatementInternal)",
+		          TransformDecideChoiceEntryProcess);
+		g.AddRule("DecideChooseBlock <- 'CHOOSE' Parens(List(DecideChoiceEntry))", TransformDecideChooseBlockProcess);
+		g.AddRule("DecidePartOnClause <- 'ON' Parens(Expression)");
+		g.AddRule("DecidePartEntry <- ColLabel StringLiteral? DecidePartOnClause? ':' Parens(SelectStatementInternal)",
+		          TransformDecidePartEntryProcess);
+		g.AddRule("DecidePartsBlock <- 'PARTS' Parens(List(DecidePartEntry))", TransformDecidePartsBlockProcess);
+		g.AddRule("DecideCombineBlock <- 'COMBINE' Parens(SelectStatementInternal)",
+		          TransformDecideCombineBlockProcess);
+		g.AddRule("DecidePartsBody <- DecidePartsBlock DecideCombineBlock?");
+		g.AddRule("DecideBody <- DecideChooseBlock / DecidePartsBody / SelectStatementInternal");
+		g.AddRule("DecideSelectAtom <- 'DECIDE' DecideSqlFlag? StringLiteral DecideWithOptions? DecideBody?",
 		          TransformDecideSelectAtomProcess);
 		g.PrependChoice("SelectAtom", "DecideSelectAtom");
 
@@ -906,6 +1080,7 @@ public:
 		// 4. Function & Expression slots (before Parameter so plain '?' still works)
 		g.AddRule("DecideSlotCall <- '?' ColLabel? '[' List(QualifiedName) ']' FunctionExpressionArguments",
 		          TransformDecideSlotCallProcess);
+		g.AddRule("DecideSlotWildcard <- '?' ColLabel? '[' '*' ']'", TransformDecideSlotWildcardProcess);
 		g.AddRule("DecideSlotChoiceExpr <- '?' ColLabel? '[' List(Expression) ']'", TransformDecideSlotChoiceProcess);
 		g.AddRule("DecideSlotSubqueryExpr <- '?' ColLabel? '(' SelectStatementInternal ')'",
 		          TransformDecideSlotSubqueryProcess);
@@ -913,6 +1088,7 @@ public:
 		g.PrependChoice("SingleExpression", "DecideSlotTypedExpr");
 		g.PrependChoice("SingleExpression", "DecideSlotSubqueryExpr");
 		g.PrependChoice("SingleExpression", "DecideSlotChoiceExpr");
+		g.PrependChoice("SingleExpression", "DecideSlotWildcard");
 		g.PrependChoice("SingleExpression", "DecideSlotCall");
 
 		// 5. Optional WHERE / AND predicates (single sequence rule, zero choice ambiguity)
@@ -1386,6 +1562,11 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				idx_t rb = FindMatchingBracket(toks, cur, "[", "]");
 				auto items = SplitTopLevelComma(toks, cur + 1, rb);
 				idx_t after_rb = NextSig(toks, rb + 1);
+				if (!in_from_table_pos && items.size() == 1 && items[0] == "*") {
+					out += string(SENTINEL_SLOT_WILDCARD) + "(" + EscapeSqlStringLiteral(slot_name) + ")";
+					i = rb + 1;
+					continue;
+				}
 				if (in_order_by && order_paren_depth == 0) {
 					string order_expr = out.substr(order_expr_start_out);
 					StringUtil::Trim(order_expr);

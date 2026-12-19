@@ -387,4 +387,116 @@ TEST_CASE("ParseDecideTemplate and Token Desugarer parity for all slot construct
 		CHECK(peg2.statement->ToString() == des2.statement->ToString());
 		AssertSlotsEqual(peg2.slots, des2.slots);
 	}
+
+	SECTION("Wildcard slots ?dim[*], ?metric[*], ?period[*], and ?[*]") {
+		const string tmpl = "SELECT ?period[*] AS period, ?dim[*] AS breakdown, "
+		                    "?agg[AVG, SUM, COUNT](?metric[*]) AS value, ?[*] AS extra "
+		                    "GROUP BY ALL ORDER BY value ?dir[DESC, ASC]";
+		auto peg = ParseDecideTemplate(*con.context, tmpl);
+		auto des = ParseDecideTemplateViaDesugarer(*con.context, tmpl);
+		REQUIRE(peg.statement);
+		REQUIRE(des.statement);
+		CHECK(peg.statement->ToString() == des.statement->ToString());
+		AssertSlotsEqual(peg.slots, des.slots);
+		REQUIRE(peg.slots.size() == 6);
+		CHECK(peg.slots[0].kind == DecideSlotKind::CHOICE_WILDCARD);
+		CHECK(peg.slots[0].slot_name == "period");
+		CHECK(peg.slots[1].kind == DecideSlotKind::CHOICE_WILDCARD);
+		CHECK(peg.slots[1].slot_name == "dim");
+		CHECK(peg.slots[2].kind == DecideSlotKind::CALL_CHOICE);
+		CHECK(peg.slots[2].slot_name == "agg");
+		CHECK(peg.slots[3].kind == DecideSlotKind::CHOICE_WILDCARD);
+		CHECK(peg.slots[3].slot_name == "metric");
+		CHECK(peg.slots[4].kind == DecideSlotKind::CHOICE_WILDCARD);
+		CHECK(peg.slots[4].slot_name.empty());
+		CHECK(peg.slots[5].kind == DecideSlotKind::ORDER_DIRECTION);
+	}
+}
+
+TEST_CASE("DECIDE CHOOSE, PARTS, COMBINE inline syntax and contextual keyword safety",
+          "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	SECTION("DECIDE CHOOSE with descriptions, without descriptions, WITH options, and inside CTE") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE 'Top carriers' "
+		                      "CHOOSE ("
+		                      "  products 'Product catalog': (FROM products SELECT ?dim[category] AS b, ?agg[AVG](unit_price) AS v),"
+		                      "  shipments: (FROM shipments SELECT carrier, delay_days WHERE? is_late = ?late:BOOL)"
+		                      ")");
+		CHECK(sql.find("anofox_decide_query") != string::npos);
+		CHECK((sql.find("templates := list_value(") != string::npos ||
+		       sql.find("\"templates\" := list_value(") != string::npos));
+		CHECK(sql.find("struct_pack(") != string::npos);
+		CHECK(sql.find("products") != string::npos);
+		CHECK(sql.find("Product catalog") != string::npos);
+		CHECK(sql.find("shipments") != string::npos);
+
+		auto sql_with_cte = ParseToSql(
+		    *con.context,
+		    "WITH r AS ("
+		    "  DECIDE SQL 'Monthly revenue' WITH (model = 'laya-multilingual') "
+		    "  CHOOSE (orders 'Order revenue': (SELECT ?agg[SUM, COUNT](amount) FROM orders))"
+		    ") SELECT * FROM r");
+		CHECK(sql_with_cte.find("WITH r AS") != string::npos);
+		CHECK(sql_with_cte.find("anofox_decide_sql") != string::npos);
+		CHECK(sql_with_cte.find("model := 'laya-multilingual'") != string::npos);
+		CHECK((sql_with_cte.find("templates := list_value(") != string::npos ||
+		       sql_with_cte.find("\"templates\" := list_value(") != string::npos));
+	}
+
+	SECTION("DECIDE PARTS with and without descriptions, ON clauses, and COMBINE with wildcards") {
+		auto sql_parts = ParseToSql(
+		    *con.context,
+		    "DECIDE 'Delivery delay for electronics' "
+		    "PARTS ("
+		    "  products 'Product catalog': (FROM products AS p SELECT p.product_id, p.category WHERE? p.category = ?cat:TEXT),"
+		    "  orders ON (orders.product_id = products.product_id): (FROM orders AS o SELECT o.order_id, o.product_id),"
+		    "  shipments 'Deliveries' ON (shipments.order_id = orders.order_id): (FROM shipments AS s SELECT s.order_id, s.delay_days)"
+		    ")");
+		CHECK(sql_parts.find("anofox_decide_query") != string::npos);
+		CHECK((sql_parts.find("parts := list_value(") != string::npos ||
+		       sql_parts.find("\"parts\" := list_value(") != string::npos));
+		CHECK(sql_parts.find("orders.product_id = products.product_id") != string::npos);
+		CHECK(sql_parts.find("combine :=") == string::npos);
+
+		auto sql_combine = ParseToSql(
+		    *con.context,
+		    "DECIDE SQL 'Top 3 categories by delay' WITH (local_only = true) "
+		    "PARTS ("
+		    "  products: (SELECT product_id, category FROM products),"
+		    "  shipments: (SELECT order_id, delay_days FROM shipments)"
+		    ") "
+		    "COMBINE ("
+		    "  SELECT ?dim[*] AS breakdown, ?agg[AVG, MAX](?metric[*]) AS value "
+		    "  GROUP BY ALL ORDER BY value ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER"
+		    ")");
+		CHECK(sql_combine.find("anofox_decide_sql") != string::npos);
+		CHECK(sql_combine.find("local_only := true") != string::npos);
+		CHECK((sql_combine.find("parts := list_value(") != string::npos ||
+		       sql_combine.find("\"parts\" := list_value(") != string::npos));
+		CHECK((sql_combine.find("combine :=") != string::npos ||
+		       sql_combine.find("\"combine\" :=") != string::npos));
+		CHECK(sql_combine.find("__anofox_slot_wildcard(''dim'')") != string::npos);
+		CHECK(sql_combine.find("__anofox_slot_wildcard(''metric'')") != string::npos);
+	}
+
+	SECTION("Contextual keyword safety: choose, parts, combine remain valid identifiers") {
+		auto sql1 = ParseToSql(*con.context,
+		                       "SELECT choose, parts, combine FROM choose JOIN parts ON choose.id = parts.id");
+		CHECK(sql1.find("choose") != string::npos);
+		CHECK(sql1.find("parts") != string::npos);
+		CHECK(sql1.find("combine") != string::npos);
+
+		REQUIRE_NO_FAIL(con.Query("CREATE TEMP TABLE choose (id INT, parts VARCHAR, combine INT)"));
+		REQUIRE_NO_FAIL(con.Query("INSERT INTO choose VALUES (1, 'p1', 42)"));
+		CHECK(GetScalarInt32(con.Query("SELECT combine FROM choose WHERE parts = 'p1'")) == 42);
+	}
 }
