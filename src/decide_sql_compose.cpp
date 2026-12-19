@@ -338,7 +338,7 @@ bool IsCategoricalNumericCol(const DecideSqlPartMeta &meta, const DecideSqlColum
 		return false;
 	}
 	if (col.is_pk || IsForeignKeyCol(meta, col.name) || IsIdLikeColumn(col.name)) {
-		return true;
+		return false;
 	}
 	static const std::unordered_set<string> kCatTokens = {
 	    "type", "code", "flag", "status", "category", "zone", "region", "country", "vendor", "location", "tier",
@@ -919,12 +919,23 @@ SelectedOuterColumns CollectSelectedOuterColumns(const vector<DecideSqlPartMeta>
 		}
 	}
 
-	// Fallback for string columns if no categorical strings/booleans/codes were found
+	// Fallback for string columns or integer ID/FK columns if no categorical dimensions were found
 	if (res.dim_candidates.empty()) {
 		for (idx_t idx : selected_indices) {
 			const auto &meta = parts_meta[idx];
 			for (const auto &col : meta.columns) {
 				if (col.category == "string") {
+					add_dim(meta.cte_name + "." + QuoteIdent(col.name));
+				}
+			}
+		}
+	}
+	if (res.dim_candidates.empty()) {
+		for (idx_t idx : selected_indices) {
+			const auto &meta = parts_meta[idx];
+			for (const auto &col : meta.columns) {
+				if (col.category == "numeric" && IsIntegerTypeName(col.type_name) &&
+				    (col.is_pk || IsForeignKeyCol(meta, col.name) || IsIdLikeColumn(col.name))) {
 					add_dim(meta.cte_name + "." + QuoteIdent(col.name));
 				}
 			}

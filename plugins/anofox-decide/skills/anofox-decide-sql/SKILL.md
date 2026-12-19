@@ -91,6 +91,9 @@ LIMIT? ?top_n:NUMBER;
 | `WHERE? <expr>` / `AND? <expr>` | Optional filter predicates (pruned when `false`) |
 | `ORDER BY <expr> ?dir[DESC, ASC]` | Sort direction choice |
 | `LIMIT? <n \| ?slot:NUMBER>` | Optional limit clause (pruned when `false`) |
+| `CHOOSE (name 'desc': (...), ...)` | 1-of-N routing across complete templates (use when reports have incompatible shapes) |
+| `PARTS (name 'desc' [ON (...)]: (...), ...)` | Composable SQL-first parts with automatic FK/Steiner bridging and N:1 rooting (use `ON (...)` for views/parquet without FKs) |
+| `COMBINE (SELECT ?dim[*], ?metric[*], ?period[*])` | Optional outer `SELECT` over selected `PARTS`, expanding wildcards to selected parts only |
 
 ## Portable SQL functions (`decide_sql`, `decide_query`, `decide_sql_template`)
 
@@ -129,7 +132,7 @@ FROM decide_query(
 
 ### Named parameters (`decide_sql` and `decide_query`)
 
-`question` (required `VARCHAR`), `template` (`VARCHAR`, default `NULL`), `model` (`VARCHAR`, default `NULL` → `anofox_decide_model`), `local_only` (`BOOLEAN`, default `false`), `catalog` (`VARCHAR`, default `NULL`), `schema` (`VARCHAR`, default `NULL`), `tables` (`VARCHAR[]`, default `NULL`), `min_confidence` (`DOUBLE`, default `0.65`), `sample_values` (`BOOLEAN`, default `false`), `sample_limit` (`BIGINT`, default `25`), `reference_date` (`DATE`, default `NULL` → `current_date`), `verify` (`BOOLEAN`, default `true`).
+`question` (required `VARCHAR`), `template` (`VARCHAR`, default `NULL`), `templates` (`MAP(VARCHAR, VARCHAR)` or `STRUCT(name, [description,] sql)[]`), `parts` (`MAP(VARCHAR, VARCHAR)` or `STRUCT(name, [description,] [on,] sql)[]`), `combine` (`VARCHAR`, requires `parts`), `part_threshold` (`DOUBLE`, default `0.55`), `model` (`VARCHAR`, default `NULL` → `anofox_decide_model`), `local_only` (`BOOLEAN`, default `false`), `catalog` (`VARCHAR`, default `NULL`), `schema` (`VARCHAR`, default `NULL`), `tables` (`VARCHAR[]`, default `NULL`), `min_confidence` (`DOUBLE`, default `0.65`), `sample_values` (`BOOLEAN`, default `true` in `decide_sql`/`decide_query`, `false` in `decide_sql_template`), `sample_limit` (`BIGINT`, default `25`), `reference_date` (`DATE`, default `NULL` → `current_date`), `verify` (`BOOLEAN`, default `true`).
 
 ### `decide_sql` output columns (1 row)
 

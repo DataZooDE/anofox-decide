@@ -1,0 +1,182 @@
+# name: test/sql/decide_sql_compose.test
+# description: Offline tests for CHOOSE / PARTS / COMBINE inline syntax, validation, and stub composition
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE customers (
+    customer_id INTEGER PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country VARCHAR NOT NULL
+);
+
+statement ok
+CREATE TABLE products (
+    product_id INTEGER PRIMARY KEY,
+    product_name VARCHAR NOT NULL,
+    category VARCHAR NOT NULL,
+    unit_price DOUBLE NOT NULL
+);
+
+statement ok
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer_id INTEGER REFERENCES customers(customer_id),
+    product_id INTEGER REFERENCES products(product_id),
+    order_date DATE NOT NULL,
+    quantity INTEGER NOT NULL,
+    amount DOUBLE NOT NULL
+);
+
+statement ok
+CREATE TABLE shipments (
+    shipment_id INTEGER PRIMARY KEY,
+    order_id INTEGER REFERENCES orders(order_id),
+    carrier VARCHAR NOT NULL,
+    shipped_at DATE NOT NULL,
+    delay_days DOUBLE NOT NULL,
+    is_late BOOLEAN NOT NULL
+);
+
+statement ok
+INSERT INTO customers VALUES (1, 'Acme Corp', 'Germany'), (2, 'Beta GmbH', 'Austria');
+
+statement ok
+INSERT INTO products VALUES (10, 'Laptop Pro', 'Electronics', 1200.0), (11, 'Office Chair', 'Furniture', 300.0);
+
+statement ok
+INSERT INTO orders VALUES (100, 1, 10, DATE '2025-01-15', 2, 2400.0), (101, 2, 11, DATE '2025-02-10', 3, 900.0);
+
+statement ok
+INSERT INTO shipments VALUES (1000, 100, 'DHL', DATE '2025-01-18', 2.0, false), (1001, 101, 'UPS', DATE '2025-02-15', 5.0, true);
+
+# Validation: mutual exclusivity & combine without parts & invalid identifier & threshold bounds
+statement error
+SELECT * FROM decide_sql('q', 'FROM products SELECT *', templates := MAP {'p': 'FROM products SELECT *'}, model := 'stub', verify := false);
+----
+mutually exclusive
+
+statement error
+SELECT * FROM decide_sql('q', templates := MAP {'p': 'FROM products SELECT *'}, parts := MAP {'o': 'FROM orders SELECT *'}, model := 'stub', verify := false);
+----
+mutually exclusive
+
+statement error
+SELECT * FROM decide_sql('q', combine := 'SELECT ?dim[*] GROUP BY ALL', model := 'stub', verify := false);
+----
+combine requires parts
+
+statement error
+SELECT * FROM decide_sql('q', parts := MAP {'bad-id': 'FROM products SELECT *'}, model := 'stub', verify := false);
+----
+must be a non-empty SQL identifier
+
+statement error
+SELECT * FROM decide_sql('q', parts := [{'name': 'p', 'sql': 'FROM products SELECT *'}], part_threshold := 1.5, model := 'stub', verify := false);
+----
+strictly between 0.0 and 1.0
+
+# Security: DML / multi-statement rejection in templates and parts
+query II
+SELECT status, bind_ok
+FROM decide_sql(
+    'Drop table',
+    templates := MAP {'bad': 'DROP TABLE products'},
+    model := 'stub',
+    verify := false
+);
+----
+bind_error	false
+
+query II
+SELECT status, bind_ok
+FROM decide_sql(
+    'Drop table',
+    parts := [{'name': 'bad', 'sql': 'DELETE FROM products'}],
+    model := 'stub',
+    verify := false
+);
+----
+bind_error	false
+
+# Single-template CHOOSE via MAP(VARCHAR, VARCHAR) works offline with stub
+query III
+SELECT status, bind_ok, slots['__template__']
+FROM decide_sql(
+    'Average unit price by category',
+    templates := MAP {'products': 'FROM products SELECT ?dim[category, product_name] AS breakdown, ?agg[AVG, MAX](unit_price) AS val GROUP BY ALL'},
+    model := 'stub',
+    verify := false
+);
+----
+ok	true	products
+
+# Multi-part PARTS via LIST(STRUCT) with stub (stub gives p=0.5 for binary, so part_threshold := 0.45 selects all 3 and bridges cleanly)
+query III
+SELECT status, bind_ok, slots['__parts__']
+FROM decide_sql(
+    'Average delay by category',
+    parts := [
+        {'name': 'products', 'description': 'Product catalog', 'sql': 'FROM products p SELECT p.product_id, p.category, p.unit_price'},
+        {'name': 'orders', 'description': 'Orders', 'sql': 'FROM orders o SELECT o.order_id, o.product_id, o.amount'},
+        {'name': 'shipments', 'description': 'Shipments', 'sql': 'FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.delay_days'}
+    ],
+    combine := 'SELECT ?dim[*] AS breakdown, ?agg[AVG, COUNT](?metric[*]) AS val GROUP BY ALL',
+    part_threshold := 0.45,
+    model := 'stub',
+    verify := false
+);
+----
+ok	true	products,orders,shipments
+
+# DuckDB 2.0 PEG dialect syntax: DECIDE SQL ... CHOOSE (...) and PARTS (...) COMBINE (...)
+statement ok
+SET current_dialect = 'decide';
+
+query III
+SELECT status, bind_ok, slots['__template__']
+FROM (
+    DECIDE SQL 'Average unit price by category' WITH (model = 'stub', verify = false)
+    CHOOSE (
+        products 'Product catalog': (
+            FROM products
+            SELECT ?dim[category, product_name] AS breakdown,
+                   ?agg[AVG, MAX](unit_price) AS val
+            GROUP BY ALL
+        )
+    )
+);
+----
+ok	true	products
+
+query III
+SELECT status, bind_ok, slots['__parts__']
+FROM (
+    DECIDE SQL 'Average delay by category' WITH (model = 'stub', part_threshold = 0.45, verify = false)
+    PARTS (
+        products 'Product catalog': (FROM products p SELECT p.product_id, p.category, p.unit_price),
+        orders 'Orders': (FROM orders o SELECT o.order_id, o.product_id, o.amount),
+        shipments 'Shipments': (FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.delay_days)
+    )
+    COMBINE (
+        SELECT ?dim[*] AS breakdown, ?agg[AVG, COUNT](?metric[*]) AS val GROUP BY ALL
+    )
+);
+----
+ok	true	products,orders,shipments
+
+# Contextual keyword safety: tables named choose, parts, combine still work in decide dialect
+statement ok
+CREATE TABLE choose (parts INTEGER, combine VARCHAR);
+
+statement ok
+INSERT INTO choose VALUES (42, 'ok');
+
+query II
+SELECT parts, combine FROM choose;
+----
+42	ok

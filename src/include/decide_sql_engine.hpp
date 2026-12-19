@@ -1,6 +1,7 @@
 #pragma once
 
 #include "decide_sql_catalog.hpp"
+#include "decide_sql_compose.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -26,6 +27,10 @@ struct DecideSqlOptions {
 	double min_confidence = 0.65;
 	string reference_date_iso;
 	bool verify = true;
+	vector<DecideSqlNamedTemplate> templates;
+	vector<DecideSqlTemplatePart> parts;
+	std::optional<string> combine_sql;
+	double part_threshold = 0.55;
 };
 
 //! Output of ExecuteDecideSql (also surfaced as the row schema of anofox_decide_sql).

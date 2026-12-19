@@ -737,3 +737,327 @@ TEST_CASE("ExecuteDecideSql rewrites synthesized COUNT to COUNT(*), deduplicates
 		REQUIRE(res.sql.find("is_late") == std::string::npos);
 	}
 }
+
+TEST_CASE("decide_sql CHOOSE and PARTS validation and mock HTTP execution", "[anofox_decide][decide_sql]") {
+	DecideSqlFixture fx;
+	fx.Exec(R"(
+		CREATE TABLE customers (
+			customer_id INTEGER PRIMARY KEY,
+			company_name VARCHAR NOT NULL,
+			country VARCHAR NOT NULL
+		);
+		CREATE TABLE products (
+			product_id INTEGER PRIMARY KEY,
+			product_name VARCHAR NOT NULL,
+			category VARCHAR NOT NULL,
+			unit_price DOUBLE NOT NULL
+		);
+		CREATE TABLE orders (
+			order_id INTEGER PRIMARY KEY,
+			customer_id INTEGER REFERENCES customers(customer_id),
+			product_id INTEGER REFERENCES products(product_id),
+			order_date DATE NOT NULL,
+			quantity INTEGER NOT NULL,
+			amount DOUBLE NOT NULL
+		);
+		CREATE TABLE shipments (
+			shipment_id INTEGER PRIMARY KEY,
+			order_id INTEGER REFERENCES orders(order_id),
+			carrier VARCHAR NOT NULL,
+			shipped_at DATE NOT NULL,
+			delay_days DOUBLE NOT NULL,
+			is_late BOOLEAN NOT NULL
+		);
+		INSERT INTO customers VALUES
+			(1, 'Acme Corp', 'Germany'),
+			(2, 'Beta GmbH', 'Austria');
+		INSERT INTO products VALUES
+			(10, 'Laptop Pro', 'Electronics', 1200.0),
+			(11, 'Office Chair', 'Furniture', 300.0);
+		INSERT INTO orders VALUES
+			(100, 1, 10, DATE '2025-01-15', 2, 2400.0),
+			(101, 2, 11, DATE '2025-02-10', 3, 900.0),
+			(102, 1, 10, DATE '2025-03-05', 1, 1200.0);
+		INSERT INTO shipments VALUES
+			(1000, 100, 'DHL', DATE '2025-01-18', 2.0, false),
+			(1001, 101, 'UPS', DATE '2025-02-15', 5.0, true),
+			(1002, 102, 'DHL', DATE '2025-03-08', 4.0, true);
+	)");
+
+	// 1. Parameter validation errors (mutual exclusivity, combine without parts, bad names, threshold)
+	{
+		auto r1 = fx.con.Query(
+		    "SELECT * FROM decide_sql('q', 'FROM products SELECT *', templates := MAP {'p': 'FROM products SELECT *'}, model := 'stub', verify := false)");
+		REQUIRE(r1->HasError());
+
+		auto r2 = fx.con.Query(
+		    "SELECT * FROM decide_sql('q', templates := MAP {'p': 'FROM products SELECT *'}, parts := MAP {'o': 'FROM orders SELECT *'}, model := 'stub', verify := false)");
+		REQUIRE(r2->HasError());
+
+		auto r3 = fx.con.Query(
+		    "SELECT * FROM decide_sql('q', combine := 'SELECT ?dim[*] GROUP BY ALL', model := 'stub', verify := false)");
+		REQUIRE(r3->HasError());
+
+		auto r4 = fx.con.Query(
+		    "SELECT * FROM decide_sql('q', parts := MAP {'bad-name': 'FROM products SELECT *'}, model := 'stub', verify := false)");
+		REQUIRE(r4->HasError());
+
+		auto r5 = fx.con.Query(
+		    "SELECT * FROM decide_sql('q', parts := [{'name': 'p', 'sql': 'FROM products SELECT *'}], part_threshold := 1.0, model := 'stub', verify := false)");
+		REQUIRE(r5->HasError());
+	}
+
+	// 2. Mock HTTP server for CHOOSE, near-tie clarification, and PARTS/COMBINE (SystemOne JSON shape)
+	DecideSqlLoopback srv([](const std::string &body) -> std::string {
+		auto *doc = duckdb_yyjson::yyjson_read(body.c_str(), body.size(), 0);
+		auto *root = duckdb_yyjson::yyjson_doc_get_root(doc);
+		auto *qs = duckdb_yyjson::yyjson_obj_get(root, "questions");
+		const std::string &txt = body;
+
+		auto *resp_doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+		auto *resp_root = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+		duckdb_yyjson::yyjson_mut_doc_set_root(resp_doc, resp_root);
+		auto *ans_obj = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+
+		duckdb_yyjson::yyjson_obj_iter qiter;
+		duckdb_yyjson::yyjson_obj_iter_init(qs, &qiter);
+		duckdb_yyjson::yyjson_val *qk = nullptr;
+		while ((qk = duckdb_yyjson::yyjson_obj_iter_next(&qiter)) != nullptr) {
+			auto *q = duckdb_yyjson::yyjson_obj_iter_get_val(qk);
+			const char *qid_c = duckdb_yyjson::yyjson_get_str(qk);
+			const char *kind_c = duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_obj_get(q, "type"));
+			std::string qid = qid_c ? qid_c : "";
+			std::string kind = kind_c ? kind_c : "";
+
+			auto *ao = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+			if (kind == "noul" || kind == "binary") {
+				double p = 0.05;
+				if (qid == "part_products") {
+					p = (txt.find("electronics") != std::string::npos || txt.find("Electronics") != std::string::npos ||
+					     txt.find("category") != std::string::npos || txt.find("unit price") != std::string::npos)
+					        ? 0.94
+					        : 0.05;
+				} else if (qid == "part_shipments") {
+					p = (txt.find("delay") != std::string::npos || txt.find("carrier") != std::string::npos) ? 0.96 : 0.04;
+				} else if (qid == "part_orders") {
+					p = (txt.find("revenue") != std::string::npos) ? 0.93 : 0.15;
+				} else if (qid == "part_customers") {
+					p = (txt.find("customer") != std::string::npos) ? 0.92 : 0.04;
+				} else if (qid.find("opt_where") != std::string::npos || qid.find("opt_and") != std::string::npos) {
+					const char *inst_c = duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_obj_get(q, "question"));
+					std::string inst = inst_c ? inst_c : "";
+					if (inst.find("category") != std::string::npos && txt.find("Electronics") != std::string::npos) {
+						p = 0.95;
+					} else if (inst.find("shipped_at") != std::string::npos && txt.find("Q1 2025") != std::string::npos) {
+						p = 0.93;
+					} else if (inst.find("order_date") != std::string::npos && txt.find("2025") != std::string::npos &&
+					           txt.find("delay") == std::string::npos) {
+						p = 0.91;
+					}
+				} else if (qid.find("opt_limit") != std::string::npos) {
+					p = (txt.find("Top ") != std::string::npos) ? 0.94 : 0.05;
+				} else if (qid == "verify_sql") {
+					p = 0.96;
+				}
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "type", "noul");
+				duckdb_yyjson::yyjson_mut_obj_add_real(resp_doc, ao, "noul", p);
+			} else {
+				auto *opts = duckdb_yyjson::yyjson_obj_get(q, "criteria");
+				std::vector<std::string> all_opts;
+				if (duckdb_yyjson::yyjson_is_arr(opts)) {
+					size_t idx = 0, max = 0;
+					duckdb_yyjson::yyjson_val *ok = nullptr;
+					yyjson_arr_foreach(opts, idx, max, ok) {
+						const char *s = duckdb_yyjson::yyjson_get_str(ok);
+						if (s) {
+							all_opts.emplace_back(s);
+						}
+					}
+				} else if (duckdb_yyjson::yyjson_is_obj(opts)) {
+					duckdb_yyjson::yyjson_obj_iter oiter;
+					duckdb_yyjson::yyjson_obj_iter_init(opts, &oiter);
+					duckdb_yyjson::yyjson_val *ok = nullptr;
+					while ((ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) != nullptr) {
+						const char *s = duckdb_yyjson::yyjson_get_str(ok);
+						if (s) {
+							all_opts.emplace_back(s);
+						}
+					}
+				}
+				std::vector<double> scores(all_opts.size(), 0.05);
+				for (size_t k = 0; k < all_opts.size(); k++) {
+					const std::string &o = all_opts[k];
+					if (qid == "template_choose") {
+						if (txt.find("ambiguous") != std::string::npos) {
+							scores[k] = (k == 0) ? 0.51 : ((k == 1) ? 0.49 : 0.01);
+						} else if (o.find("shipments") != std::string::npos && txt.find("carrier") != std::string::npos) {
+							scores[k] = 0.95;
+						} else if (o.find("products") != std::string::npos && txt.find("unit price") != std::string::npos) {
+							scores[k] = 0.95;
+						}
+					} else if (qid == "primary_part") {
+						if (o.find("shipments") != std::string::npos && txt.find("delay") != std::string::npos) {
+							scores[k] = 0.92;
+						} else if (o.find("orders") != std::string::npos && txt.find("revenue") != std::string::npos) {
+							scores[k] = 0.92;
+						} else if (o.find("products") != std::string::npos && txt.find("unit price") != std::string::npos) {
+							scores[k] = 0.92;
+						}
+					} else if (o.find("AVG") != std::string::npos && txt.find("Average") != std::string::npos) {
+						scores[k] = 0.94;
+					} else if (o.find("SUM") != std::string::npos && txt.find("Total") != std::string::npos) {
+						scores[k] = 0.94;
+					} else if (o.find("delay_days") != std::string::npos && txt.find("delay") != std::string::npos) {
+						scores[k] = 0.93;
+					} else if (o.find("category") != std::string::npos && txt.find("category") != std::string::npos) {
+						scores[k] = 0.93;
+					} else if (o.find("carrier") != std::string::npos && txt.find("carrier") != std::string::npos) {
+						scores[k] = 0.93;
+					} else if (o.find("NONE") != std::string::npos && txt.find("by ") == std::string::npos) {
+						scores[k] = 0.90;
+					} else if (o == "DESC" && txt.find("Top ") != std::string::npos) {
+						scores[k] = 0.92;
+					}
+				}
+				double sum = 0.0;
+				for (double s : scores) {
+					sum += s;
+				}
+				size_t best = 0;
+				auto *dist = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+				for (size_t k = 0; k < all_opts.size(); k++) {
+					scores[k] /= sum;
+					if (scores[k] > scores[best]) {
+						best = k;
+					}
+					duckdb_yyjson::yyjson_mut_obj_add(dist, duckdb_yyjson::yyjson_mut_strcpy(resp_doc, all_opts[k].c_str()),
+					                                  duckdb_yyjson::yyjson_mut_real(resp_doc, scores[k]));
+				}
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "type", "choice");
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "choice",
+				                                         all_opts.empty() ? "" : all_opts[best].c_str());
+				duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, ao, "probabilities", dist);
+			}
+			duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, ans_obj, qid_c ? qid_c : "", ao);
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, resp_root, "answers", ans_obj);
+		char *raw = duckdb_yyjson::yyjson_mut_write(resp_doc, 0, nullptr);
+		std::string out = raw ? raw : "{}";
+		if (raw) {
+			free(raw);
+		}
+		duckdb_yyjson::yyjson_mut_doc_free(resp_doc);
+		duckdb_yyjson::yyjson_doc_free(doc);
+		return out;
+	});
+	fx.RegisterMockRemote("mock_cmp", srv);
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
+
+	// 2a. CHOOSE via MAP(VARCHAR, VARCHAR) + decide_query execution
+	{
+		auto q = fx.con.Query(R"(
+			SELECT * FROM decide_query(
+				'Top 1 carrier by Average delay',
+				templates := MAP {
+					'products': 'FROM products SELECT ?dim[category, product_name] AS breakdown, ?agg[AVG, MAX](unit_price) AS val GROUP BY ALL',
+					'shipments': 'FROM shipments SELECT ?dim[carrier] AS breakdown, ?agg[AVG, SUM](delay_days) AS val GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER'
+				},
+				model := 'mock_cmp',
+				verify := false
+			)
+		)");
+		INFO("Error: " << q->GetError());
+		REQUIRE_FALSE(q->HasError());
+		auto chunk = q->Fetch();
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		REQUIRE(chunk->GetValue(0, 0).ToString() == "UPS");
+		REQUIRE(DoubleValue::Get(chunk->GetValue(1, 0)) == Approx(5.0));
+	}
+
+	// 2b. CHOOSE near-tie -> needs_clarification
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "Show ambiguous metric";
+		opts.model = "mock_cmp";
+		opts.verify = false;
+		opts.templates = {
+		    {"alpha", "Alpha metrics", "FROM products SELECT count(*) AS c"},
+		    {"beta", "Beta metrics", "FROM shipments SELECT count(*) AS c"},
+		};
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		REQUIRE(res.status == "needs_clarification");
+		REQUIRE(res.has_clarification);
+		REQUIRE(res.decisions_json.find("\"routing\"") != std::string::npos);
+	}
+
+	// 2c. PARTS auto-bridged [products, shipments] via orders + COMBINE wildcard expansion
+	{
+		auto q = fx.con.Query(R"(
+			SELECT sql, status, bind_ok, slots['__parts__'] AS parts, slots['__bridge_parts__'] AS bridge, decisions
+			FROM decide_sql(
+				'Average delay for Electronics in Q1 2025',
+				parts := [
+					{'name': 'products', 'description': 'Product catalog and categories', 'sql': 'FROM products p SELECT p.product_id, p.product_name, p.category, p.unit_price WHERE? p.category = ?cat:TEXT'},
+					{'name': 'orders', 'description': 'Customer orders', 'sql': 'FROM orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.amount WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE'},
+					{'name': 'shipments', 'description': 'Deliveries and transit delay days', 'sql': 'FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE'}
+				],
+				combine := 'SELECT ?dim[*] AS breakdown, ?agg[AVG, SUM, COUNT](?metric[*]) AS value GROUP BY ALL',
+				model := 'mock_cmp',
+				verify := true
+			)
+		)");
+		INFO("Error: " << q->GetError());
+		REQUIRE_FALSE(q->HasError());
+		auto chunk = q->Fetch();
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		REQUIRE(chunk->GetValue(1, 0).ToString() == "ok");
+		REQUIRE(BooleanValue::Get(chunk->GetValue(2, 0)));
+		const string gen_sql = chunk->GetValue(0, 0).ToString();
+		const string parts_slot = chunk->GetValue(3, 0).ToString();
+		const string bridge_slot = chunk->GetValue(4, 0).ToString();
+		const string dec_json = chunk->GetValue(5, 0).ToString();
+		INFO("Generated SQL: " << gen_sql);
+		REQUIRE(parts_slot.find("products") != std::string::npos);
+		REQUIRE(parts_slot.find("shipments") != std::string::npos);
+		REQUIRE(bridge_slot == "orders");
+		REQUIRE(dec_json.find("\"parts\"") != std::string::npos);
+		REQUIRE(dec_json.find("\"bridge\"") != std::string::npos);
+
+		// Execute the generated SQL and verify Electronics row returns AVG(delay_days) = (2.0 + 4.0)/2 = 3.0
+		auto exec_res = fx.con.Query(gen_sql);
+		INFO("Exec Error: " << exec_res->GetError());
+		REQUIRE_FALSE(exec_res->HasError());
+		bool found_elec = false;
+		while (auto exec_chunk = exec_res->Fetch()) {
+			if (exec_chunk->size() == 0) {
+				break;
+			}
+			for (idx_t r = 0; r < exec_chunk->size(); r++) {
+				if (exec_chunk->GetValue(0, r).ToString() == "Electronics") {
+					REQUIRE(DoubleValue::Get(exec_chunk->GetValue(1, r)) == Approx(3.0));
+					found_elec = true;
+				}
+			}
+		}
+		REQUIRE(found_elec);
+	}
+
+	// 2d. Disconnected parts (no FK, no ON) -> needs_clarification (never CROSS JOIN)
+	{
+		fx.Exec("CREATE TABLE standalone_notes (note_id INTEGER PRIMARY KEY, note_text VARCHAR);");
+		DecideSqlOptions opts;
+		opts.prompt = "Average delay by note_text";
+		opts.model = "mock_cmp";
+		opts.part_threshold = 0.01; // force both parts selected
+		opts.parts = {
+		    {"shipments", "Deliveries and delay", "", "FROM shipments SELECT shipment_id, carrier, delay_days"},
+		    {"notes", "Standalone notes", "", "FROM standalone_notes SELECT note_id, note_text"},
+		};
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		REQUIRE(res.status == "needs_clarification");
+		REQUIRE(res.has_clarification);
+		REQUIRE(res.clarification.find("CROSS JOIN") != std::string::npos);
+	}
+}

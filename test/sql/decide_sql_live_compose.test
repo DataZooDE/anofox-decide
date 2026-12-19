@@ -1,0 +1,212 @@
+# name: test/sql/decide_sql_live_compose.test
+# description: LIVE E2E tests for CHOOSE, PARTS, and COMBINE across local laya-multilingual
+#              and hosted Liquid AI d1.2 on a 4-table e-commerce schema with FKs.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+SET current_dialect = 'decide';
+
+statement ok
+CREATE TABLE customers (
+    customer_id INTEGER PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country VARCHAR NOT NULL,
+    segment VARCHAR NOT NULL
+);
+
+statement ok
+CREATE TABLE products (
+    product_id INTEGER PRIMARY KEY,
+    product_name VARCHAR NOT NULL,
+    category VARCHAR NOT NULL,
+    unit_price DOUBLE NOT NULL
+);
+
+statement ok
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer_id INTEGER REFERENCES customers(customer_id),
+    product_id INTEGER REFERENCES products(product_id),
+    order_date DATE NOT NULL,
+    quantity INTEGER NOT NULL,
+    amount DOUBLE NOT NULL
+);
+
+statement ok
+CREATE TABLE shipments (
+    shipment_id INTEGER PRIMARY KEY,
+    order_id INTEGER REFERENCES orders(order_id),
+    carrier VARCHAR NOT NULL,
+    shipped_at DATE NOT NULL,
+    delay_days DOUBLE NOT NULL,
+    is_late BOOLEAN NOT NULL
+);
+
+statement ok
+INSERT INTO customers VALUES
+    (1, 'Acme Corp',    'Germany', 'Enterprise'),
+    (2, 'Beta GmbH',    'Austria', 'SMB'),
+    (3, 'Nordic AB',    'Sweden',  'Enterprise');
+
+statement ok
+INSERT INTO products VALUES
+    (10, 'Laptop Pro',    'Electronics', 1200.0),
+    (11, '4K Monitor',    'Electronics',  600.0),
+    (12, 'Office Chair',  'Furniture',    300.0);
+
+statement ok
+INSERT INTO orders VALUES
+    (100, 1, 10, DATE '2025-01-15', 2, 2400.0),
+    (101, 2, 12, DATE '2025-02-10', 3,  900.0),
+    (102, 1, 11, DATE '2025-03-05', 1,  600.0),
+    (103, 3, 10, DATE '2025-04-12', 1, 1200.0);
+
+statement ok
+INSERT INTO shipments VALUES
+    (1000, 100, 'DHL', DATE '2025-01-18', 2.0, false),
+    (1001, 101, 'UPS', DATE '2025-02-15', 5.0, true),
+    (1002, 102, 'DHL', DATE '2025-03-08', 4.0, true),
+    (1003, 103, 'DHL', DATE '2025-04-15', 1.0, false);
+
+# 1. CHOOSE routing with local laya-multilingual
+query II
+SELECT breakdown, round(val, 2)
+FROM (
+    DECIDE 'Top 2 carriers by average delivery delay' WITH (model = 'laya-multilingual', local_only = true)
+    CHOOSE (
+        products 'Product catalog, prices, categories': (
+            FROM products
+            SELECT ?dim[category, product_name] AS breakdown,
+                   ?agg[AVG, MAX, COUNT](?metric[unit_price]) AS val
+            GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER
+        ),
+        orders 'Customer orders, order dates, quantities, revenue': (
+            FROM orders
+            SELECT ?dim[order_date] AS breakdown,
+                   ?agg[SUM, AVG, COUNT](?metric[amount, quantity]) AS val
+            WHERE? order_date BETWEEN ?from:DATE AND ?to:DATE
+            GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER
+        ),
+        shipments 'Deliveries, carriers, transit delay days, late shipments': (
+            FROM shipments
+            SELECT ?dim[carrier] AS breakdown,
+                   ?agg[AVG, SUM, COUNT](?metric[delay_days]) AS val
+            GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER
+        )
+    )
+);
+----
+UPS	5.0
+DHL	2.33
+
+# 2. PARTS auto-bridged [products, shipments] via orders (laya-multilingual)
+query III
+SELECT status, bind_ok, slots['__bridge_parts__']
+FROM (
+    DECIDE SQL 'Average delivery delay for Electronics products in Q1 2025'
+    WITH (model = 'laya-multilingual', local_only = true)
+    PARTS (
+        customers 'Customer accounts, company names, countries, segments': (
+            FROM customers c SELECT c.customer_id, c.company_name, c.country, c.segment
+            WHERE? c.country = ?country:TEXT
+        ),
+        products 'Product catalog, names, categories, unit prices': (
+            FROM products p SELECT p.product_id, p.product_name, p.category, p.unit_price
+            WHERE? p.category = ?category:TEXT
+        ),
+        orders 'Customer orders, order dates, quantities, revenue': (
+            FROM orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.quantity, o.amount
+            WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+        ),
+        shipments 'Deliveries, carriers, ship dates, transit delay days, late flag': (
+            FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days, s.is_late
+            WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE
+              AND? s.is_late = ?is_late:BOOL
+        )
+    )
+);
+----
+ok	true	orders
+
+# 3. PARTS + COMBINE executed via Liquid d1.2 (verify := true)
+query II
+SELECT breakdown, round(metric_value, 2)
+FROM (
+    DECIDE 'Top 2 product categories by average delivery delay'
+    WITH (model = 'd1.2', verify = true)
+    PARTS (
+        customers 'Customer accounts, company names, countries, segments': (
+            FROM customers c SELECT c.customer_id, c.company_name, c.country, c.segment
+        ),
+        products 'Product catalog, names, categories, unit prices': (
+            FROM products p SELECT p.product_id, p.product_name, p.category, p.unit_price
+        ),
+        orders 'Customer orders, order dates, quantities, revenue': (
+            FROM orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.quantity, o.amount
+        ),
+        shipments 'Deliveries, carriers, ship dates, transit delay days, late flag': (
+            FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days, s.is_late
+        )
+    )
+    COMBINE (
+        SELECT ?dim[*] AS breakdown,
+               ?agg[AVG, SUM, COUNT](?metric[*]) AS metric_value
+        GROUP BY ALL
+        ORDER BY metric_value ?dir[DESC, ASC]
+        LIMIT? ?top_n:NUMBER
+    )
+);
+----
+Furniture	5.0
+Electronics	2.33
+
+# 4. Off-domain safety rejection (both laya-multilingual and d1.2)
+query I
+SELECT status IN ('needs_clarification', 'low_confidence', 'fallback_recommended')
+FROM (
+    DECIDE SQL 'Show employee vacation balances'
+    WITH (model = 'laya-multilingual', local_only = true)
+    PARTS (
+        products 'Product catalog, names, categories, unit prices': (
+            FROM products p SELECT p.product_id, p.product_name, p.category, p.unit_price
+        ),
+        shipments 'Deliveries, carriers, transit delay days': (
+            FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.delay_days
+        )
+    )
+);
+----
+true
+
+query I
+SELECT status IN ('needs_clarification', 'low_confidence', 'fallback_recommended')
+FROM (
+    DECIDE SQL 'Show employee vacation balances'
+    WITH (model = 'd1.2', verify = true)
+    PARTS (
+        products 'Product catalog, names, categories, unit prices': (
+            FROM products p SELECT p.product_id, p.product_name, p.category, p.unit_price
+        ),
+        shipments 'Deliveries, carriers, transit delay days': (
+            FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.delay_days
+        )
+    )
+);
+----
+true

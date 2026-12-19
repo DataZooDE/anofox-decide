@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -15,13 +16,223 @@
 #include "duckdb_compat.hpp"
 #include "telemetry.hpp"
 
+#include <cmath>
+
 namespace duckdb {
 namespace anofox {
 
 namespace {
 
+constexpr idx_t MAX_CHOOSE_TEMPLATES = 32;
+constexpr idx_t MAX_COMPOSE_PARTS = 16;
+
+bool IsBlankString(const string &s) {
+	string copy = s;
+	StringUtil::Trim(copy);
+	return copy.empty();
+}
+
+template <class ID>
+auto KeyToStrImpl(const ID &id, int) -> decltype(id.GetIdentifierName()) {
+	return id.GetIdentifierName();
+}
+inline const string &KeyToStrImpl(const string &id, long) {
+	return id;
+}
+
+bool IsValidComposeIdentifier(const string &name) {
+	if (name.empty()) {
+		return false;
+	}
+	auto is_alpha_or_us = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+	auto is_alnum_or_us = [&](unsigned char c) { return is_alpha_or_us(c) || (c >= '0' && c <= '9'); };
+	if (!is_alpha_or_us(static_cast<unsigned char>(name[0]))) {
+		return false;
+	}
+	for (size_t i = 1; i < name.size(); ++i) {
+		if (!is_alnum_or_us(static_cast<unsigned char>(name[i]))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void ParseNamedTemplatesValue(const Value &val, const char *func_name, vector<DecideSqlNamedTemplate> &out) {
+	out.clear();
+	unordered_set<string> seen_names;
+	if (val.type().id() == LogicalTypeId::MAP) {
+		for (const auto &entry : MapValue::GetChildren(val)) {
+			const auto &kv = StructValue::GetChildren(entry);
+			if (kv.size() != 2 || kv[0].IsNull() || kv[1].IsNull()) {
+				throw InvalidInputException("%s: templates MAP entries must have non-NULL VARCHAR key and SQL value",
+				                            func_name);
+			}
+			DecideSqlNamedTemplate t;
+			t.name = kv[0].ToString();
+			t.sql = kv[1].ToString();
+			if (!IsValidComposeIdentifier(t.name)) {
+				throw InvalidInputException(
+				    "%s: template name '%s' must be a non-empty SQL identifier ([A-Za-z_][A-Za-z0-9_]*)", func_name,
+				    t.name);
+			}
+			if (!seen_names.insert(StringUtil::Lower(t.name)).second) {
+				throw InvalidInputException("%s: duplicate template name '%s'", func_name, t.name);
+			}
+			if (IsBlankString(t.sql)) {
+				throw InvalidInputException("%s: template '%s' has empty SQL", func_name, t.name);
+			}
+			out.push_back(std::move(t));
+		}
+	} else if (val.type().id() == LogicalTypeId::LIST) {
+		for (const auto &elem : ListValue::GetChildren(val)) {
+			if (elem.IsNull() || elem.type().id() != LogicalTypeId::STRUCT) {
+				throw InvalidInputException(
+				    "%s: templates LIST elements must be non-NULL STRUCT(name, [description,] sql)", func_name);
+			}
+			const auto &fields = StructType::GetChildTypes(elem.type());
+			const auto &children = StructValue::GetChildren(elem);
+			DecideSqlNamedTemplate t;
+			bool has_name = false;
+			bool has_sql = false;
+			for (idx_t i = 0; i < fields.size() && i < children.size(); i++) {
+				const auto &field_key = KeyToStrImpl(fields[i].first, 0);
+				const auto fname = StringUtil::Lower(field_key);
+				if (children[i].IsNull()) {
+					continue;
+				}
+				if (fname == "name") {
+					t.name = children[i].ToString();
+					has_name = true;
+				} else if (fname == "description" || fname == "desc") {
+					t.description = children[i].ToString();
+				} else if (fname == "sql") {
+					t.sql = children[i].ToString();
+					has_sql = true;
+				} else {
+					throw InvalidInputException("%s: unknown field '%s' in templates STRUCT", func_name, field_key);
+				}
+			}
+			if (!has_name || !has_sql) {
+				throw InvalidInputException("%s: templates STRUCT requires non-NULL 'name' and 'sql' fields", func_name);
+			}
+			if (!IsValidComposeIdentifier(t.name)) {
+				throw InvalidInputException(
+				    "%s: template name '%s' must be a non-empty SQL identifier ([A-Za-z_][A-Za-z0-9_]*)", func_name,
+				    t.name);
+			}
+			if (!seen_names.insert(StringUtil::Lower(t.name)).second) {
+				throw InvalidInputException("%s: duplicate template name '%s'", func_name, t.name);
+			}
+			if (IsBlankString(t.sql)) {
+				throw InvalidInputException("%s: template '%s' has empty SQL", func_name, t.name);
+			}
+			out.push_back(std::move(t));
+		}
+	} else {
+		throw InvalidInputException(
+		    "%s: templates must be MAP(VARCHAR, VARCHAR) or LIST(STRUCT(name, [description,] sql))", func_name);
+	}
+	if (out.empty()) {
+		throw InvalidInputException("%s: templates cannot be empty", func_name);
+	}
+	if (out.size() > MAX_CHOOSE_TEMPLATES) {
+		throw InvalidInputException("%s: templates exceeds maximum of %llu candidates (got %llu)", func_name,
+		                            static_cast<unsigned long long>(MAX_CHOOSE_TEMPLATES),
+		                            static_cast<unsigned long long>(out.size()));
+	}
+}
+
+void ParseTemplatePartsValue(const Value &val, const char *func_name, vector<DecideSqlTemplatePart> &out) {
+	out.clear();
+	unordered_set<string> seen_names;
+	if (val.type().id() == LogicalTypeId::MAP) {
+		for (const auto &entry : MapValue::GetChildren(val)) {
+			const auto &kv = StructValue::GetChildren(entry);
+			if (kv.size() != 2 || kv[0].IsNull() || kv[1].IsNull()) {
+				throw InvalidInputException("%s: parts MAP entries must have non-NULL VARCHAR key and SQL value",
+				                            func_name);
+			}
+			DecideSqlTemplatePart p;
+			p.name = kv[0].ToString();
+			p.sql = kv[1].ToString();
+			if (!IsValidComposeIdentifier(p.name)) {
+				throw InvalidInputException(
+				    "%s: part name '%s' must be a non-empty SQL identifier ([A-Za-z_][A-Za-z0-9_]*)", func_name, p.name);
+			}
+			if (!seen_names.insert(StringUtil::Lower(p.name)).second) {
+				throw InvalidInputException("%s: duplicate part name '%s'", func_name, p.name);
+			}
+			if (IsBlankString(p.sql)) {
+				throw InvalidInputException("%s: part '%s' has empty SQL", func_name, p.name);
+			}
+			out.push_back(std::move(p));
+		}
+	} else if (val.type().id() == LogicalTypeId::LIST) {
+		for (const auto &elem : ListValue::GetChildren(val)) {
+			if (elem.IsNull() || elem.type().id() != LogicalTypeId::STRUCT) {
+				throw InvalidInputException(
+				    "%s: parts LIST elements must be non-NULL STRUCT(name, [description,] [on,] sql)", func_name);
+			}
+			const auto &fields = StructType::GetChildTypes(elem.type());
+			const auto &children = StructValue::GetChildren(elem);
+			DecideSqlTemplatePart p;
+			bool has_name = false;
+			bool has_sql = false;
+			for (idx_t i = 0; i < fields.size() && i < children.size(); i++) {
+				const auto &field_key = KeyToStrImpl(fields[i].first, 0);
+				const auto fname = StringUtil::Lower(field_key);
+				if (children[i].IsNull()) {
+					continue;
+				}
+				if (fname == "name") {
+					p.name = children[i].ToString();
+					has_name = true;
+				} else if (fname == "description" || fname == "desc") {
+					p.description = children[i].ToString();
+				} else if (fname == "on" || fname == "join_on") {
+					p.join_on = children[i].ToString();
+				} else if (fname == "sql") {
+					p.sql = children[i].ToString();
+					has_sql = true;
+				} else {
+					throw InvalidInputException("%s: unknown field '%s' in parts STRUCT", func_name, field_key);
+				}
+			}
+			if (!has_name || !has_sql) {
+				throw InvalidInputException("%s: parts STRUCT requires non-NULL 'name' and 'sql' fields", func_name);
+			}
+			if (!IsValidComposeIdentifier(p.name)) {
+				throw InvalidInputException(
+				    "%s: part name '%s' must be a non-empty SQL identifier ([A-Za-z_][A-Za-z0-9_]*)", func_name, p.name);
+			}
+			if (!seen_names.insert(StringUtil::Lower(p.name)).second) {
+				throw InvalidInputException("%s: duplicate part name '%s'", func_name, p.name);
+			}
+			if (IsBlankString(p.sql)) {
+				throw InvalidInputException("%s: part '%s' has empty SQL", func_name, p.name);
+			}
+			out.push_back(std::move(p));
+		}
+	} else {
+		throw InvalidInputException(
+		    "%s: parts must be MAP(VARCHAR, VARCHAR) or LIST(STRUCT(name, [description,] [on,] sql))", func_name);
+	}
+	if (out.empty()) {
+		throw InvalidInputException("%s: parts cannot be empty", func_name);
+	}
+	if (out.size() > MAX_COMPOSE_PARTS) {
+		throw InvalidInputException("%s: parts exceeds maximum of %llu parts (got %llu)", func_name,
+		                            static_cast<unsigned long long>(MAX_COMPOSE_PARTS),
+		                            static_cast<unsigned long long>(out.size()));
+	}
+}
+
 void AddDecideSqlNamedParams(TableFunction &tf) {
 	duckdb_compat::AddNamedParameter(tf, "template", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(tf, "templates", LogicalType::ANY);
+	duckdb_compat::AddNamedParameter(tf, "parts", LogicalType::ANY);
+	duckdb_compat::AddNamedParameter(tf, "combine", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(tf, "part_threshold", LogicalType::DOUBLE);
 	duckdb_compat::AddNamedParameter(tf, "model", LogicalType::VARCHAR);
 	duckdb_compat::AddNamedParameter(tf, "local_only", LogicalType::BOOLEAN);
 	duckdb_compat::AddNamedParameter(tf, "catalog", LogicalType::VARCHAR);
@@ -32,14 +243,6 @@ void AddDecideSqlNamedParams(TableFunction &tf) {
 	duckdb_compat::AddNamedParameter(tf, "sample_limit", LogicalType::BIGINT);
 	duckdb_compat::AddNamedParameter(tf, "reference_date", LogicalType::DATE);
 	duckdb_compat::AddNamedParameter(tf, "verify", LogicalType::BOOLEAN);
-}
-
-template <class ID>
-auto KeyToStrImpl(const ID &id, int) -> decltype(id.GetIdentifierName()) {
-	return id.GetIdentifierName();
-}
-inline const string &KeyToStrImpl(const string &id, long) {
-	return id;
 }
 
 DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char *func_name) {
@@ -60,6 +263,23 @@ DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char
 		}
 		if (key == "template") {
 			opts.template_sql = val.ToString();
+		} else if (key == "templates") {
+			ParseNamedTemplatesValue(val, func_name, opts.templates);
+		} else if (key == "parts") {
+			ParseTemplatePartsValue(val, func_name, opts.parts);
+		} else if (key == "combine") {
+			auto csql = val.ToString();
+			if (IsBlankString(csql)) {
+				throw InvalidInputException("%s: combine SQL cannot be empty", func_name);
+			}
+			opts.combine_sql = std::move(csql);
+		} else if (key == "part_threshold") {
+			double pt = DoubleValue::Get(val);
+			if (!std::isfinite(pt) || pt <= 0.0 || pt >= 1.0) {
+				throw InvalidInputException("%s: part_threshold must be strictly between 0.0 and 1.0 (got %g)",
+				                            func_name, pt);
+			}
+			opts.part_threshold = pt;
 		} else if (key == "model") {
 			opts.model = val.ToString();
 		} else if (key == "local_only") {
@@ -89,6 +309,16 @@ DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char
 		} else if (key == "verify") {
 			opts.verify = BooleanValue::Get(val);
 		}
+	}
+
+	const bool has_template = opts.template_sql.has_value() && !opts.template_sql->empty();
+	const bool has_templates = !opts.templates.empty();
+	const bool has_parts = !opts.parts.empty();
+	if ((has_template ? 1 : 0) + (has_templates ? 1 : 0) + (has_parts ? 1 : 0) > 1) {
+		throw InvalidInputException("%s: template, templates, and parts are mutually exclusive", func_name);
+	}
+	if (opts.combine_sql.has_value() && !has_parts) {
+		throw InvalidInputException("%s: combine requires parts to be specified", func_name);
 	}
 	return opts;
 }
