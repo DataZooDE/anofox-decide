@@ -6,6 +6,13 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.21] - 2026-12-19
+
+### Added
+- **Inline multi-template routing (`CHOOSE`) & composable SQL-first PEG parts (`PARTS` / `COMBINE`)** (#85): contextual DuckDB 2.0 PEG syntax (`DECIDE '<prompt>' CHOOSE (...)`, `DECIDE '<prompt>' PARTS (...) [COMBINE (...)]`, and `?dim[*]` / `?metric[*]` / `?period[*]` wildcards) with full DuckDB 1.5.6 parity via `templates :=`, `parts :=`, `combine :=`, and `part_threshold :=` on `decide_sql` and `decide_query` (accepting `MAP(VARCHAR, VARCHAR)` or `LIST(STRUCT(...))`, zero new reserved keywords, zero schema break).
+- **Automatic FK join graph, Steiner bridging & anti-fan-out CTE composer** (#85): combines selected parts via explicit `ON (...)`, live DuckDB catalog `ForeignKeyConstraint`s, or PK-to-`*_id` fallback; pulls minimal bridge-only CTEs with pruned optional filters (`SELECT DISTINCT`); roots joins at the finest-grain `N:1` active part; handles `N:1:M` chasm traps safely; rejects disconnected parts with `needs_clarification` (never `CROSS JOIN`).
+- **Live E-Commerce E2E & updated docs/examples/skill** (#85): 4-table e-commerce E2E suite (`test/sql/decide_sql_live_compose.test`, `test/sql/decide_sql_compose.test`, and 35-case `scripts/eval_decide_sql.py`), updated `docs/api/01-functions.md`, `README.md`, `anofox-decide-sql` Claude Code skill, and `examples/06_natural_language_sql.sql` (local `laya-multilingual`, zero `stub`).
+
 ## [2026.12.20] - 2026-12-19
 
 ### Added

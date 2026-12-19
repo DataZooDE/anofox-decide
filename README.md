@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0%20%7C%201.5.6-brightgreen.svg" alt="DuckDB 2.0 | 1.5.6"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
-  <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.20-0b5d5e.svg" alt="Release v2026.12.20"></a>
+  <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.21-0b5d5e.svg" alt="Release v2026.12.21"></a>
   <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_5_skills-8A2BE2.svg" alt="Claude Code plugin · 5 skills"></a>
 </p>
 
@@ -325,7 +325,7 @@ function is covered). For local plugin development: `claude --plugin-dir ./plugi
 
 ## Status
 
-Calendar-versioned (this is `2026.12.20`), built and tested in CI on Linux (`amd64`, `arm64`), macOS (`arm64`),
+Calendar-versioned (this is `2026.12.21`), built and tested in CI on Linux (`amd64`, `arm64`), macOS (`arm64`),
 and Windows (`amd64`) against **DuckDB 2.0.1** and **DuckDB 1.5.6**. Provider status:
 [Providers](docs/api/02-providers.md#overview).
 

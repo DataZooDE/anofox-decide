@@ -13,13 +13,13 @@ description: >
   troubleshooting needs_clarification, low_confidence, bind_error, and fallback_recommended. Use
   when translating plain-English analytical questions into DuckDB SQL, building templated SQL with
   decision holes, or debugging decide_query / decide_sql results.
-version: 2026.12.20
+version: 2026.12.21
 user-invocable: false
 ---
 
 # Anofox Decide — Natural Language to SQL (`DECIDE` & `decide_query`)
 
-**Extension:** `anofox_decide` v2026.12.20 | **DuckDB:** v2.0 (`DECIDE` PEG dialect + functions) & v1.5.6 (functions) | **Dual naming:** `decide_*` and `anofox_decide_*`
+**Extension:** `anofox_decide` v2026.12.21 | **DuckDB:** v2.0 (`DECIDE` PEG dialect + functions) & v1.5.6 (functions) | **Dual naming:** `decide_*` and `anofox_decide_*`
 
 Instead of letting an LLM hallucinate free-form SQL strings, `anofox_decide` decomposes natural-language
 analytical questions into bounded decision-model calls over DuckDB's live catalog, specializes a DuckDB
