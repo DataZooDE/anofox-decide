@@ -22,9 +22,10 @@ WHERE function_name IN ('decide_probability','decide_choice','decide_score','dec
                         'decide_brier_score','decide_ece','decide_accuracy',
                         'decide_choice_distribution','decide_fit_calibration','decide_answers','decide_token_count','decide_download',
                         'decide_devices','decide_backends','decide_accelerate','decide_download_runtime','decide_gpu_precompile',
-                        'decide_auc','decide_log_loss','decide_roc_curve_by','decide_calibration_curve_by','decide_metrics_by')
+                        'decide_auc','decide_log_loss','decide_roc_curve_by','decide_calibration_curve_by','decide_metrics_by',
+                        'decide_sql','decide_query','decide_sql_template')
 ----
-28
+31
 
 query I
 SELECT count(DISTINCT function_name)
@@ -36,9 +37,10 @@ WHERE function_name IN ('anofox_decide_probability','anofox_decide_choice','anof
                         'anofox_decide_fit_calibration','anofox_decide_answers','anofox_decide_token_count','anofox_decide_download',
                         'anofox_decide_devices','anofox_decide_backends','anofox_decide_accelerate','anofox_decide_download_runtime','anofox_decide_gpu_precompile',
                         'anofox_decide_auc','anofox_decide_log_loss','anofox_decide_roc_curve_by',
-                        'anofox_decide_calibration_curve_by','anofox_decide_metrics_by')
+                        'anofox_decide_calibration_curve_by','anofox_decide_metrics_by',
+                        'anofox_decide_sql','anofox_decide_query','anofox_decide_sql_template')
 ----
-28
+31
 
 # Every overload of every function carries a non-empty description ...
 query I
@@ -87,7 +89,7 @@ SELECT count(DISTINCT function_name)
 FROM duckdb_functions()
 WHERE function_name LIKE 'decide\_%' ESCAPE '\' AND alias_of = 'anofox_' || function_name
 ----
-29
+32
 
 # Spot-check the documented signatures.
 query T
@@ -148,3 +150,16 @@ query T
 SELECT parameters FROM duckdb_functions() WHERE function_name = 'decide_auc' AND parameter_types[2] = 'BOOLEAN'
 ----
 [probability, outcome]
+
+# Natural-language-to-SQL functions and aliases carry non-empty descriptions and examples.
+query I
+SELECT count(DISTINCT function_name)
+FROM duckdb_functions()
+WHERE function_name IN ('anofox_decide_sql', 'decide_sql',
+                        'anofox_decide_query', 'decide_query',
+                        'anofox_decide_sql_template', 'decide_sql_template')
+  AND description IS NOT NULL
+  AND length(description) > 0
+  AND len(examples) > 0
+----
+6

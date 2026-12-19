@@ -27,6 +27,7 @@ function is `anofox_decide_<name>` and the short alias `decide_<name>` (identica
 
 You write the question and the possible answers in the query. A purpose-built decision model answers
 with **probabilities**, not just labels. Picking and registering a model: `anofox-decide-models`.
+Natural-language-to-SQL (`DECIDE`, `decide_query`, `decide_sql`, `decide_sql_template`): `anofox-decide-sql`.
 Measuring the answers: `anofox-decide-evaluate`.
 
 ```sql
