@@ -22,39 +22,115 @@
 #include <cmath>
 #include <exception>
 #include <mutex>
+#include <unordered_map>
 
 namespace duckdb {
 namespace anofox {
 
 namespace {
 
+// Per-query model pins: the first resolution of a model id within a query atomically enforces
+// `local_only` against the exact registry entry and pins a snapshot (including its monotonic
+// revision) for the remainder of that query across all chunks and threads. Concurrent
+// unregister/re-register on another connection cannot silently switch models mid-query or route
+// an in-flight local_only query to a hosted provider. Each new query (including a new EXECUTE of
+// a prepared statement) gets a new query id and resolves fresh.
+struct QueryModelPins {
+	std::mutex lock;
+	optional_idx query;
+	std::unordered_map<string, DecideModelEntry> pinned;
+
+	DecideModelEntry Resolve(ClientContext &context, const char *function, const string &model, bool from_setting,
+	                         bool local_only) {
+		const idx_t q = context.transaction.GetActiveQuery();
+		std::lock_guard<std::mutex> guard(lock);
+		if (!query.IsValid() || query.GetIndex() != q) {
+			pinned.clear();
+			query = q;
+		}
+		auto it = pinned.find(model);
+		if (it != pinned.end()) {
+			if (local_only) {
+				RequireLocalOnlyModel(it->second, function);
+			}
+			return it->second;
+		}
+		auto entry = DecideResolveModel(context, function, model, from_setting, local_only);
+		pinned.emplace(model, entry);
+		return entry;
+	}
+};
+
+struct DecideOptionalArgs {
+	bool has_model = false;
+	idx_t model_idx = 0;
+	bool has_local_only = false;
+	idx_t local_only_idx = 0;
+};
+
+DecideOptionalArgs ParseOptionalArgs(DataChunk &args, idx_t base_args) {
+	DecideOptionalArgs opt;
+	if (args.ColumnCount() == base_args + 1) {
+		if (args.data[base_args].GetType().id() == LogicalTypeId::BOOLEAN) {
+			opt.has_local_only = true;
+			opt.local_only_idx = base_args;
+		} else {
+			opt.has_model = true;
+			opt.model_idx = base_args;
+		}
+	} else if (args.ColumnCount() >= base_args + 2) {
+		opt.has_model = true;
+		opt.model_idx = base_args;
+		opt.has_local_only = true;
+		opt.local_only_idx = base_args + 1;
+	}
+	return opt;
+}
+
+bool RowLocalOnly(const char *function, DataChunk &args, const DecideOptionalArgs &opt, idx_t row) {
+	if (!opt.has_local_only) {
+		return false;
+	}
+	auto v = args.data[opt.local_only_idx].GetValue(row);
+	if (v.IsNull()) {
+		throw InvalidInputException(DecideMsg(
+		    function, "local_only cannot be NULL",
+		    "pass local_only := true to require a local model, or local_only := false (the default) to allow any "
+		    "registered model"));
+	}
+	return BooleanValue::Get(v);
+}
+
 // Per-row effective model entry: explicit argument wins, otherwise the
-// default. Validated against the instance registry, so unknown models fail
-// with an error naming decide_models()/decide_register_model(). Only called
-// for non-NULL rows, so NULL inputs still return NULL even with a bad default.
+// default. Validated against the instance registry and pinned for the current
+// query, so unknown models fail with an actionable error, local_only := true
+// is enforced atomically against the resolved entry, and concurrent re-registration
+// cannot mix revisions between chunks. Only called for non-NULL rows.
 struct DecideModelCache {
-	shared_ptr<DecideRegistry> registry;
+	QueryModelPins &pins;
 	string last_model;
+	bool last_local_only = false;
 	DecideModelEntry last_entry;
 	bool have = false;
 };
 
 DecideModelEntry RowEntry(ClientContext &context, const char *function, DecideModelCache &cache, DataChunk &args,
-                          bool has_model_arg, idx_t model_idx, idx_t row, const string &def) {
+                          const DecideOptionalArgs &opt, idx_t row, const string &def, bool local_only) {
 	string model = def;
 	bool from_setting = true;
-	if (has_model_arg) {
-		auto model_v = args.data[model_idx].GetValue(row);
+	if (opt.has_model) {
+		auto model_v = args.data[opt.model_idx].GetValue(row);
 		if (!model_v.IsNull()) {
 			model = model_v.ToString();
 			from_setting = false;
 		}
 	}
-	if (cache.have && model == cache.last_model) {
+	if (cache.have && model == cache.last_model && (!local_only || cache.last_local_only)) {
 		return cache.last_entry;
 	}
-	auto entry = DecideResolveModel(context, function, model, from_setting);
+	auto entry = cache.pins.Resolve(context, function, model, from_setting, local_only);
 	cache.last_model = model;
+	cache.last_local_only = local_only;
 	cache.last_entry = entry;
 	cache.have = true;
 	return entry;
@@ -104,6 +180,7 @@ struct ScoringCallData : public FunctionData {
 	}
 	const bool constant_at_bind;
 	mutable ConstantCallAnswer answer;
+	mutable QueryModelPins pins;
 };
 
 //! A call's bind data: BindInfo() on DuckDB 2.x, the bind_info member before.
@@ -185,12 +262,16 @@ double RequireDecisionThreshold(Value threshold_v) {
 	return RequireThresholdValue(threshold_v, "decide_decision");
 }
 
-// decide_probability(state, question[, model]) -> DOUBLE.
+ScoringCallData &CallDataOf(ExpressionState &state) {
+	return BindDataOf(state.expr.Cast<BoundFunctionExpression>(), 0)->Cast<ScoringCallData>();
+}
+
+// decide_probability(state, question[, model][, local_only]) -> DOUBLE.
 void DecideProbabilityFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 2;
+	auto opt = ParseOptionalArgs(args, 2);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	EvaluateRows(
 	    state, "decide_probability", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
@@ -201,7 +282,9 @@ void DecideProbabilityFun(DataChunk &args, ExpressionState &state, Vector &resul
 			    return false;
 		    }
 		    RequireQuestion("decide_probability", question_v);
-		    request.entry = RowEntry(context, "decide_probability", cache, args, has_model, 2, i, def);
+		    const bool local_only = RowLocalOnly("decide_probability", args, opt, i);
+		    request.entry = RowEntry(context, "decide_probability", cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    request.state = state_v.ToString();
 		    request.questions = {BinaryQuestion(question_v.ToString())};
 		    return true;
@@ -213,14 +296,14 @@ void DecideProbabilityFun(DataChunk &args, ExpressionState &state, Vector &resul
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 }
 
-// decide_score(state, question, levels[, model]) -> DOUBLE: the expected level
+// decide_score(state, question, levels[, model][, local_only]) -> DOUBLE: the expected level
 // index (0-based) over an ordered rubric of 2..10 level descriptions, lowest
 // first. NULL state/question/levels -> NULL; bad rubrics raise actionable errors.
 void DecideScoreFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 3;
+	auto opt = ParseOptionalArgs(args, 3);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	EvaluateRows(
 	    state, "decide_score", args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
@@ -246,7 +329,9 @@ void DecideScoreFun(DataChunk &args, ExpressionState &state, Vector &result) {
 		    }
 		    DecideValidateScoreLevels("decide_score", q.id, q.options);
 		    RequireQuestion("decide_score", question_v);
-		    request.entry = RowEntry(context, "decide_score", cache, args, has_model, 3, i, def);
+		    const bool local_only = RowLocalOnly("decide_score", args, opt, i);
+		    request.entry = RowEntry(context, "decide_score", cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    request.state = state_v.ToString();
 		    request.questions = {std::move(q)};
 		    return true;
@@ -267,7 +352,7 @@ void DecideScoreFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 }
 
-// decide_decision(state, question, threshold[, model]) -> BOOLEAN (nullable).
+// decide_decision(state, question, threshold[, model][, local_only]) -> BOOLEAN (nullable).
 //
 // A binary result is a probability plus a nullable decision
 // derived from an EXPLICIT threshold — the 3-arg threshold has no default and
@@ -276,9 +361,9 @@ void DecideScoreFun(DataChunk &args, ExpressionState &state, Vector &result) {
 // actionable errors, not silent decisions.
 void DecideDecisionFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 3;
+	auto opt = ParseOptionalArgs(args, 3);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	vector<double> thresholds(args.size(), 0.0);
 	EvaluateRows(
 	    state, "decide_decision", args.size(),
@@ -292,7 +377,9 @@ void DecideDecisionFun(DataChunk &args, ExpressionState &state, Vector &result) 
 		    }
 		    thresholds[i] = RequireDecisionThreshold(threshold_v);
 		    RequireQuestion("decide_decision", question_v);
-		    request.entry = RowEntry(context, "decide_decision", cache, args, has_model, 3, i, def);
+		    const bool local_only = RowLocalOnly("decide_decision", args, opt, i);
+		    request.entry = RowEntry(context, "decide_decision", cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    request.state = state_v.ToString();
 		    request.questions = {BinaryQuestion(question_v.ToString())};
 		    return true;
@@ -315,7 +402,7 @@ void DecideDecisionFun(DataChunk &args, ExpressionState &state, Vector &result) 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 }
 
-// decide_choice(state, question, options[, model]) -> VARCHAR (stub: first option).
+// decide_choice(state, question, options[, model][, local_only]) -> VARCHAR (stub: first option).
 //
 // options is VARCHAR[] plus a LIST(SQLNULL) overload: the canonical empty
 // literal `[]` is typed "NULL"[] and binds to neither VARCHAR[] nor ANY[],
@@ -323,9 +410,9 @@ void DecideDecisionFun(DataChunk &args, ExpressionState &state, Vector &result) 
 // instead of dying in the binder with "No function matches".
 static void DecideChoiceCore(const char *func, bool as_map, DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 3;
+	auto opt = ParseOptionalArgs(args, 3);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	EvaluateRows(
 	    state, func, args.size(),
 	    [&](idx_t i, DecideBatchRequest &request) {
@@ -351,7 +438,9 @@ static void DecideChoiceCore(const char *func, bool as_map, DataChunk &args, Exp
 			    }
 		    }
 		    RequireQuestion(func, question_v);
-		    request.entry = RowEntry(context, func, cache, args, has_model, 3, i, def);
+		    const bool local_only = RowLocalOnly(func, args, opt, i);
+		    request.entry = RowEntry(context, func, cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    DecideQuestion q;
 		    q.id = "q";
 		    q.kind = "choice";
@@ -406,9 +495,9 @@ void DecideChoiceDistributionFun(DataChunk &args, ExpressionState &state, Vector
 // kinds, options, per-call limit) runs before any I/O on every path.
 void DecideManyFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 2;
+	auto opt = ParseOptionalArgs(args, 2);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	idx_t max_questions = DecideMaxQuestions(context);
 	EvaluateRows(
 	    state, "decide_many", args.size(),
@@ -419,7 +508,9 @@ void DecideManyFun(DataChunk &args, ExpressionState &state, Vector &result) {
 			    result.SetValue(i, Value(LogicalType::VARCHAR));
 			    return false;
 		    }
-		    request.entry = RowEntry(context, "decide_many", cache, args, has_model, 2, i, def);
+		    const bool local_only = RowLocalOnly("decide_many", args, opt, i);
+		    request.entry = RowEntry(context, "decide_many", cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    request.questions = DecideParseManyQuestions(questions_v.ToString(), max_questions);
 		    request.state = state_v.ToString();
 		    return true;
@@ -432,15 +523,15 @@ void DecideManyFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 }
 
-// decide_answers(state, questions_json[, model]) -> LIST(STRUCT(...)): the rows of decide_table for one
+// decide_answers(state, questions_json[, model][, local_only]) -> LIST(STRUCT(...)): the rows of decide_table for one
 // text, as a value (unnest(decide_answers(...), recursive := true) gives decide_table's columns). Runs in
 // the scalar pipeline, so a chunk's remote requests are concurrent, identical rows are sent once and
 // calibration applies. NULL state or questions return NULL (unnest then yields no rows).
 void DecideAnswersFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	ClientContext &context = state.GetContext();
-	bool has_model = args.ColumnCount() > 2;
+	auto opt = ParseOptionalArgs(args, 2);
 	string def = DecideDefaultModel(context);
-	DecideModelCache cache{DecideRegistry::Get(context)};
+	DecideModelCache cache{CallDataOf(state).pins};
 	idx_t max_questions = DecideMaxQuestions(context);
 	const auto struct_type = DecideAnswerStructType();
 	const auto list_type = LogicalType::LIST(struct_type);
@@ -453,7 +544,9 @@ void DecideAnswersFun(DataChunk &args, ExpressionState &state, Vector &result) {
 			    result.SetValue(i, Value(list_type));
 			    return false;
 		    }
-		    request.entry = RowEntry(context, "decide_answers", cache, args, has_model, 2, i, def);
+		    const bool local_only = RowLocalOnly("decide_answers", args, opt, i);
+		    request.entry = RowEntry(context, "decide_answers", cache, args, opt, i, def, local_only);
+		    request.local_only = local_only;
 		    request.questions = DecideParseManyQuestions(questions_v.ToString(), max_questions, "decide_answers");
 		    request.state = state_v.ToString();
 		    return true;
@@ -701,28 +794,40 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		ScalarFunctionSet set("anofox_decide_probability");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_probability", D, DecideProbabilityFun, DecideProbabilityBind, {V, V}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_probability", D, DecideProbabilityFun, DecideProbabilityBind, {V, V, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_probability", D, DecideProbabilityFun, DecideProbabilityBind, {V, V, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_probability", D, DecideProbabilityFun, DecideProbabilityBind, {V, V, V, B}));
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_probability",
 		    DecideDocs("Probability (0 to 1) that the statement `question` holds for `state`, scored by the named "
 		               "model (`model :=`, or the anofox_decide_model setting; with neither the call fails and says how "
-		               "to choose one). NULL state or question returns NULL; unknown models, remote calls without "
-		               "opt-in and missing API keys raise errors that name the fixing call.",
+		               "to choose one). Pass `local_only := true` to atomically enforce non-remote inference and pin "
+		               "the resolved model revision for the query. NULL state or question returns NULL; unknown models, "
+		               "remote calls without opt-in and missing API keys raise errors that name the fixing call.",
 		               "evaluate",
 		               {{{"state", "question"}, {V, V},
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_probability('The customer requests a refund.', 'A refund is requested.');"},
 		                {{"state", "question", "model"}, {V, V, V},
-		                 "SELECT decide_probability(body, 'A refund is requested.', model := 'jev-latest') FROM tickets;"}}));
+		                 "SELECT decide_probability(body, 'A refund is requested.', model := 'jev-latest') FROM tickets;"},
+		                {{"state", "question", "local_only"}, {V, V, B},
+		                 "SELECT decide_probability('The customer requests a refund.', 'A refund is requested.', local_only := true);"},
+		                {{"state", "question", "model", "local_only"}, {V, V, V, B},
+		                 "SELECT decide_probability(body, 'A refund is requested.', model := 'julia-1.5', local_only := true) FROM tickets;"}}));
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_choice");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, options_type}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, options_type, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, options_type, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, options_type, V, B}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, null_options}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, null_options, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, null_options, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice", V, DecideChoiceFun, DecideChoiceBind, {V, V, null_options, V, B}));
 		const string desc =
 		    "Choose the single best answer for `question` from a runtime-defined list of `options` given `state`. "
-		    "Returns the winning option; the score distribution is available through decide_many and "
-		    "decide_table. An empty or NULL option list raises an actionable error.";
+		    "Returns the winning option; the score distribution is available through decide_choice_distribution, "
+		    "decide_many and decide_table. Pass `local_only := true` to atomically enforce non-remote inference. "
+		    "An empty or NULL option list raises an actionable error.";
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_choice",
 		    DecideDocs(desc, "evaluate",
@@ -730,21 +835,34 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect','other']);"},
 		                {{"state", "question", "options", "model"}, {V, V, options_type, V},
 		                 "SELECT decide_choice(body, 'Which team owns this?', ['billing','defect','other'], model := 'jev-latest') FROM tickets;"},
+		                {{"state", "question", "options", "local_only"}, {V, V, options_type, B},
+		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], local_only := true);"},
+		                {{"state", "question", "options", "model", "local_only"}, {V, V, options_type, V, B},
+		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub', local_only := true);"},
 		                {{"state", "question", "options"}, {V, V, null_options},
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect']);"},
 		                {{"state", "question", "options", "model"}, {V, V, null_options, V},
-		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub');"}}));
+		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub');"},
+		                {{"state", "question", "options", "local_only"}, {V, V, null_options, B},
+		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], local_only := true);"},
+		                {{"state", "question", "options", "model", "local_only"}, {V, V, null_options, V, B},
+		                 "SELECT decide_choice('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub', local_only := true);"}}));
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_score");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, options_type}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, options_type, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, options_type, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, options_type, V, B}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, null_options}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, null_options, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, null_options, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_score", D, DecideScoreFun, DecideScoreBind, {V, V, null_options, V, B}));
 		const string desc =
 		    "Rate `state` on an ordered rubric of 2 to 10 level descriptions (lowest first) and return the "
 		    "expected level index (0-based) as a DOUBLE, e.g. 1.4 between 'frustrated' (1) and 'angry' (2). "
 		    "Per-level probabilities and confidence are available through decide_many and decide_table. "
+		    "Pass `local_only := true` to atomically enforce non-remote inference. "
 		    "NULL state, question or levels returns NULL; empty, repeated, NULL or out-of-range levels raise an "
 		    "actionable error.";
 		const string ex1 = "-- uses the session default model: SET anofox_decide_model = '<id>';\n"
@@ -752,26 +870,37 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		                   "['calm','frustrated','angry']);";
 		const string ex2 = "SELECT decide_score(body, 'How urgent is this?', ['can wait','this week','today'], "
 		                   "model := 'jev-latest') FROM tickets;";
+		const string ex3 = "SELECT decide_score('Help!', 'Urgency?', ['low','high'], local_only := true);";
+		const string ex4 = "SELECT decide_score('Help!', 'Urgency?', ['low','high'], model := 'stub', local_only := true);";
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_score",
 		    DecideDocs(desc, "evaluate",
 		               {{{"state", "question", "levels"}, {V, V, options_type}, ex1},
 		                {{"state", "question", "levels", "model"}, {V, V, options_type, V}, ex2},
+		                {{"state", "question", "levels", "local_only"}, {V, V, options_type, B}, ex3},
+		                {{"state", "question", "levels", "model", "local_only"}, {V, V, options_type, V, B}, ex4},
 		                {{"state", "question", "levels"}, {V, V, null_options}, ex1},
-		                {{"state", "question", "levels", "model"}, {V, V, null_options, V}, ex2}}));
+		                {{"state", "question", "levels", "model"}, {V, V, null_options, V}, ex2},
+		                {{"state", "question", "levels", "local_only"}, {V, V, null_options, B}, ex3},
+		                {{"state", "question", "levels", "model", "local_only"}, {V, V, null_options, V, B}, ex4}}));
 	}
 	{
 		const auto dist_type = LogicalType::MAP(V, D);
 		ScalarFunctionSet set("anofox_decide_choice_distribution");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, options_type}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, options_type, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, options_type, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, options_type, V, B}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, null_options}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, null_options, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, null_options, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_choice_distribution", dist_type, DecideChoiceDistributionFun, DecideChoiceDistributionBind, {V, V, null_options, V, B}));
 		const string desc =
 		    "Probability of every option for `question` given `state`, as MAP(VARCHAR, DOUBLE) (the probabilities "
 		    "sum to 1). Same arguments as decide_choice, which returns only the winner; use this to read the "
-		    "confidence, set a minimum probability and abstain, or compare models. An empty or NULL option list "
-		    "raises an actionable error.";
+		    "confidence, set a minimum probability and abstain, or compare models. Pass `local_only := true` to "
+		    "atomically enforce non-remote inference and pin the model revision for the query. An empty or NULL "
+		    "option list raises an actionable error.";
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_choice_distribution",
 		    DecideDocs(desc, "evaluate",
@@ -779,63 +908,91 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect','other']);"},
 		                {{"state", "question", "options", "model"}, {V, V, options_type, V},
 		                 "SELECT map_extract(decide_choice_distribution(body, 'Which team owns this?', ['billing','defect','other'], model := 'jev-latest'), 'billing')[1] AS p_billing FROM tickets;"},
+		                {{"state", "question", "options", "local_only"}, {V, V, options_type, B},
+		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], local_only := true);"},
+		                {{"state", "question", "options", "model", "local_only"}, {V, V, options_type, V, B},
+		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub', local_only := true);"},
 		                {{"state", "question", "options"}, {V, V, null_options},
 		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect']);"},
 		                {{"state", "question", "options", "model"}, {V, V, null_options, V},
-		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub');"}}));
+		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub');"},
+		                {{"state", "question", "options", "local_only"}, {V, V, null_options, B},
+		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], local_only := true);"},
+		                {{"state", "question", "options", "model", "local_only"}, {V, V, null_options, V, B},
+		                 "SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing','defect'], model := 'stub', local_only := true);"}}));
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_decision");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_decision", B, DecideDecisionFun, DecideDecisionBind, {V, V, D}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_decision", B, DecideDecisionFun, DecideDecisionBind, {V, V, D, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_decision", B, DecideDecisionFun, DecideDecisionBind, {V, V, D, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_decision", B, DecideDecisionFun, DecideDecisionBind, {V, V, D, V, B}));
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_decision",
 		    DecideDocs("Boolean decision: true when the probability that `question` holds for `state` reaches "
-		               "`threshold` (0 to 1, inclusive). NULL state or question returns NULL; NaN or out-of-range "
-		               "thresholds raise an error instead of clamping.",
+		               "`threshold` (0 to 1, inclusive). Pass `local_only := true` to atomically enforce non-remote "
+		               "inference. NULL state or question returns NULL; NaN or out-of-range thresholds raise an error "
+		               "instead of clamping.",
 		               "evaluate",
 		               {{{"state", "question", "threshold"}, {V, V, D},
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_decision('The customer requests a refund.', 'A refund is requested.', 0.7);"},
 		                {{"state", "question", "threshold", "model"}, {V, V, D, V},
-		                 "SELECT decide_decision(body, 'A refund is requested.', 0.7, model := 'jev-latest') FROM tickets;"}}));
+		                 "SELECT decide_decision(body, 'A refund is requested.', 0.7, model := 'jev-latest') FROM tickets;"},
+		                {{"state", "question", "threshold", "local_only"}, {V, V, D, B},
+		                 "SELECT decide_decision('The customer requests a refund.', 'A refund is requested.', 0.7, local_only := true);"},
+		                {{"state", "question", "threshold", "model", "local_only"}, {V, V, D, V, B},
+		                 "SELECT decide_decision(body, 'A refund is requested.', 0.7, model := 'stub', local_only := true) FROM tickets;"}}));
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_many");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_many", V, DecideManyFun, DecideManyBind, {V, V}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_many", V, DecideManyFun, DecideManyBind, {V, V, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_many", V, DecideManyFun, DecideManyBind, {V, V, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_many", V, DecideManyFun, DecideManyBind, {V, V, V, B}));
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_many",
 		    DecideDocs("Evaluate several questions against one `state` in a single provider call. `questions` is a "
 		               "JSON array of {id, kind: 'binary'|'choice'|'score', instruction[, options | levels]} objects; returns a "
 		               "JSON object {model, results: [...]} with one answer per question, in order: id, kind and "
 		               "probability; a choice adds `choice` and the per-option `probabilities`; a score adds `score` "
-		               "(the expected 0-based level) and the per-level `probabilities`. Remote providers receive one "
-		               "request for the whole batch.",
+		               "(the expected 0-based level) and the per-level `probabilities`. Pass `local_only := true` to "
+		               "atomically enforce non-remote inference. Remote providers receive one request for the whole batch.",
 		               "evaluate",
 		               {{{"state", "questions"}, {V, V},
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_many('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]');"},
 		                {{"state", "questions", "model"}, {V, V, V},
-		                 "SELECT decide_many(body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest') FROM tickets;"}}));
+		                 "SELECT decide_many(body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest') FROM tickets;"},
+		                {{"state", "questions", "local_only"}, {V, V, B},
+		                 "SELECT decide_many('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', local_only := true);"},
+		                {{"state", "questions", "model", "local_only"}, {V, V, V, B},
+		                 "SELECT decide_many('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'stub', local_only := true);"}}));
 	}
 	{
 		const auto answers_type = LogicalType::LIST(DecideAnswerStructType());
 		ScalarFunctionSet set("anofox_decide_answers");
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_answers", answers_type, DecideAnswersFun, DecideAnswersBind, {V, V}));
 		set.AddFunction(DECIDE_SCALAR("anofox_decide_answers", answers_type, DecideAnswersFun, DecideAnswersBind, {V, V, V}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_answers", answers_type, DecideAnswersFun, DecideAnswersBind, {V, V, B}));
+		set.AddFunction(DECIDE_SCALAR("anofox_decide_answers", answers_type, DecideAnswersFun, DecideAnswersBind, {V, V, V, B}));
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_answers",
 		    DecideDocs("Evaluate several questions against one `state` and return one row per question as a list of "
 		               "structs (question_id, kind, probability, choice, confidence, model, score, distribution), the "
 		               "same rows decide_table returns. `questions` is the JSON array decide_many takes. Use "
 		               "unnest(decide_answers(...), recursive := true) to get decide_table's columns for every row of a "
-		               "table. Unlike LATERAL decide_table, it runs in the scalar pipeline: the rows of a chunk are "
-		               "scored concurrently (anofox_decide_max_concurrency), identical rows are sent once and "
-		               "calibration applies. NULL state or questions returns NULL (no rows after unnest).",
+		               "table. Pass `local_only := true` to atomically enforce non-remote inference. Unlike LATERAL "
+		               "decide_table, it runs in the scalar pipeline: the rows of a chunk are scored concurrently "
+		               "(anofox_decide_max_concurrency), identical rows are sent once and calibration applies. NULL "
+		               "state or questions returns NULL (no rows after unnest).",
 		               "evaluate",
 		               {{{"state", "questions"}, {V, V},
 		                 "-- uses the session default model: SET anofox_decide_model = '<id>';\nSELECT decide_answers('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]');"},
 		                {{"state", "questions", "model"}, {V, V, V},
-		                 "SELECT id, unnest(decide_answers(body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest'), recursive := true) FROM tickets;"}}));
+		                 "SELECT id, unnest(decide_answers(body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest'), recursive := true) FROM tickets;"},
+		                {{"state", "questions", "local_only"}, {V, V, B},
+		                 "SELECT decide_answers('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', local_only := true);"},
+		                {{"state", "questions", "model", "local_only"}, {V, V, V, B},
+		                 "SELECT decide_answers('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'stub', local_only := true);"}}));
 	}
 	{
 		ScalarFunctionSet set("anofox_decide_unregister_model");

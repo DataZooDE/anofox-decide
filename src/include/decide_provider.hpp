@@ -67,6 +67,9 @@ struct DecideModelEntry {
 	string input_mode;
 	string prompt_cache_key;
 	bool prompt_cache_key_set = false;
+	// Monotonic per-registry revision assigned on every registration so a query can pin one exact
+	// entry across chunks/batches and never silently mix revisions if the id is re-registered.
+	uint64_t revision = 0;
 };
 
 // Per-model remote options from decide_register_model's options MAP
@@ -137,6 +140,7 @@ private:
 
 	mutex lock;
 	map<string, DecideModelEntry> models;
+	uint64_t next_revision = 1;
 };
 
 // Deterministic placeholder score used only until the remote/local-NLI
@@ -171,8 +175,13 @@ string DecideRemoteKeySource(ClientContext &context, const DecideModelEntry &ent
 // Resolve a model id for `function`. An empty id from the setting raises the "no model selected"
 // guidance (how to choose and register one); an unregistered id raises an error that names the
 // source (the model argument or the setting), lists the registered ids and suggests a close match.
+// When `local_only` is true, remote/hosted providers are rejected atomically against the exact
+// resolved entry before any provider setup or network activity.
 DecideModelEntry DecideResolveModel(ClientContext &context, const string &function, const string &model,
-                                    bool from_setting);
+                                    bool from_setting, bool local_only = false);
+// Rejects remote/hosted entries when local_only := true is requested (enforced at resolution and
+// again as defense-in-depth before dispatch).
+void RequireLocalOnlyModel(const DecideModelEntry &entry, const char *function);
 // Validated per-call question limit: anofox_decide_max_questions, default 100.
 idx_t DecideMaxQuestions(ClientContext &context);
 // One request of a chunk of rows: a model, a text and the questions to ask about it.
@@ -180,6 +189,7 @@ struct DecideBatchRequest {
 	DecideModelEntry entry;
 	string state;
 	vector<DecideQuestion> questions;
+	bool local_only = false;
 };
 // Evaluates the requests of one chunk of rows and returns one answer list per request, in input order.
 // Identical requests (same model, text and questions) are sent once and shared. Remote requests run
@@ -195,7 +205,8 @@ void RequireKnownProvider(const DecideModelEntry &entry);
 // local goes to the in-process engine or a GPU plugin, stub answers deterministically (0.5 binary, first
 // option with a one-hot distribution and top-option probability 1.0).
 vector<DecideAnswer> DecideEvaluate(ClientContext &context, const DecideModelEntry &entry, const string &state,
-                                    const vector<DecideQuestion> &questions, const char *function = "decide");
+                                    const vector<DecideQuestion> &questions, const char *function = "decide",
+                                    bool local_only = false);
 // Explicit-threshold gate shared by decide_decision and the 3-arg
 // decide_accuracy (Q2): NaN and out-of-[0,1] thresholds are actionable
 // errors naming the calling function, never silent clamps.

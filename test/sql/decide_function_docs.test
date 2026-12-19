@@ -92,9 +92,15 @@ WHERE function_name LIKE 'decide\_%' ESCAPE '\' AND alias_of = 'anofox_' || func
 # Spot-check the documented signatures.
 query T
 SELECT parameters FROM duckdb_functions()
-WHERE function_name = 'decide_choice' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]'
+WHERE function_name = 'decide_choice' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]' AND parameter_types[4] = 'VARCHAR'
 ----
 [state, question, options, model]
+
+query T
+SELECT parameters FROM duckdb_functions()
+WHERE function_name = 'decide_choice' AND len(parameters) = 5 AND parameter_types[3] = 'VARCHAR[]'
+----
+[state, question, options, model, local_only]
 
 query T
 SELECT parameters FROM duckdb_functions()
@@ -104,15 +110,21 @@ WHERE function_name = 'decide_accuracy' AND len(parameters) = 3 AND parameter_ty
 
 query T
 SELECT parameters FROM duckdb_functions()
-WHERE function_name = 'decide_score' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]'
+WHERE function_name = 'decide_score' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]' AND parameter_types[4] = 'VARCHAR'
 ----
 [state, question, levels, model]
 
 query T
 SELECT parameters FROM duckdb_functions()
-WHERE function_name = 'decide_choice_distribution' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]'
+WHERE function_name = 'decide_choice_distribution' AND len(parameters) = 4 AND parameter_types[3] = 'VARCHAR[]' AND parameter_types[4] = 'VARCHAR'
 ----
 [state, question, options, model]
+
+query T
+SELECT parameters FROM duckdb_functions()
+WHERE function_name = 'decide_choice_distribution' AND len(parameters) = 5 AND parameter_types[3] = 'VARCHAR[]'
+----
+[state, question, options, model, local_only]
 
 query T
 SELECT parameters FROM duckdb_functions()
