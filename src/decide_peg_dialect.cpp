@@ -89,7 +89,7 @@ auto GetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
 	return fn.Children();
 }
 template <class FN>
-auto GetFnChildrenImpl(const FN &fn, long) -> decltype(fn.children) {
+auto GetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
 	return fn.children;
 }
 auto GetFnChildren(const FunctionExpression &fn) -> decltype(GetFnChildrenImpl(fn, 0)) {

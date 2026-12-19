@@ -92,7 +92,7 @@ auto GetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
 	return fn.Children();
 }
 template <class FN>
-auto GetFnChildrenImpl(const FN &fn, long) -> decltype(fn.children) {
+auto GetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
 	return fn.children;
 }
 auto GetFnChildren(const FunctionExpression &fn) -> decltype(GetFnChildrenImpl(fn, 0)) {
@@ -104,7 +104,7 @@ auto GetFnChildrenMutImpl(FN &fn, int) -> decltype(fn.ChildrenMutable()) {
 	return fn.ChildrenMutable();
 }
 template <class FN>
-auto GetFnChildrenMutImpl(FN &fn, long) -> decltype(fn.children) {
+auto GetFnChildrenMutImpl(FN &fn, long) -> decltype((fn.children)) {
 	return fn.children;
 }
 auto GetFnChildrenMut(FunctionExpression &fn) -> decltype(GetFnChildrenMutImpl(fn, 0)) {
@@ -198,7 +198,7 @@ auto GetColumnNamesImpl(const CR &cr, int) -> decltype(cr.ColumnNames()) {
 	return cr.ColumnNames();
 }
 template <class CR>
-auto GetColumnNamesImpl(const CR &cr, long) -> decltype(cr.column_names) {
+auto GetColumnNamesImpl(const CR &cr, long) -> decltype((cr.column_names)) {
 	return cr.column_names;
 }
 vector<string> GetColumnNameStrings(const ColumnRefExpression &cr) {
@@ -267,7 +267,7 @@ auto GetConjChildrenMutImpl(CONJ &c, int) -> decltype(c.ChildrenMutable()) {
 	return c.ChildrenMutable();
 }
 template <class CONJ>
-auto GetConjChildrenMutImpl(CONJ &c, long) -> decltype(c.children) {
+auto GetConjChildrenMutImpl(CONJ &c, long) -> decltype((c.children)) {
 	return c.children;
 }
 
