@@ -452,11 +452,10 @@ void TagParentOptional(const ParsedExpression &expr, const string &current_opt_i
 	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr.Cast<FunctionExpression>();
 		const auto fname = StringUtil::Lower(GetFnName(fn));
-		auto children = GetFnChildren(fn);
 		if (fname == SENTINEL_OPT_WHERE || fname == SENTINEL_OPT_AND || fname == SENTINEL_OPT_LIMIT) {
 			string opt_id = "__anofox_slot_" + std::to_string(walk_idx++);
-			for (const auto &c : children) {
-				TagParentOptional(*ExprPtrOf(c), opt_id, child_to_opt, walk_idx);
+			for (const auto *c : GetFnChildPtrs(fn)) {
+				TagParentOptional(*c, opt_id, child_to_opt, walk_idx);
 			}
 			return;
 		}
