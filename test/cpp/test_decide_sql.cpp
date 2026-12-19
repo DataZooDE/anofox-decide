@@ -369,4 +369,183 @@ TEST_CASE("SQL functions decide_sql, decide_query, and decide_sql_template", "[d
 		INFO("Err: " << r->GetError());
 		REQUIRE(r->GetError().find("decide_sql") != std::string::npos);
 	}
+
+	// decide_sql_template 1-arg and 5-arg overloads
+	{
+		auto r1 = fx.con.Query("SELECT decide_sql_template('sales')");
+		REQUIRE_FALSE(r1->HasError());
+		REQUIRE(duckdb_compat::ResultValue(*r1, 0, 0).ToString().find("sales") != std::string::npos);
+
+		auto r5 = fx.con.Query("SELECT decide_sql_template(NULL, NULL, ['sales'], true, 10)");
+		REQUIRE_FALSE(r5->HasError());
+		REQUIRE(duckdb_compat::ResultValue(*r5, 0, 0).ToString().find("sales") != std::string::npos);
+	}
+}
+
+TEST_CASE("ExecuteDecideSql BOOL, qualified TABLE_CHOICE, Top-5 vs over-500, open-ended date, GROUP BY ALL & ORDER BY NONE",
+          "[decide_sql]") {
+	DecideSqlFixture fx;
+	fx.Exec("ATTACH ':memory:' AS ext_db");
+	fx.Exec("CREATE TABLE ext_db.main.invoices (id INT, amount DOUBLE, issued_at DATE, active BOOLEAN)");
+	fx.Exec("INSERT INTO ext_db.main.invoices VALUES (1, 600.0, DATE '2025-02-01', true), (2, 100.0, DATE '2024-12-01', true)");
+	fx.Exec("CREATE TABLE card_spend (id INT, amount DOUBLE)");
+
+	// 1. Qualified TABLE_CHOICE + ?flag:BOOL + "Top 5 ... over 500" + "since Jan 2025" (open-ended) + ?dir[DESC, ASC]
+	{
+		const std::string tpl =
+		    "SELECT t.id, t.amount "
+		    "FROM ?tbl[ext_db.main.invoices, card_spend] AS t "
+		    "WHERE? t.active = ?flag:BOOL "
+		    "  AND? t.issued_at >= ?from:DATE "
+		    "  AND? t.amount >= ?min_amt:NUMBER "
+		    "ORDER BY t.amount ?dir[DESC, ASC] "
+		    "LIMIT? ?top_n:NUMBER";
+
+		DecideSqlOptions opts;
+		opts.prompt = "Top 5 active invoices since Jan 2025 over 500";
+		opts.template_sql = tpl;
+		opts.model = "stub";
+		opts.min_confidence = 0.0;
+		opts.verify = false;
+
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql << "\nErr: " << res.bind_error);
+		REQUIRE(res.status == "ok");
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("ext_db.main.invoices") != std::string::npos);
+		REQUIRE(res.sql.find("2025-01-01") != std::string::npos);
+		REQUIRE(res.sql.find("500") != std::string::npos);
+		REQUIRE(res.sql.find("LIMIT ") != std::string::npos);
+		REQUIRE(res.sql.find("DESC") != std::string::npos);
+		auto q = fx.con.Query(res.sql);
+		REQUIRE_FALSE(q->HasError());
+	}
+
+	// 2. Duplicate slot names in decide_sql MAP + GROUP BY ALL cleanup + ORDER BY dropped alias
+	{
+		DecideSqlLoopback srv([](const std::string &body) {
+			auto *doc = duckdb_yyjson::yyjson_read(body.c_str(), body.size(), 0);
+			auto *root = duckdb_yyjson::yyjson_doc_get_root(doc);
+			auto *qs = duckdb_yyjson::yyjson_obj_get(root, "questions");
+
+			auto *odoc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+			auto *oroot = duckdb_yyjson::yyjson_mut_obj(odoc);
+			duckdb_yyjson::yyjson_mut_doc_set_root(odoc, oroot);
+			auto *ans_obj = duckdb_yyjson::yyjson_mut_obj(odoc);
+
+			duckdb_yyjson::yyjson_obj_iter iter;
+			duckdb_yyjson::yyjson_obj_iter_init(qs, &iter);
+			duckdb_yyjson::yyjson_val *k = nullptr;
+			while ((k = duckdb_yyjson::yyjson_obj_iter_next(&iter)) != nullptr) {
+				auto *v = duckdb_yyjson::yyjson_obj_iter_get_val(k);
+				const char *id = duckdb_yyjson::yyjson_get_str(k);
+				const char *kind = duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_obj_get(v, "type"));
+				auto *ao = duckdb_yyjson::yyjson_mut_obj(odoc);
+				if (kind && std::string(kind) == "choice") {
+					std::vector<std::string> all_opts;
+					std::string chosen;
+					auto *opts = duckdb_yyjson::yyjson_obj_get(v, "criteria");
+					duckdb_yyjson::yyjson_obj_iter oiter;
+					duckdb_yyjson::yyjson_obj_iter_init(opts, &oiter);
+					duckdb_yyjson::yyjson_val *ok = nullptr;
+					while ((ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) != nullptr) {
+						const char *s = duckdb_yyjson::yyjson_get_str(ok);
+						if (!s) {
+							continue;
+						}
+						std::string opt_s(s);
+						all_opts.push_back(opt_s);
+						if (opt_s == "NONE" || opt_s == "\"NONE\"") {
+							chosen = opt_s;
+						}
+					}
+					if (chosen.empty() && !all_opts.empty()) {
+						chosen = all_opts[0];
+					}
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "type", "choice");
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "choice", chosen.c_str());
+					auto *dist = duckdb_yyjson::yyjson_mut_obj(odoc);
+					if (all_opts.size() <= 1) {
+						duckdb_yyjson::yyjson_mut_obj_add(dist, duckdb_yyjson::yyjson_mut_strcpy(odoc, chosen.c_str()),
+						                                  duckdb_yyjson::yyjson_mut_real(odoc, 1.0));
+					} else {
+						double rem = 0.05 / static_cast<double>(all_opts.size() - 1);
+						for (const auto &o : all_opts) {
+							duckdb_yyjson::yyjson_mut_obj_add(
+							    dist, duckdb_yyjson::yyjson_mut_strcpy(odoc, o.c_str()),
+							    duckdb_yyjson::yyjson_mut_real(odoc, (o == chosen) ? 0.95 : rem));
+						}
+					}
+					duckdb_yyjson::yyjson_mut_obj_add_val(odoc, ao, "probabilities", dist);
+				} else {
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "type", "noul");
+					duckdb_yyjson::yyjson_mut_obj_add_real(odoc, ao, "noul", 0.90);
+				}
+				duckdb_yyjson::yyjson_mut_obj_add_val(odoc, ans_obj, id, ao);
+			}
+			duckdb_yyjson::yyjson_mut_obj_add_val(odoc, oroot, "answers", ans_obj);
+			char *raw = duckdb_yyjson::yyjson_mut_write(odoc, 0, nullptr);
+			std::string out = raw ? std::string(raw) : "{}";
+			if (raw) {
+				free(raw);
+			}
+			duckdb_yyjson::yyjson_mut_doc_free(odoc);
+			duckdb_yyjson::yyjson_doc_free(doc);
+			return out;
+		});
+		setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+		fx.RegisterMockRemote("mock_dup", srv);
+
+		auto r = fx.con.Query(
+		    "SELECT sql, status, bind_ok, map_keys(slots) FROM decide_sql('Show amounts', "
+		    "'FROM card_spend SELECT ?x[amount, id] AS amt, ?x[id, NONE] AS breakdown GROUP BY ALL ORDER BY breakdown', "
+		    "model := 'mock_dup', verify := false)");
+		INFO("Err: " << (r->HasError() ? r->GetError() : ""));
+		REQUIRE_FALSE(r->HasError());
+		auto sql = duckdb_compat::ResultValue(*r, 0, 0).ToString();
+		REQUIRE(duckdb_compat::ResultValue(*r, 1, 0).ToString() == "ok");
+		REQUIRE(duckdb_compat::ResultValue(*r, 2, 0).GetValue<bool>() == true);
+		REQUIRE(sql.find("GROUP BY ALL") == std::string::npos);
+		REQUIRE(sql.find("breakdown") == std::string::npos);
+	}
+}
+
+TEST_CASE("ExecuteDecideSql rejects out-of-whitelist model choice (injection safety)", "[decide_sql]") {
+	DecideSqlFixture fx;
+	fx.Exec("CREATE TABLE card_spend (id INT, amount DOUBLE)");
+
+	DecideSqlLoopback srv([](const std::string &) {
+		return R"({"answers":{"__anofox_slot_0":{"type":"choice","choice":"(SELECT 1); DROP TABLE card_spend","probabilities":{"SUM":0.05,"AVG":0.95}}}})";
+	});
+	setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+	fx.RegisterMockRemote("mock_evil", srv);
+
+	DecideSqlOptions opts;
+	opts.prompt = "Total spend";
+	opts.template_sql = "FROM card_spend SELECT ?agg[SUM, AVG](amount)";
+	opts.model = "mock_evil";
+	opts.verify = false;
+	REQUIRE_THROWS(ExecuteDecideSql(*fx.con.context, opts));
+}
+
+TEST_CASE("DECIDE PEG dialect E2E with DECIDE and DECIDE SQL", "[decide_sql]") {
+	if (!HasDecidePegDialectSupport()) {
+		return;
+	}
+	DecideSqlFixture fx;
+	fx.Exec("CREATE TABLE sales (id INT, region VARCHAR, revenue DOUBLE)");
+	fx.Exec("INSERT INTO sales VALUES (1, 'EMEA', 100.0), (2, 'US', 250.0)");
+	fx.Exec("SET anofox_decide_model = 'stub'");
+	fx.Exec("SET current_dialect = 'decide'");
+
+	auto r_sql = fx.con.Query("DECIDE SQL 'Total revenue' WITH (verify = false)");
+	INFO("Err: " << (r_sql->HasError() ? r_sql->GetError() : ""));
+	REQUIRE_FALSE(r_sql->HasError());
+	REQUIRE(r_sql->RowCount() == 1);
+	REQUIRE(duckdb_compat::ResultValue(*r_sql, 1, 0).ToString() == "ok");
+
+	auto r_exec = fx.con.Query("DECIDE 'Total revenue' WITH (verify = false)");
+	INFO("Err: " << (r_exec->HasError() ? r_exec->GetError() : ""));
+	REQUIRE_FALSE(r_exec->HasError());
+	REQUIRE(r_exec->RowCount() >= 1);
 }

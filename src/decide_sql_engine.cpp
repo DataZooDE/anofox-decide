@@ -126,10 +126,12 @@ vector<const ParsedExpression *> GetFnChildPtrs(const FunctionExpression &fn) {
 	return out;
 }
 
-inline unique_ptr<ParsedExpression> TakeFnArgExprImpl(FunctionArgument &arg, int) {
+template <class ARG>
+auto TakeFnArgExprImpl(ARG &arg, int) -> decltype(std::move(arg.GetExpressionMutable())) {
 	return std::move(arg.GetExpressionMutable());
 }
-inline unique_ptr<ParsedExpression> TakeFnArgExprImpl(unique_ptr<ParsedExpression> &arg, long) {
+template <class ARG>
+auto TakeFnArgExprImpl(ARG &arg, long) -> decltype(std::move(arg)) {
 	return std::move(arg);
 }
 template <class ARG>
@@ -297,21 +299,51 @@ vector<string> SplitCommaOptions(const string &csv) {
 	return out;
 }
 
+template <class CTE>
+auto GetCteNodeMutImpl(CTE &cte, int) -> decltype(cte.query_node.get()) {
+	return cte.query_node.get();
+}
+template <class CTE>
+auto GetCteNodeMutImpl(CTE &cte, long) -> decltype(cte.query->node.get()) {
+	return cte.query ? cte.query->node.get() : nullptr;
+}
+
 unique_ptr<ParsedExpression> ParseSingleExpression(ClientContext &context, const string &expr_sql) {
-	Parser parser(context);
-	parser.ParseQuery("SELECT " + expr_sql);
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+	try {
+		auto stmts = duckdb_compat::ParseStatements(context, "SELECT " + expr_sql);
+		if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
+			return nullptr;
+		}
+		auto &stmt = stmts[0]->Cast<SelectStatement>();
+		if (!stmt.node || stmt.node->type != QueryNodeType::SELECT_NODE) {
+			return nullptr;
+		}
+		auto &snode = stmt.node->Cast<SelectNode>();
+		if (snode.select_list.size() != 1) {
+			return nullptr;
+		}
+		return std::move(snode.select_list[0]);
+	} catch (...) {
 		return nullptr;
 	}
-	auto &stmt = parser.statements[0]->Cast<SelectStatement>();
-	if (!stmt.node || stmt.node->type != QueryNodeType::SELECT_NODE) {
-		return nullptr;
+}
+
+unique_ptr<TableRef> MakeTableRefFromName(ClientContext &context, const string &table_name, const string &alias) {
+	auto stmts = duckdb_compat::ParseStatements(context, "SELECT * FROM " + table_name);
+	if (stmts.size() == 1 && stmts[0]->type == StatementType::SELECT_STATEMENT) {
+		auto &stmt = stmts[0]->Cast<SelectStatement>();
+		if (stmt.node && stmt.node->type == QueryNodeType::SELECT_NODE) {
+			auto &snode = stmt.node->Cast<SelectNode>();
+			if (snode.from_table && snode.from_table->type == TableReferenceType::BASE_TABLE) {
+				snode.from_table->alias = duckdb_compat::FunctionName(alias);
+				return std::move(snode.from_table);
+			}
+		}
 	}
-	auto &snode = stmt.node->Cast<SelectNode>();
-	if (snode.select_list.size() != 1) {
-		return nullptr;
-	}
-	return std::move(snode.select_list[0]);
+	auto bt = make_uniq<BaseTableRef>();
+	SetBaseTableName(*bt, table_name);
+	bt->alias = duckdb_compat::FunctionName(alias);
+	return bt;
 }
 
 bool ReferencesAnyAlias(const ParsedExpression &expr, const unordered_set<string> &pruned_aliases) {
@@ -373,13 +405,15 @@ void CollectTableRefNames(const TableRef &ref, vector<string> &out) {
 
 vector<string> ExecuteSubqueryOptions(ClientContext &context, const string &subquery_sql) {
 	// Verify single SELECT_STATEMENT before executing
-	Parser parser(context);
-	parser.ParseQuery(subquery_sql);
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+	auto stmts = duckdb_compat::ParseStatements(context, subquery_sql);
+	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("decide_sql: SUBQUERY_OPTIONS must be a single SELECT statement: %s", subquery_sql);
 	}
 	Connection conn(*context.db);
-	auto res = conn.Query(subquery_sql);
+	const string bounded_sql =
+	    "SELECT DISTINCT * FROM (" + stmts[0]->ToString() + ") __anofox_opts LIMIT " +
+	    std::to_string(SUBQUERY_OPTIONS_LIMIT);
+	auto res = conn.Query(bounded_sql);
 	if (res->HasError()) {
 		return {};
 	}
@@ -441,6 +475,9 @@ void TagParentOptional(const ParsedExpression &expr, const string &current_opt_i
 	    expr, [&](const ParsedExpression &child) { TagParentOptional(child, current_opt_id, child_to_opt, walk_idx); });
 }
 
+void ComputeParentOptionalsQueryNode(const QueryNode &node, unordered_map<string, string> &child_to_opt,
+                                      idx_t &walk_idx);
+
 void TagParentOptionalTableRef(const TableRef &ref, unordered_map<string, string> &child_to_opt, idx_t &walk_idx) {
 	switch (ref.type) {
 	case TableReferenceType::TABLE_FUNCTION: {
@@ -453,23 +490,39 @@ void TagParentOptionalTableRef(const TableRef &ref, unordered_map<string, string
 		}
 		break;
 	}
+	case TableReferenceType::SUBQUERY: {
+		const auto &sr = ref.Cast<SubqueryRef>();
+		if (sr.subquery && sr.subquery->node) {
+			ComputeParentOptionalsQueryNode(*sr.subquery->node, child_to_opt, walk_idx);
+		}
+		break;
+	}
 	case TableReferenceType::JOIN: {
 		const auto &jr = ref.Cast<JoinRef>();
 		if (jr.left) {
 			TagParentOptionalTableRef(*jr.left, child_to_opt, walk_idx);
 		}
 		string opt_id;
+		const ParsedExpression *opt_cond = nullptr;
 		if (jr.condition && jr.condition->GetExpressionType() == ExpressionType::FUNCTION) {
 			const auto &fn = jr.condition->Cast<FunctionExpression>();
 			const auto fname = StringUtil::Lower(GetFnName(fn));
-			if (fname == SENTINEL_OPT_JOIN || fname == SENTINEL_OPT_JOIN_USING) {
+			if (fname == SENTINEL_OPT_JOIN) {
+				opt_id = "__anofox_slot_" + std::to_string(walk_idx++);
+				auto children = GetFnChildPtrs(fn);
+				if (!children.empty()) {
+					opt_cond = children[0];
+				}
+			} else if (fname == SENTINEL_OPT_JOIN_USING) {
 				opt_id = "__anofox_slot_" + std::to_string(walk_idx++);
 			}
 		}
 		if (jr.right) {
 			TagParentOptionalTableRef(*jr.right, child_to_opt, walk_idx);
 		}
-		if (jr.condition && opt_id.empty()) {
+		if (opt_cond) {
+			TagParentOptional(*opt_cond, opt_id, child_to_opt, walk_idx);
+		} else if (jr.condition && opt_id.empty()) {
 			TagParentOptional(*jr.condition, "", child_to_opt, walk_idx);
 		}
 		break;
@@ -479,25 +532,46 @@ void TagParentOptionalTableRef(const TableRef &ref, unordered_map<string, string
 	}
 }
 
-void ComputeParentOptionals(const SelectNode &node, unordered_map<string, string> &child_to_opt, idx_t &walk_idx) {
-	if (node.from_table) {
-		TagParentOptionalTableRef(*node.from_table, child_to_opt, walk_idx);
-	}
-	for (const auto &expr : node.select_list) {
-		if (expr) {
-			TagParentOptional(*expr, "", child_to_opt, walk_idx);
+void ComputeParentOptionalsQueryNode(const QueryNode &node, unordered_map<string, string> &child_to_opt,
+                                      idx_t &walk_idx) {
+	for (const auto &cte : node.cte_map.map) {
+		if (cte.second) {
+			if (auto *cte_node = GetCteNodeMutImpl(const_cast<CommonTableExpressionInfo &>(*cte.second), 0)) {
+				ComputeParentOptionalsQueryNode(*cte_node, child_to_opt, walk_idx);
+			}
 		}
 	}
-	if (node.where_clause) {
-		TagParentOptional(*node.where_clause, "", child_to_opt, walk_idx);
-	}
-	if (node.having) {
-		TagParentOptional(*node.having, "", child_to_opt, walk_idx);
-	}
-	if (node.qualify) {
-		TagParentOptional(*node.qualify, "", child_to_opt, walk_idx);
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		const auto &sel = node.Cast<SelectNode>();
+		if (sel.from_table) {
+			TagParentOptionalTableRef(*sel.from_table, child_to_opt, walk_idx);
+		}
+		for (const auto &expr : sel.select_list) {
+			if (expr) {
+				TagParentOptional(*expr, "", child_to_opt, walk_idx);
+			}
+		}
+		if (sel.where_clause) {
+			TagParentOptional(*sel.where_clause, "", child_to_opt, walk_idx);
+		}
+		if (sel.having) {
+			TagParentOptional(*sel.having, "", child_to_opt, walk_idx);
+		}
+		if (sel.qualify) {
+			TagParentOptional(*sel.qualify, "", child_to_opt, walk_idx);
+		}
+	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		const auto &setop = node.Cast<SetOperationNode>();
+		for (const auto &child : setop.children) {
+			if (child) {
+				ComputeParentOptionalsQueryNode(*child, child_to_opt, walk_idx);
+			}
+		}
 	}
 	for (const auto &mod : node.modifiers) {
+		if (!mod) {
+			continue;
+		}
 		if (mod->type == ResultModifierType::ORDER_MODIFIER) {
 			for (const auto &ord : mod->Cast<OrderModifier>().orders) {
 				if (ord.expression) {
@@ -508,6 +582,9 @@ void ComputeParentOptionals(const SelectNode &node, unordered_map<string, string
 			const auto &lm = mod->Cast<LimitModifier>();
 			if (lm.limit) {
 				TagParentOptional(*lm.limit, "", child_to_opt, walk_idx);
+			}
+			if (lm.offset) {
+				TagParentOptional(*lm.offset, "", child_to_opt, walk_idx);
 			}
 		}
 	}
@@ -723,6 +800,30 @@ void RecordPrunedAliases(const TableRef &ref, unordered_set<string> &pruned) {
 	}
 }
 
+bool HasAggregateFunction(const ParsedExpression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
+		const auto &fn = expr.Cast<FunctionExpression>();
+		auto upper = StringUtil::Upper(GetFnName(fn));
+		static const unordered_set<string> aggs = {"SUM",        "AVG",       "COUNT",    "MIN",      "MAX",
+		                                           "MEDIAN",     "STDDEV",    "STDDEV_SAMP", "STDDEV_POP",
+		                                           "VARIANCE",   "VAR_SAMP",  "VAR_POP",  "STRING_AGG",
+		                                           "ARRAY_AGG",  "LIST",      "ANY_VALUE", "FIRST",   "LAST",
+		                                           "APPROX_COUNT_DISTINCT", "QUANTILE_CONT", "QUANTILE_DISC"};
+		if (aggs.count(upper)) {
+			return true;
+		}
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		if (!found && HasAggregateFunction(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+void SpecializeQueryNode(QueryNode &node, SpecializerState &st);
+
 unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerState &st) {
 	if (!ref) {
 		return nullptr;
@@ -744,11 +845,15 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 						chosen_table = ExtractStringArg(*children[1]);
 					}
 				}
-				auto bt = make_uniq<BaseTableRef>();
-				SetBaseTableName(*bt, chosen_table);
-				bt->alias = ref->alias;
-				return bt;
+				return MakeTableRefFromName(st.context, chosen_table, IdToStr(ref->alias));
 			}
+		}
+		return ref;
+	}
+	case TableReferenceType::SUBQUERY: {
+		auto &sr = ref->Cast<SubqueryRef>();
+		if (sr.subquery && sr.subquery->node) {
+			SpecializeQueryNode(*sr.subquery->node, st);
 		}
 		return ref;
 	}
@@ -783,6 +888,9 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 					RecordPrunedAliases(*jr.right, st.pruned_aliases);
 					SpecializeTableRef(std::move(jr.right), st);
 				}
+				if (real_cond) {
+					SpecializeExpr(std::move(real_cond), st);
+				}
 				return std::move(jr.left);
 			}
 			jr.right = SpecializeTableRef(std::move(jr.right), st);
@@ -808,53 +916,93 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 	}
 }
 
-void SpecializeSelectNode(SelectNode &node, SpecializerState &st) {
-	// Traversal order MUST match CollectSlotsFromQueryNode in decide_peg_dialect.cpp:
-	// 1. FROM / JOINs (populates st.pruned_aliases for pruned OPTIONAL_JOINs first!)
-	if (node.from_table) {
-		node.from_table = SpecializeTableRef(std::move(node.from_table), st);
-	}
-
-	// 2. SELECT list
-	vector<unique_ptr<ParsedExpression>> new_select;
-	unordered_set<string> surviving_aliases;
-	for (auto &expr : node.select_list) {
-		st.drop_current_item = false;
-		auto spec = SpecializeExpr(std::move(expr), st);
-		if (!st.drop_current_item && spec && !ReferencesAnyAlias(*spec, st.pruned_aliases)) {
-			auto al = GetExprAlias(*spec);
-			if (!al.empty()) {
-				surviving_aliases.insert(StringUtil::Lower(al));
+void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
+	for (auto &cte : qnode.cte_map.map) {
+		if (cte.second) {
+			if (auto *cte_node = GetCteNodeMutImpl(*cte.second, 0)) {
+				SpecializeQueryNode(*cte_node, st);
 			}
-			new_select.push_back(std::move(spec));
-		}
-	}
-	node.select_list = std::move(new_select);
-	if (node.select_list.empty()) {
-		node.select_list.push_back(make_uniq<StarExpression>());
-	}
-
-	// 3. WHERE
-	if (node.where_clause) {
-		node.where_clause = SpecializeExpr(std::move(node.where_clause), st);
-		if (node.where_clause && ReferencesAnyAlias(*node.where_clause, st.pruned_aliases)) {
-			node.where_clause.reset();
 		}
 	}
 
-	// 4. HAVING
-	if (node.having) {
-		node.having = SpecializeExpr(std::move(node.having), st);
-	}
+	unordered_set<string> surviving_aliases;
+	unordered_set<string> dropped_aliases;
+	if (qnode.type == QueryNodeType::SELECT_NODE) {
+		auto &node = qnode.Cast<SelectNode>();
+		// Traversal order MUST match CollectSlotsFromQueryNode in decide_peg_dialect.cpp:
+		// 1. FROM / JOINs (populates st.pruned_aliases for pruned OPTIONAL_JOINs first!)
+		if (node.from_table) {
+			node.from_table = SpecializeTableRef(std::move(node.from_table), st);
+		}
 
-	// 5. QUALIFY
-	if (node.qualify) {
-		node.qualify = SpecializeExpr(std::move(node.qualify), st);
+		// 2. SELECT list
+		vector<unique_ptr<ParsedExpression>> new_select;
+		bool any_agg = false;
+		for (auto &expr : node.select_list) {
+			string orig_al = expr ? GetExprAlias(*expr) : "";
+			st.drop_current_item = false;
+			auto spec = SpecializeExpr(std::move(expr), st);
+			if (!st.drop_current_item && spec && !ReferencesAnyAlias(*spec, st.pruned_aliases)) {
+				auto al = GetExprAlias(*spec);
+				if (!al.empty()) {
+					surviving_aliases.insert(StringUtil::Lower(al));
+				}
+				if (HasAggregateFunction(*spec)) {
+					any_agg = true;
+				}
+				new_select.push_back(std::move(spec));
+			} else if (!orig_al.empty()) {
+				dropped_aliases.insert(StringUtil::Lower(orig_al));
+			}
+		}
+		node.select_list = std::move(new_select);
+		if (node.select_list.empty()) {
+			node.select_list.push_back(make_uniq<StarExpression>());
+		}
+		// Drop GROUP BY ALL if no aggregate functions remain in SELECT
+		if (!any_agg && node.aggregate_handling == AggregateHandling::FORCE_AGGREGATES &&
+		    node.groups.group_expressions.empty()) {
+			node.aggregate_handling = AggregateHandling::STANDARD_HANDLING;
+		}
+
+		// 3. WHERE
+		if (node.where_clause) {
+			node.where_clause = SpecializeExpr(std::move(node.where_clause), st);
+			if (node.where_clause && ReferencesAnyAlias(*node.where_clause, st.pruned_aliases)) {
+				node.where_clause.reset();
+			}
+		}
+
+		// 4. HAVING
+		if (node.having) {
+			node.having = SpecializeExpr(std::move(node.having), st);
+			if (node.having && ReferencesAnyAlias(*node.having, st.pruned_aliases)) {
+				node.having.reset();
+			}
+		}
+
+		// 5. QUALIFY
+		if (node.qualify) {
+			node.qualify = SpecializeExpr(std::move(node.qualify), st);
+			if (node.qualify && ReferencesAnyAlias(*node.qualify, st.pruned_aliases)) {
+				node.qualify.reset();
+			}
+		}
+	} else if (qnode.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &setop = qnode.Cast<SetOperationNode>();
+		for (auto &child : setop.children) {
+			if (child) {
+				SpecializeQueryNode(*child, st);
+			}
+		}
 	}
 
 	// 6. Modifiers (ORDER BY, LIMIT)
 	vector<unique_ptr<ResultModifier>> new_mods;
-	for (auto &mod : node.modifiers) {
+	for (auto &mod : qnode.modifiers) {
+		if (!mod) {
+			continue;
+		}
 		if (mod->type == ResultModifierType::ORDER_MODIFIER) {
 			auto &om = mod->Cast<OrderModifier>();
 			vector<OrderByNode> new_orders;
@@ -875,16 +1023,16 @@ void SpecializeSelectNode(SelectNode &node, SpecializerState &st) {
 				}
 				ord.expression = SpecializeExpr(std::move(ord.expression), st);
 				if (ord.expression && !ReferencesAnyAlias(*ord.expression, st.pruned_aliases)) {
-					// If ORDER BY references an unqualified alias that was dropped (e.g. NONE), skip it
+					bool is_dropped_alias = false;
 					if (ord.expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 						auto names = GetColumnNameStrings(ord.expression->Cast<ColumnRefExpression>());
-						if (names.size() == 1 && !surviving_aliases.empty() &&
-						    !surviving_aliases.count(StringUtil::Lower(names[0]))) {
-							// Could be a table column, so keep unless we know it was a dropped alias.
-							// To be safe, keep table columns; only drop if it's clearly orphaned.
+						if (names.size() == 1 && dropped_aliases.count(StringUtil::Lower(names[0]))) {
+							is_dropped_alias = true;
 						}
 					}
-					new_orders.push_back(std::move(ord));
+					if (!is_dropped_alias) {
+						new_orders.push_back(std::move(ord));
+					}
 				}
 			}
 			if (!new_orders.empty()) {
@@ -896,6 +1044,9 @@ void SpecializeSelectNode(SelectNode &node, SpecializerState &st) {
 			if (lm.limit) {
 				lm.limit = SpecializeExpr(std::move(lm.limit), st);
 			}
+			if (lm.offset) {
+				lm.offset = SpecializeExpr(std::move(lm.offset), st);
+			}
 			if (lm.limit) {
 				new_mods.push_back(std::move(mod));
 			}
@@ -903,7 +1054,7 @@ void SpecializeSelectNode(SelectNode &node, SpecializerState &st) {
 			new_mods.push_back(std::move(mod));
 		}
 	}
-	node.modifiers = std::move(new_mods);
+	qnode.modifiers = std::move(new_mods);
 }
 
 string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals &literals,
@@ -963,13 +1114,12 @@ string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals
 
 unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out) {
 	try {
-		Parser parser(context);
-		parser.ParseQuery(sql);
-		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		auto stmts = duckdb_compat::ParseStatements(context, sql);
+		if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
 			error_out = "Expected a single SELECT statement";
 			return nullptr;
 		}
-		auto stmt = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+		auto stmt = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(stmts[0]));
 		auto bind_check = [&]() {
 			auto copy = unique_ptr_cast<SQLStatement, SelectStatement>(stmt->Copy());
 			auto binder = Binder::CreateBinder(context);
@@ -1001,11 +1151,13 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	if (options.template_sql.has_value() && !options.template_sql->empty()) {
 		template_sql = *options.template_sql;
 	} else {
-		// Stage 1: Introspect catalog and select primary relation
+		// Stage 1: Introspect catalog without sampling every table; only winner + FK neighbors are sampled below.
 		vector<string> skipped_notes;
 		vector<DecideSqlRelation> relations;
+		DecideSqlScope introspect_scope = options.scope;
+		introspect_scope.sample_values = false;
 		auto introspect = [&]() {
-			relations = DecideIntrospectCatalog(context, options.scope, &skipped_notes);
+			relations = DecideIntrospectCatalog(context, introspect_scope, &skipped_notes);
 		};
 		if (context.transaction.HasActiveTransaction()) {
 			introspect();
@@ -1134,9 +1286,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 	// Map child slots to their enclosing optional clause (if any)
 	unordered_map<string, string> child_to_opt;
-	if (parsed.statement->node && parsed.statement->node->type == QueryNodeType::SELECT_NODE) {
+	if (parsed.statement->node) {
 		idx_t walk_idx = 0;
-		ComputeParentOptionals(parsed.statement->node->Cast<SelectNode>(), child_to_opt, walk_idx);
+		ComputeParentOptionalsQueryNode(*parsed.statement->node, child_to_opt, walk_idx);
 	}
 
 	// Prepare SlotMeta & execute SUBQUERY_OPTIONS
@@ -1187,11 +1339,26 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				if (literals.date_spans.empty()) {
 					mark_parent_false(m);
 				} else if (literals.date_spans.size() == 1) {
-					string iso = DateSlotBoundIso(s.slot_name, literals.date_spans[0], date_slot_idx > 0);
-					ResolvedSlotValue rv;
-					rv.chosen_str = iso;
-					rv.expr_override = MakeDateConstant(iso);
-					resolved[s.sentinel_id] = std::move(rv);
+					const auto &span = literals.date_spans[0];
+					string iso = DateSlotBoundIso(s.slot_name, span, date_slot_idx > 0);
+					if (iso.empty()) {
+						// Open-ended span (e.g. "since Jan 2025" has from_iso only):
+						// if slot asks for upper bound and it's empty, fall back to non-empty bound or prune optional
+						if (!m.parent_optional_id.empty()) {
+							mark_parent_false(m);
+							date_slot_idx++;
+							continue;
+						}
+						iso = !span.from_iso.empty() ? span.from_iso : span.to_iso;
+					}
+					if (iso.empty()) {
+						mark_parent_false(m);
+					} else {
+						ResolvedSlotValue rv;
+						rv.chosen_str = iso;
+						rv.expr_override = MakeDateConstant(iso);
+						resolved[s.sentinel_id] = std::move(rv);
+					}
 				}
 				date_slot_idx++;
 			} else if (s.typed_kind == "NUMBER") {
@@ -1206,11 +1373,22 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				if (literals.numbers.empty() || (in_limit && !has_limit_num) ||
 				    (!in_limit && !m.parent_optional_id.empty() && !has_filter_num)) {
 					mark_parent_false(m);
-				} else if (literals.numbers.size() == 1) {
-					ResolvedSlotValue rv;
-					rv.chosen_str = literals.numbers[0].raw;
-					rv.expr_override = MakeNumberConstant(literals.numbers[0]);
-					resolved[s.sentinel_id] = std::move(rv);
+				} else {
+					vector<DecideNumberCandidate> matching;
+					for (const auto &n : literals.numbers) {
+						if (in_limit ? n.looks_like_limit : !n.looks_like_limit) {
+							matching.push_back(n);
+						}
+					}
+					if (matching.empty()) {
+						matching = literals.numbers;
+					}
+					if (matching.size() == 1) {
+						ResolvedSlotValue rv;
+						rv.chosen_str = matching[0].raw;
+						rv.expr_override = MakeNumberConstant(matching[0]);
+						resolved[s.sentinel_id] = std::move(rv);
+					}
 				}
 			} else if (s.typed_kind == "TEXT") {
 				if (literals.strings.empty()) {
@@ -1305,12 +1483,31 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				q.instruction = "Should boolean parameter '" + s.slot_name + "' be true?";
 				add = true;
 			} else if (s.typed_kind == "NUMBER" && literals.numbers.size() >= 2) {
-				q.kind = "choice";
-				q.instruction = "Which number from the prompt belongs in '" + s.slot_name + "'?";
-				for (const auto &n : literals.numbers) {
-					q.options.push_back(n.raw + (n.context_hint.empty() ? "" : " (" + n.context_hint + ")"));
+				bool in_limit = false;
+				if (!m.parent_optional_id.empty()) {
+					auto pit = id_to_meta.find(m.parent_optional_id);
+					if (pit != id_to_meta.end() &&
+					    metas[pit->second].slot.kind == DecideSlotKind::OPTIONAL_LIMIT) {
+						in_limit = true;
+					}
 				}
-				add = true;
+				vector<DecideNumberCandidate> matching;
+				for (const auto &n : literals.numbers) {
+					if (in_limit ? n.looks_like_limit : !n.looks_like_limit) {
+						matching.push_back(n);
+					}
+				}
+				if (matching.empty()) {
+					matching = literals.numbers;
+				}
+				if (matching.size() >= 2) {
+					q.kind = "choice";
+					q.instruction = "Which number from the prompt belongs in '" + s.slot_name + "'?";
+					for (const auto &n : matching) {
+						q.options.push_back(n.context_hint.empty() ? n.raw : n.context_hint);
+					}
+					add = true;
+				}
 			} else if (s.typed_kind == "DATE" && literals.date_spans.size() >= 2) {
 				q.kind = "choice";
 				q.instruction = "Which date span from the prompt belongs in '" + s.slot_name + "'?";
@@ -1360,14 +1557,61 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				rv.bool_val = (ans.probability >= 0.5);
 				rv.chosen_str = rv.bool_val ? "true" : "false";
 				prob_sum += rv.bool_val ? ans.probability : (1.0 - ans.probability);
+				if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "BOOL") {
+					rv.expr_override = duckdb_compat::ParsedConstant(Value::BOOLEAN(rv.bool_val));
+				}
 			} else {
-				rv.chosen_str = ans.choice;
+				// Validate model choice against declared options (security: never trust arbitrary strings)
+				string validated_choice;
+				for (const auto &opt : batch[i].options) {
+					if (opt == ans.choice || StringUtil::CIEquals(opt, ans.choice)) {
+						validated_choice = opt;
+						break;
+					}
+				}
+				if (validated_choice.empty()) {
+					throw InvalidInputException(
+					    "decide_sql: model returned invalid choice '%s' for slot '%s' (not in declared options)",
+					    ans.choice, s.slot_name.empty() ? s.sentinel_id : s.slot_name);
+				}
+
+				// Stage 2 near-tie detection on active required multi-option slots
+				bool is_required_choice =
+				    (s.kind == DecideSlotKind::TABLE_CHOICE || s.kind == DecideSlotKind::CALL_CHOICE ||
+				     (s.kind == DecideSlotKind::CHOICE_EXPR && !s.allow_none) ||
+				     (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.parent_optional_id.empty()));
+				if (is_required_choice && batch[i].options.size() >= 2 && options.min_confidence > 0.0) {
+					vector<pair<string, double>> dist = ans.distribution;
+					std::sort(dist.begin(), dist.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+					double top1 = dist.empty() ? ans.probability : dist[0].second;
+					double top2 = dist.size() >= 2 ? dist[1].second : 0.0;
+					if (top1 - top2 < 0.08) {
+						result.status = "needs_clarification";
+						result.has_sql = false;
+						result.has_clarification = true;
+						result.confidence = top1;
+						std::ostringstream clar;
+						clar << "Ambiguous choice for slot '" << (s.slot_name.empty() ? s.sentinel_id : s.slot_name)
+						     << "': ";
+						for (idx_t k = 0; k < std::min<idx_t>(dist.size(), 3); k++) {
+							if (k > 0) {
+								clar << ", ";
+							}
+							clar << "'" << dist[k].first << "' (" << StringUtil::Format("%.2f", dist[k].second) << ")";
+						}
+						clar << ". Please clarify your question.";
+						result.clarification = clar.str();
+						result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+						return result;
+					}
+				}
+
+				rv.chosen_str = validated_choice;
 				prob_sum += ans.probability;
 				if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "NUMBER") {
-					// Match back to DecideNumberCandidate
 					for (const auto &n : literals.numbers) {
-						string label = n.raw + (n.context_hint.empty() ? "" : " (" + n.context_hint + ")");
-						if (label == ans.choice || n.raw == ans.choice) {
+						string label = n.context_hint.empty() ? n.raw : n.context_hint;
+						if (label == validated_choice || n.raw == validated_choice) {
 							rv.chosen_str = n.raw;
 							rv.expr_override = MakeNumberConstant(n);
 							break;
@@ -1376,15 +1620,20 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				} else if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "DATE") {
 					for (const auto &d : literals.date_spans) {
 						string label = d.from_iso + " .. " + d.to_iso + " (" + d.label + ")";
-						if (label == ans.choice) {
+						if (label == validated_choice) {
 							string iso = DateSlotBoundIso(s.slot_name, d, false);
+							if (iso.empty()) {
+								iso = !d.from_iso.empty() ? d.from_iso : d.to_iso;
+							}
 							rv.chosen_str = iso;
-							rv.expr_override = MakeDateConstant(iso);
+							if (!iso.empty()) {
+								rv.expr_override = MakeDateConstant(iso);
+							}
 							break;
 						}
 					}
 				} else if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "TEXT") {
-					rv.expr_override = duckdb_compat::ParsedConstant(Value(ans.choice));
+					rv.expr_override = duckdb_compat::ParsedConstant(Value(validated_choice));
 				}
 			}
 			prob_count++;
@@ -1405,9 +1654,10 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 	// Specialize the SelectStatement AST
 	SpecializerState st {context, resolved};
-	if (parsed.statement->node && parsed.statement->node->type == QueryNodeType::SELECT_NODE) {
-		SpecializeSelectNode(parsed.statement->node->Cast<SelectNode>(), st);
-		if (parsed.statement->node->Cast<SelectNode>().from_table) {
+	if (parsed.statement->node) {
+		SpecializeQueryNode(*parsed.statement->node, st);
+		if (parsed.statement->node->type == QueryNodeType::SELECT_NODE &&
+		    parsed.statement->node->Cast<SelectNode>().from_table) {
 			CollectTableRefNames(*parsed.statement->node->Cast<SelectNode>().from_table, result.tables);
 		}
 	}

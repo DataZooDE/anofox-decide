@@ -474,6 +474,7 @@ static arena_ptr<TransformResultValue> TransformDecideWithOptionExpr(PEGTransfor
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	auto name_id = transformer.Transform<Identifier>(list_pr, 0);
 	auto val_expr = transformer.Transform<unique_ptr<ParsedExpression>>(list_pr, 2);
+	val_expr->SetAlias(name_id);
 	FunctionArgument arg(name_id, std::move(val_expr));
 	return transformer.MakeResult<FunctionArgument>(std::move(arg));
 }
@@ -505,7 +506,9 @@ static arena_ptr<TransformResultValue> TransformDecideSelectAtomExpr(PEGTransfor
 	auto &tmpl_opt = list_pr.Child<OptionalParseResult>(4);
 	if (tmpl_opt.HasResult()) {
 		auto tmpl_stmt = transformer.Transform<unique_ptr<SelectStatement>>(tmpl_opt.GetResult());
-		fn_args.emplace_back(Identifier("template"), ConstantExpression::String(tmpl_stmt->ToString()));
+		auto tmpl_expr = ConstantExpression::String(tmpl_stmt->ToString());
+		tmpl_expr->SetAlias(Identifier("template"));
+		fn_args.emplace_back(Identifier("template"), std::move(tmpl_expr));
 	}
 
 	auto tf_ref = make_uniq<TableFunctionRef>();

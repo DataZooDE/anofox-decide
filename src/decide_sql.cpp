@@ -2,6 +2,7 @@
 
 #include "anofox_function_alias.hpp"
 #include "decide_function_docs.hpp"
+#include "decide_provider.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "duckdb/common/exception.hpp"
@@ -74,7 +75,7 @@ DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char
 				}
 			}
 		} else if (key == "min_confidence") {
-			opts.min_confidence = DoubleValue::Get(val);
+			opts.min_confidence = RequireThresholdDouble(DoubleValue::Get(val), func_name);
 		} else if (key == "sample_values") {
 			opts.scope.sample_values = BooleanValue::Get(val);
 		} else if (key == "sample_limit") {
@@ -153,8 +154,15 @@ void DecideSqlScan(ClientContext &context, TableFunctionInput &data, DataChunk &
 
 	vector<Value> keys;
 	vector<Value> vals;
+	unordered_set<string> seen_keys;
 	for (const auto &kv : r.slots) {
-		keys.emplace_back(kv.first);
+		string base = kv.first.empty() ? "slot" : kv.first;
+		string uniq_key = base;
+		idx_t suffix = 2;
+		while (!seen_keys.insert(uniq_key).second) {
+			uniq_key = base + "_" + std::to_string(suffix++);
+		}
+		keys.emplace_back(uniq_key);
 		vals.emplace_back(kv.second);
 	}
 	output.SetValue(4, 0, Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(vals)));
@@ -178,7 +186,11 @@ unique_ptr<TableRef> DecideQueryBindReplace(ClientContext &context, TableFunctio
 	if (res.status != "ok" || !res.bind_ok) {
 		string detail = res.has_clarification ? res.clarification : res.bind_error;
 		if (detail.empty()) {
-			detail = "confidence=" + StringUtil::Format("%.2f", res.confidence);
+			if (res.status == "fallback_recommended") {
+				detail = "final intent verification failed (verify := true)";
+			} else {
+				detail = "confidence=" + StringUtil::Format("%.2f", res.confidence);
+			}
 		}
 		throw InvalidInputException(
 		    "decide_query failed with status '%s': %s. Inspect the generated query with: SELECT * FROM decide_sql(%s)",
@@ -203,13 +215,23 @@ string BuildScaffoldTemplate(ClientContext &context, const DecideSqlScope &scope
 	}
 	auto primary = relations[0];
 	vector<DecideSqlRelation> neighbors;
+	unordered_set<string> neighbor_seen;
+	neighbor_seen.insert(StringUtil::Lower(primary.display_name));
 	auto matches_rel = [](const DecideSqlRelation &r, const string &target) {
 		return StringUtil::CIEquals(r.name, target) || StringUtil::CIEquals(r.display_name, target) ||
 		       StringUtil::CIEquals(r.qualified_sql, target);
 	};
 	for (const auto &fk : primary.foreign_keys) {
 		for (const auto &rel : relations) {
-			if (matches_rel(rel, fk.to_relation)) {
+			if (matches_rel(rel, fk.to_relation) && neighbor_seen.insert(StringUtil::Lower(rel.display_name)).second) {
+				neighbors.push_back(rel);
+			}
+		}
+	}
+	for (const auto &rel : relations) {
+		for (const auto &fk : rel.foreign_keys) {
+			if (matches_rel(primary, fk.to_relation) &&
+			    neighbor_seen.insert(StringUtil::Lower(rel.display_name)).second) {
 				neighbors.push_back(rel);
 			}
 		}
@@ -224,10 +246,8 @@ string BuildScaffoldTemplate(ClientContext &context, const DecideSqlScope &scope
 }
 
 void DecideSqlTemplate0Fun(DataChunk &args, ExpressionState &state, Vector &result) {
-	(void)args;
 	auto tpl = BuildScaffoldTemplate(state.GetContext(), DecideSqlScope {});
-	result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, tpl);
+	duckdb_compat::ReferenceValue(result, Value(tpl), args.size());
 }
 
 void DecideSqlTemplate1Fun(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -270,7 +290,12 @@ void DecideSqlTemplate5Fun(DataChunk &args, ExpressionState &state, Vector &resu
 				scope.sample_limit = static_cast<idx_t>(lim);
 			}
 		}
-		result.SetValue(row, Value(BuildScaffoldTemplate(ctx, scope)));
+		auto tpl = BuildScaffoldTemplate(ctx, scope);
+		if (args.size() == 1) {
+			duckdb_compat::ReferenceValue(result, Value(tpl), 1);
+		} else {
+			result.SetValue(row, Value(tpl));
+		}
 	}
 }
 
@@ -341,7 +366,9 @@ void RegisterDecideSql(ExtensionLoader &loader) {
 		ScalarFunctionSet set("anofox_decide_sql_template");
 		set.AddFunction(ScalarFunction("anofox_decide_sql_template", {}, V, DecideSqlTemplate0Fun));
 		set.AddFunction(ScalarFunction("anofox_decide_sql_template", {V}, V, DecideSqlTemplate1Fun));
-		set.AddFunction(ScalarFunction("anofox_decide_sql_template", {V, V, LV, B, BI}, V, DecideSqlTemplate5Fun));
+		ScalarFunction sf5("anofox_decide_sql_template", {V, V, LV, B, BI}, V, DecideSqlTemplate5Fun);
+		duckdb_compat::SetNullHandling(sf5, FunctionNullHandling::SPECIAL_HANDLING);
+		set.AddFunction(std::move(sf5));
 
 		RegisterScalarFunctionSetWithAlias(
 		    loader, std::move(set), "decide_sql_template",
