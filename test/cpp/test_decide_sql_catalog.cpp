@@ -1,0 +1,320 @@
+#include "catch.hpp"
+#include "decide_sql_catalog.hpp"
+
+#include "duckdb.hpp"
+#include "duckdb_compat.hpp"
+
+#include <algorithm>
+
+using namespace duckdb;
+using namespace duckdb::anofox;
+using Catch::Matchers::Contains;
+
+namespace {
+
+[[maybe_unused]] QueryResult &Res(QueryResult &r) {
+	return r;
+}
+template <class RESULT>
+[[maybe_unused]] QueryResult &Res(unique_ptr<RESULT> &r) {
+	return *r;
+}
+template <class RESULT>
+[[maybe_unused]] QueryResult &Res(unique_ptr<RESULT> &&r) {
+	static thread_local unique_ptr<QueryResult> keep;
+	keep = std::move(r);
+	return *keep;
+}
+#define REQUIRE_NO_FAIL(x)                                                                                             \
+	do {                                                                                                               \
+		auto &nf_result = Res(x);                                                                                      \
+		INFO(nf_result.GetError());                                                                                    \
+		REQUIRE(!nf_result.HasError());                                                                                \
+	} while (0)
+
+const DecideSqlRelation *FindRel(const vector<DecideSqlRelation> &rels, const string &name,
+                                 const string &catalog = "") {
+	for (const auto &rel : rels) {
+		if (StringUtil::CIEquals(rel.name, name) &&
+		    (catalog.empty() || StringUtil::CIEquals(rel.catalog, catalog))) {
+			return &rel;
+		}
+	}
+	return nullptr;
+}
+
+const DecideSqlColumn *FindCol(const DecideSqlRelation &rel, const string &name) {
+	for (const auto &col : rel.columns) {
+		if (StringUtil::CIEquals(col.name, name)) {
+			return &col;
+		}
+	}
+	return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("DecideIntrospectCatalog discovers tables, views, comments, PKs, FKs, and attached catalogs",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE vendors (
+			vendor_id INTEGER PRIMARY KEY,
+			name VARCHAR NOT NULL,
+			tier VARCHAR
+		);
+		COMMENT ON TABLE vendors IS 'Approved corporate vendors';
+		COMMENT ON COLUMN vendors.name IS 'Vendor legal name';
+
+		CREATE TABLE departments (
+			department_id INTEGER PRIMARY KEY,
+			name VARCHAR NOT NULL
+		);
+
+		CREATE TABLE card_spend (
+			spend_id BIGINT PRIMARY KEY,
+			vendor_id INTEGER REFERENCES vendors(vendor_id),
+			department_id INTEGER REFERENCES departments(department_id),
+			spend_date DATE,
+			amount DOUBLE,
+			is_reimbursable BOOLEAN,
+			category VARCHAR,
+			notes VARCHAR
+		);
+		COMMENT ON TABLE card_spend IS 'Corporate credit card transactions';
+		COMMENT ON COLUMN card_spend.amount IS 'Transaction amount in USD';
+
+		INSERT INTO vendors VALUES (1, 'Acme Corp', 'gold'), (2, 'Globex', 'silver');
+		INSERT INTO departments VALUES (10, 'Engineering'), (20, 'Sales');
+		INSERT INTO card_spend VALUES
+			(100, 1, 10, DATE '2025-03-15', 1250.50, true, 'Software', 'Annual license'),
+			(101, 2, 20, DATE '2025-04-01', 300.00, false, 'Travel', NULL);
+
+		CREATE VIEW engineering_spend AS
+		SELECT s.spend_id, s.amount, v.name AS vendor_name
+		FROM card_spend s
+		JOIN vendors v ON s.vendor_id = v.vendor_id
+		WHERE s.department_id = 10;
+		COMMENT ON VIEW engineering_spend IS 'Spend filtered to Engineering';
+
+		ATTACH ':memory:' AS ext_db;
+		CREATE TABLE ext_db.main.invoices (
+			invoice_id INTEGER PRIMARY KEY,
+			total_due DECIMAL(12, 2),
+			issued_at TIMESTAMP
+		);
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.sample_values = false;
+	vector<string> skipped_notes;
+	auto rels = DecideIntrospectCatalog(*con.context, scope, &skipped_notes);
+	con.context->transaction.Commit();
+
+	// System/internal catalogs and schemas must be excluded.
+	for (const auto &rel : rels) {
+		REQUIRE(!StringUtil::CIEquals(rel.catalog, "system"));
+		REQUIRE(!StringUtil::CIEquals(rel.schema, "information_schema"));
+		REQUIRE(!StringUtil::CIEquals(rel.schema, "pg_catalog"));
+	}
+
+	auto *vendors = FindRel(rels, "vendors");
+	auto *departments = FindRel(rels, "departments");
+	auto *card_spend = FindRel(rels, "card_spend");
+	auto *eng_view = FindRel(rels, "engineering_spend");
+	auto *invoices = FindRel(rels, "invoices", "ext_db");
+
+	REQUIRE(vendors != nullptr);
+	REQUIRE(departments != nullptr);
+	REQUIRE(card_spend != nullptr);
+	REQUIRE(eng_view != nullptr);
+	REQUIRE(invoices != nullptr);
+
+	// Table vs View flags & comments
+	REQUIRE(!vendors->is_view);
+	REQUIRE(vendors->comment == "Approved corporate vendors");
+	REQUIRE(card_spend->comment == "Corporate credit card transactions");
+	REQUIRE(eng_view->is_view);
+	REQUIRE(eng_view->comment == "Spend filtered to Engineering");
+
+	// Qualified SQL quoting
+	REQUIRE_THAT(invoices->qualified_sql, Contains("\"ext_db\""));
+	REQUIRE_THAT(invoices->qualified_sql, Contains("\"invoices\""));
+
+	// Columns, categories, PKs, and comments
+	auto *v_id = FindCol(*vendors, "vendor_id");
+	auto *v_name = FindCol(*vendors, "name");
+	REQUIRE(v_id != nullptr);
+	REQUIRE(v_id->is_pk);
+	REQUIRE(v_id->category == "numeric");
+	REQUIRE(v_name != nullptr);
+	REQUIRE(!v_name->is_pk);
+	REQUIRE(v_name->category == "string");
+	REQUIRE(v_name->comment == "Vendor legal name");
+
+	auto *s_date = FindCol(*card_spend, "spend_date");
+	auto *s_amt = FindCol(*card_spend, "amount");
+	auto *s_reimb = FindCol(*card_spend, "is_reimbursable");
+	auto *s_cat = FindCol(*card_spend, "category");
+	REQUIRE(s_date != nullptr);
+	REQUIRE(s_date->category == "temporal");
+	REQUIRE(s_amt != nullptr);
+	REQUIRE(s_amt->category == "numeric");
+	REQUIRE(s_amt->comment == "Transaction amount in USD");
+	REQUIRE(s_reimb != nullptr);
+	REQUIRE(s_reimb->category == "boolean");
+	REQUIRE(s_cat != nullptr);
+	REQUIRE(s_cat->category == "string");
+	REQUIRE(s_cat->sample_values.empty());
+
+	// View columns
+	auto *vw_amt = FindCol(*eng_view, "amount");
+	auto *vw_vname = FindCol(*eng_view, "vendor_name");
+	REQUIRE(vw_amt != nullptr);
+	REQUIRE(vw_amt->category == "numeric");
+	REQUIRE(vw_vname != nullptr);
+	REQUIRE(vw_vname->category == "string");
+
+	// Foreign key edges: outgoing on card_spend, incoming on vendors & departments
+	REQUIRE(card_spend->foreign_keys.size() == 2);
+	REQUIRE(!vendors->foreign_keys.empty());
+	REQUIRE(!departments->foreign_keys.empty());
+
+	bool found_vendor_fk = false;
+	for (const auto &fk : card_spend->foreign_keys) {
+		if (StringUtil::CIEquals(fk.to_relation, vendors->qualified_sql) ||
+		    StringUtil::CIEquals(fk.to_relation, vendors->display_name) ||
+		    fk.to_relation.find("vendors") != string::npos) {
+			found_vendor_fk = true;
+			REQUIRE(fk.from_columns == vector<string> {"vendor_id"});
+			REQUIRE(fk.to_columns == vector<string> {"vendor_id"});
+		}
+	}
+	REQUIRE(found_vendor_fk);
+
+	// OptionDescription contains relation name, comment, and key columns
+	auto desc = card_spend->OptionDescription();
+	REQUIRE_THAT(desc, Contains("card_spend"));
+	REQUIRE_THAT(desc, Contains("Corporate credit card transactions"));
+	REQUIRE_THAT(desc, Contains("amount"));
+
+	// Scope filtering by catalog & tables
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope ext_scope;
+	ext_scope.catalog = "ext_db";
+	auto ext_rels = DecideIntrospectCatalog(*con.context, ext_scope);
+	con.context->transaction.Commit();
+	REQUIRE(ext_rels.size() == 1);
+	REQUIRE(StringUtil::CIEquals(ext_rels[0].name, "invoices"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope tbl_scope;
+	tbl_scope.tables = {"vendors", "card_spend"};
+	auto tbl_rels = DecideIntrospectCatalog(*con.context, tbl_scope);
+	con.context->transaction.Commit();
+	REQUIRE(tbl_rels.size() == 2);
+}
+
+TEST_CASE("DecideIntrospectCatalog sample_values=false vs sample_values=true",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE items (
+			id INTEGER PRIMARY KEY,
+			category VARCHAR,
+			status ENUM('open', 'closed', 'pending'),
+			price DOUBLE
+		);
+		INSERT INTO items VALUES
+			(1, 'Books', 'open', 19.99),
+			(2, 'Electronics', 'closed', 299.00),
+			(3, 'Books', 'pending', 12.50),
+			(4, NULL, 'open', 5.00);
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope no_sample;
+	no_sample.tables = {"items"};
+	no_sample.sample_values = false;
+	auto rels_no_sample = DecideIntrospectCatalog(*con.context, no_sample);
+	con.context->transaction.Commit();
+
+	REQUIRE(rels_no_sample.size() == 1);
+	auto *cat_no = FindCol(rels_no_sample[0], "category");
+	auto *stat_no = FindCol(rels_no_sample[0], "status");
+	REQUIRE(cat_no != nullptr);
+	REQUIRE(cat_no->sample_values.empty());
+	REQUIRE(stat_no != nullptr);
+	REQUIRE(stat_no->sample_values.empty());
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope with_sample;
+	with_sample.tables = {"items"};
+	with_sample.sample_values = true;
+	with_sample.sample_limit = 2;
+	auto rels_sample = DecideIntrospectCatalog(*con.context, with_sample);
+	con.context->transaction.Commit();
+
+	REQUIRE(rels_sample.size() == 1);
+	auto *cat_yes = FindCol(rels_sample[0], "category");
+	auto *stat_yes = FindCol(rels_sample[0], "status");
+	auto *price_yes = FindCol(rels_sample[0], "price");
+	REQUIRE(cat_yes != nullptr);
+	REQUIRE(cat_yes->sample_values == vector<string> {"Books", "Electronics"});
+	REQUIRE(stat_yes != nullptr);
+	REQUIRE(stat_yes->sample_values.size() == 2); // sorted, limited to 2: 'closed', 'open'
+	REQUIRE(stat_yes->sample_values == vector<string> {"closed", "open"});
+	REQUIRE(price_yes != nullptr);
+	REQUIRE(price_yes->sample_values.empty()); // numeric column not sampled
+}
+
+TEST_CASE("SynthesizeTablePegTemplate emits valid PEG SQL template with FK JOIN?, ?agg, WHERE?, AND?, GROUP BY ALL, ORDER BY, LIMIT?",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE vendors (
+			vendor_id INTEGER PRIMARY KEY,
+			name VARCHAR NOT NULL
+		);
+		CREATE TABLE card_spend (
+			spend_id BIGINT PRIMARY KEY,
+			vendor_id INTEGER REFERENCES vendors(vendor_id),
+			spend_date DATE,
+			amount DOUBLE,
+			category VARCHAR
+		);
+		INSERT INTO vendors VALUES (1, 'Acme');
+		INSERT INTO card_spend VALUES (1, 1, DATE '2025-03-01', 100.0, 'Software');
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.sample_values = true;
+	scope.sample_limit = 10;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	auto *card_spend = FindRel(rels, "card_spend");
+	auto *vendors = FindRel(rels, "vendors");
+	REQUIRE(card_spend != nullptr);
+	REQUIRE(vendors != nullptr);
+
+	auto tpl = SynthesizeTablePegTemplate(*card_spend, {*vendors}, scope);
+	REQUIRE_THAT(tpl, Contains("FROM "));
+	REQUIRE_THAT(tpl, Contains("JOIN? "));
+	REQUIRE_THAT(tpl, Contains("SELECT"));
+	REQUIRE_THAT(tpl, Contains("?agg[SUM, AVG, MIN, MAX, COUNT]("));
+	REQUIRE_THAT(tpl, Contains("WHERE? "));
+	REQUIRE_THAT(tpl, Contains("AND? "));
+	REQUIRE_THAT(tpl, Contains("GROUP BY ALL"));
+	REQUIRE_THAT(tpl, Contains("ORDER BY "));
+	REQUIRE_THAT(tpl, Contains("?dir[DESC, ASC]"));
+	REQUIRE_THAT(tpl, Contains("LIMIT? ?top_n:NUMBER"));
+}
