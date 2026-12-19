@@ -1,5 +1,4 @@
 #include "decide_peg_dialect.hpp"
-#include "decide_registration.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -17,6 +16,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -743,14 +743,15 @@ static arena_ptr<TransformProcess> TransformDecideOptionalAndTailProcess(PEGTran
 static arena_ptr<TransformResultValue> TransformDecideWhereClauseExpr(PEGTransformer &transformer,
                                                                       ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
-	const bool is_opt_where = list_pr.Child<OptionalParseResult>(1).HasResult();
-	auto first = transformer.Transform<unique_ptr<ParsedExpression>>(list_pr, 2);
+	auto kw_len = list_pr.GetChild(0).GetLength();
+	const bool is_opt_where = kw_len.IsValid() && kw_len.GetIndex() == 6; // "WHERE?" vs "WHERE"
+	auto first = transformer.Transform<unique_ptr<ParsedExpression>>(list_pr, 1);
 	if (is_opt_where) {
 		vector<unique_ptr<ParsedExpression>> w_args;
 		w_args.push_back(std::move(first));
 		first = make_uniq<FunctionExpression>(Identifier(SENTINEL_OPT_WHERE), std::move(w_args));
 	}
-	auto &tails_opt = list_pr.Child<OptionalParseResult>(3);
+	auto &tails_opt = list_pr.Child<OptionalParseResult>(2);
 	if (!tails_opt.HasResult()) {
 		return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(first));
 	}
@@ -811,8 +812,9 @@ static arena_ptr<TransformProcess> TransformDecideOrderByClauseProcess(PEGTransf
 static arena_ptr<TransformResultValue> TransformDecideLimitClauseExpr(PEGTransformer &transformer,
                                                                       ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
-	const bool is_opt_limit = list_pr.Child<OptionalParseResult>(1).HasResult();
-	auto limit_val = transformer.Transform<LimitPercentResult>(list_pr, 2);
+	auto kw_len = list_pr.GetChild(0).GetLength();
+	const bool is_opt_limit = kw_len.IsValid() && kw_len.GetIndex() == 6; // "LIMIT?" vs "LIMIT"
+	auto limit_val = transformer.Transform<LimitPercentResult>(list_pr, 1);
 	if (is_opt_limit) {
 		vector<unique_ptr<ParsedExpression>> args;
 		args.push_back(std::move(limit_val.expression));
@@ -841,11 +843,23 @@ public:
 		vector<MatcherToken> merged;
 		merged.reserve(tokens.size());
 		for (idx_t i = 0; i < tokens.size(); i++) {
-			if (i + 1 < tokens.size() && StringUtil::CIEquals(tokens[i].text, "AND") && tokens[i + 1].text == "?" &&
+			if (i + 1 < tokens.size() && tokens[i + 1].text == "?" &&
 			    tokens[i].offset + tokens[i].length == tokens[i + 1].offset) {
-				merged.emplace_back("AND?", tokens[i].offset, TokenType::KEYWORD);
-				i++;
-				continue;
+				if (StringUtil::CIEquals(tokens[i].text, "AND")) {
+					merged.emplace_back("AND?", tokens[i].offset, TokenType::KEYWORD);
+					i++;
+					continue;
+				}
+				if (StringUtil::CIEquals(tokens[i].text, "WHERE")) {
+					merged.emplace_back("WHERE?", tokens[i].offset, TokenType::KEYWORD);
+					i++;
+					continue;
+				}
+				if (StringUtil::CIEquals(tokens[i].text, "LIMIT")) {
+					merged.emplace_back("LIMIT?", tokens[i].offset, TokenType::KEYWORD);
+					i++;
+					continue;
+				}
 			}
 			merged.push_back(std::move(tokens[i]));
 		}
@@ -885,10 +899,8 @@ public:
 		g.PrependChoice("JoinClause", "DecideOptionalJoin");
 
 		// 4. Function & Expression slots (before Parameter so plain '?' still works)
-		g.AddRule(
-		    "DecideSlotCall <- '?' ColLabel? '[' List(QualifiedName) ']' FunctionExpressionArguments "
-		    "WithinGroupClause? FilterClause? OverClause?",
-		    TransformDecideSlotCallProcess);
+		g.AddRule("DecideSlotCall <- '?' ColLabel? '[' List(QualifiedName) ']' FunctionExpressionArguments",
+		          TransformDecideSlotCallProcess);
 		g.AddRule("DecideSlotChoiceExpr <- '?' ColLabel? '[' List(Expression) ']'", TransformDecideSlotChoiceProcess);
 		g.AddRule("DecideSlotSubqueryExpr <- '?' ColLabel? '(' SelectStatementInternal ')'",
 		          TransformDecideSlotSubqueryProcess);
@@ -900,14 +912,16 @@ public:
 
 		// 5. Optional WHERE / AND predicates (single sequence rule, zero choice ambiguity)
 		g.AddRule("DecideOptionalAndTail <- 'AND?' Expression", TransformDecideOptionalAndTailProcess);
-		g.ReplaceRule("WhereClause <- 'WHERE' '?'? Expression DecideOptionalAndTail*",
+		g.AddRule("DecideWhereKw <- 'WHERE?' / 'WHERE'");
+		g.ReplaceRule("WhereClause <- DecideWhereKw Expression DecideOptionalAndTail*",
 		              TransformDecideWhereClauseProcess);
 
 		// 6. Order direction slot & Optional LIMIT (single sequence rules)
 		g.AddRule("DecideOrderSlot <- '?' ColLabel? '[' List(DescOrAsc) ']'");
 		g.ReplaceRule("OrderByExpression <- Expression DecideOrderSlot? DescOrAsc? NullsFirstOrLast?",
 		              TransformDecideOrderByClauseProcess);
-		g.ReplaceRule("LimitClause <- 'LIMIT' '?'? LimitValue", TransformDecideLimitClauseProcess);
+		g.AddRule("DecideLimitKw <- 'LIMIT?' / 'LIMIT'");
+		g.ReplaceRule("LimitClause <- DecideLimitKw LimitValue", TransformDecideLimitClauseProcess);
 	}
 };
 
@@ -1044,7 +1058,7 @@ idx_t FindMatchingBracket(const vector<SqlToken> &toks, idx_t open_idx, const st
 			}
 		}
 	}
-	return toks.size();
+	throw ParserException("Unbalanced '%s' in DECIDE template", open_ch);
 }
 
 bool IsClauseBoundaryWord(const string &upper) {
@@ -1097,7 +1111,12 @@ vector<string> SplitTopLevelComma(const vector<SqlToken> &toks, idx_t start, idx
 
 bool IsJoinModifierWord(const string &u) {
 	return u == "LEFT" || u == "RIGHT" || u == "FULL" || u == "INNER" || u == "OUTER" || u == "SEMI" || u == "ANTI" ||
-	       u == "ASOF";
+	       u == "ASOF" || u == "NATURAL" || u == "CROSS" || u == "POSITIONAL";
+}
+
+bool IsOrderDirectionToken(const string &s) {
+	const auto u = StringUtil::Upper(s);
+	return u == "ASC" || u == "DESC" || u == "ASCENDING" || u == "DESCENDING";
 }
 
 string DesugarTokens(const vector<SqlToken> &toks) {
@@ -1106,6 +1125,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 	idx_t i = 0;
 	bool in_from_table_pos = false;
 	bool in_order_by = false;
+	int order_paren_depth = 0;
 	idx_t order_expr_start_out = 0;
 
 	while (i < n) {
@@ -1115,11 +1135,45 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 			continue;
 		}
 
+		// Track parentheses while in ORDER BY so coalesce(a, b) and subqueries work cleanly
+		if (in_order_by && toks[i].kind == SqlToken::Kind::PUNCT) {
+			if (toks[i].text == "(") {
+				order_paren_depth++;
+				out += "(";
+				i++;
+				continue;
+			}
+			if (toks[i].text == ")") {
+				if (order_paren_depth == 0) {
+					in_order_by = false;
+				} else {
+					order_paren_depth--;
+					out += ")";
+					i++;
+					continue;
+				}
+			}
+			if (toks[i].text == "," && order_paren_depth == 0) {
+				out += ",";
+				i++;
+				while (i < n && toks[i].kind == SqlToken::Kind::SPACE) {
+					out += toks[i++].text;
+				}
+				order_expr_start_out = out.size();
+				continue;
+			}
+			if (toks[i].text == ";") {
+				in_order_by = false;
+			}
+		}
+
 		// Track ORDER BY expression start for `?dir[DESC, ASC]`
 		if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "ORDER") {
 			idx_t j = NextSig(toks, i + 1);
 			if (j < n && toks[j].kind == SqlToken::Kind::WORD && toks[j].upper == "BY") {
 				in_order_by = true;
+				order_paren_depth = 0;
+				in_from_table_pos = false;
 				out += JoinTokensRange(toks, i, j + 1);
 				i = j + 1;
 				while (i < n && toks[i].kind == SqlToken::Kind::SPACE) {
@@ -1129,30 +1183,35 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				continue;
 			}
 		}
-		if (in_order_by && toks[i].kind == SqlToken::Kind::PUNCT && toks[i].text == ",") {
-			out += ",";
-			i++;
-			while (i < n && toks[i].kind == SqlToken::Kind::SPACE) {
-				out += toks[i++].text;
-			}
-			order_expr_start_out = out.size();
-			continue;
-		}
-		if (in_order_by && toks[i].kind == SqlToken::Kind::WORD &&
-		    (toks[i].upper == "LIMIT" || toks[i].upper == "OFFSET" || toks[i].upper == "FETCH")) {
+		if (in_order_by && order_paren_depth == 0 && toks[i].kind == SqlToken::Kind::WORD &&
+		    (toks[i].upper == "LIMIT" || toks[i].upper == "OFFSET" || toks[i].upper == "FETCH" ||
+		     toks[i].upper == "UNION" || toks[i].upper == "INTERSECT" || toks[i].upper == "EXCEPT")) {
 			in_order_by = false;
 		}
 
-		// Track FROM ?tbl[...] context
+		// Track FROM / JOIN ?tbl[...] context
 		if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "FROM") {
 			in_from_table_pos = true;
 			out += toks[i].text;
 			i++;
 			continue;
 		}
+		if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "JOIN") {
+			idx_t q = i + 1;
+			if (!(q < n && toks[q].kind == SqlToken::Kind::PUNCT && toks[q].text == "?")) {
+				in_from_table_pos = true;
+				out += toks[i].text;
+				i++;
+				continue;
+			}
+		}
 		if (in_from_table_pos && toks[i].kind == SqlToken::Kind::WORD &&
-		    (toks[i].upper == "WHERE" || toks[i].upper == "GROUP" || toks[i].upper == "HAVING" ||
-		     toks[i].upper == "ORDER" || toks[i].upper == "LIMIT" || toks[i].upper == "SELECT")) {
+		    (toks[i].upper == "ON" || toks[i].upper == "USING" || toks[i].upper == "WHERE" ||
+		     toks[i].upper == "SELECT" || IsClauseBoundaryWord(toks[i].upper))) {
+			in_from_table_pos = false;
+		}
+		if (in_from_table_pos && toks[i].kind == SqlToken::Kind::PUNCT &&
+		    (toks[i].text == ")" || toks[i].text == ";")) {
 			in_from_table_pos = false;
 		}
 
@@ -1160,6 +1219,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 		if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "JOIN") {
 			idx_t q = i + 1;
 			if (q < n && toks[q].kind == SqlToken::Kind::PUNCT && toks[q].text == "?") {
+				in_from_table_pos = false;
 				out += toks[i].text; // "JOIN"
 				i = q + 1;
 				// Scan until USING (...) or ON <expr>
@@ -1177,7 +1237,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 								out += EscapeSqlStringLiteral(cols[c]);
 							}
 							out += ")";
-							i = (rp < n) ? rp + 1 : n;
+							i = rp + 1;
 							break;
 						}
 					} else if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "ON") {
@@ -1199,7 +1259,8 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 								}
 							} else if (toks[cond_end].kind == SqlToken::Kind::WORD && paren == 0) {
 								const auto &u = toks[cond_end].upper;
-								if (u == "JOIN" || IsJoinModifierWord(u) || u == "WHERE" || IsClauseBoundaryWord(u)) {
+								if (u == "JOIN" || IsJoinModifierWord(u) || u == "WHERE" || u == "SELECT" ||
+								    IsClauseBoundaryWord(u)) {
 									break;
 								}
 							}
@@ -1320,19 +1381,28 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				idx_t rb = FindMatchingBracket(toks, cur, "[", "]");
 				auto items = SplitTopLevelComma(toks, cur + 1, rb);
 				idx_t after_rb = NextSig(toks, rb + 1);
-				if (in_order_by) {
+				if (in_order_by && order_paren_depth == 0) {
 					string order_expr = out.substr(order_expr_start_out);
 					StringUtil::Trim(order_expr);
-					out.resize(order_expr_start_out);
-					vector<string> norm_dirs;
-					for (auto &d : items) {
-						auto du = StringUtil::Upper(d);
-						norm_dirs.push_back((du == "DESC" || du == "DESCENDING") ? "DESC" : "ASC");
+					bool all_dirs = !items.empty();
+					for (const auto &d : items) {
+						if (!IsOrderDirectionToken(d)) {
+							all_dirs = false;
+							break;
+						}
 					}
-					out += string(SENTINEL_SLOT_ORDER) + "(" + EscapeSqlStringLiteral(slot_name) + ", " +
-					       EscapeSqlStringLiteral(JoinOptionsComma(norm_dirs)) + ", " + order_expr + ")";
-					i = (rb < n) ? rb + 1 : n;
-					continue;
+					if (!order_expr.empty() && all_dirs) {
+						out.resize(order_expr_start_out);
+						vector<string> norm_dirs;
+						for (auto &d : items) {
+							auto du = StringUtil::Upper(d);
+							norm_dirs.push_back((du == "DESC" || du == "DESCENDING") ? "DESC" : "ASC");
+						}
+						out += string(SENTINEL_SLOT_ORDER) + "(" + EscapeSqlStringLiteral(slot_name) + ", " +
+						       EscapeSqlStringLiteral(JoinOptionsComma(norm_dirs)) + ", " + order_expr + ")";
+						i = rb + 1;
+						continue;
+					}
 				}
 				if (in_from_table_pos) {
 					out += string(SENTINEL_SLOT_TABLE) + "(" + EscapeSqlStringLiteral(slot_name);
@@ -1341,7 +1411,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 					}
 					out += ")";
 					in_from_table_pos = false;
-					i = (rb < n) ? rb + 1 : n;
+					i = rb + 1;
 					continue;
 				}
 				if (after_rb < n && toks[after_rb].kind == SqlToken::Kind::PUNCT && toks[after_rb].text == "(") {
@@ -1356,7 +1426,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 						out += ", " + args_sql;
 					}
 					out += ")";
-					i = (rp < n) ? rp + 1 : n;
+					i = rp + 1;
 					continue;
 				}
 				// Choice expression ?name[a, b, NONE]
@@ -1365,16 +1435,18 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 					out += ", " + it;
 				}
 				out += ")";
-				i = (rb < n) ? rb + 1 : n;
+				i = rb + 1;
 				continue;
 			}
 			if (cur < n && toks[cur].kind == SqlToken::Kind::PUNCT && toks[cur].text == "(") {
 				idx_t rp = FindMatchingBracket(toks, cur, "(", ")");
-				auto sub_sql = JoinTokensRange(toks, cur + 1, rp);
+				vector<SqlToken> sub_toks(toks.begin() + static_cast<std::ptrdiff_t>(cur + 1),
+				                          toks.begin() + static_cast<std::ptrdiff_t>(rp));
+				auto sub_sql = DesugarTokens(sub_toks);
 				StringUtil::Trim(sub_sql);
 				out += string(SENTINEL_SLOT_SUBQUERY) + "(" + EscapeSqlStringLiteral(slot_name) + ", (" + sub_sql +
 				       "))";
-				i = (rp < n) ? rp + 1 : n;
+				i = rp + 1;
 				continue;
 			}
 			if (cur < n && toks[cur].kind == SqlToken::Kind::PUNCT && toks[cur].text == ":") {

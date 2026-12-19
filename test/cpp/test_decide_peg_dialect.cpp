@@ -64,11 +64,13 @@ void AssertSlotsEqual(const vector<DecideTemplateSlot> &lhs, const vector<Decide
 } // namespace
 
 TEST_CASE("DECIDE PEG dialect registration and activation", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
 	DuckDB db(nullptr);
 	RegisterDecidePegDialect(*db.instance);
 	Connection con(db);
-
-	REQUIRE(HasDecidePegDialectSupport());
 
 	CHECK(GetScalarString(con.Query("SELECT dialect_name FROM duckdb_dialects() WHERE dialect_name = 'decide'")) ==
 	      "decide");
@@ -78,6 +80,10 @@ TEST_CASE("DECIDE PEG dialect registration and activation", "[decide_peg_dialect
 }
 
 TEST_CASE("DECIDE and DECIDE SQL statement transformation", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
 	DuckDB db(nullptr);
 	RegisterDecidePegDialect(*db.instance);
 	Connection con(db);
@@ -128,9 +134,19 @@ TEST_CASE("Standard prepared statement ? parameters preserved under decide diale
 	RegisterDecidePegDialect(*db.instance);
 	Connection con(db);
 
-	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+	if (HasDecidePegDialectSupport()) {
+		REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+	}
 	REQUIRE_NO_FAIL(con.Query("PREPARE p_add AS SELECT ?::INT + ?::INT AS total"));
 	CHECK(GetScalarInt32(con.Query("EXECUTE p_add(19, 23)")) == 42);
+
+	REQUIRE_NO_FAIL(con.Query("PREPARE p_where_limit AS SELECT x FROM (VALUES (1), (2), (3)) t(x) WHERE ? = 1 LIMIT ?"));
+	CHECK(GetScalarInt32(con.Query("EXECUTE p_where_limit(1, 2)")) == 1);
+
+	// Plain '?' preserved through ParseDecideTemplateViaDesugarer
+	auto des_param = ParseDecideTemplateViaDesugarer(*con.context, "SELECT x FROM t WHERE a = ? LIMIT ?");
+	REQUIRE(des_param.statement);
+	CHECK(des_param.slots.empty());
 }
 
 TEST_CASE("ParseDecideTemplate and Token Desugarer parity for all slot constructs",
@@ -145,7 +161,7 @@ TEST_CASE("ParseDecideTemplate and Token Desugarer parity for all slot construct
 		auto des = ParseDecideTemplateViaDesugarer(*con.context, tmpl);
 		REQUIRE(peg.statement);
 		REQUIRE(des.statement);
-		CHECK(peg.used_peg_dialect);
+		CHECK(peg.used_peg_dialect == HasDecidePegDialectSupport());
 		CHECK(!des.used_peg_dialect);
 		CHECK(peg.statement->ToString() == des.statement->ToString());
 		AssertSlotsEqual(peg.slots, des.slots);
@@ -260,5 +276,94 @@ TEST_CASE("ParseDecideTemplate and Token Desugarer parity for all slot construct
 		CHECK(count_kind(DecideSlotKind::TYPED_LITERAL) == 4);
 		CHECK(count_kind(DecideSlotKind::ORDER_DIRECTION) == 1);
 		CHECK(count_kind(DecideSlotKind::OPTIONAL_LIMIT) == 1);
+	}
+
+	SECTION("FROM-first template with JOIN? ... ON ... SELECT ...") {
+		const string tmpl = "FROM t0 JOIN? t1 ON t0.id = t1.id SELECT ?agg[SUM, AVG](t0.amount), ?c[COUNT](*)";
+		auto peg = ParseDecideTemplate(*con.context, tmpl);
+		auto des = ParseDecideTemplateViaDesugarer(*con.context, tmpl);
+		REQUIRE(peg.statement);
+		REQUIRE(des.statement);
+		CHECK(peg.statement->ToString() == des.statement->ToString());
+		AssertSlotsEqual(peg.slots, des.slots);
+		REQUIRE(peg.slots.size() == 3);
+		CHECK(peg.slots[0].kind == DecideSlotKind::OPTIONAL_JOIN);
+		CHECK(peg.slots[1].kind == DecideSlotKind::CALL_CHOICE);
+		CHECK(peg.slots[2].kind == DecideSlotKind::CALL_CHOICE);
+	}
+
+	SECTION("Multi-table FROM ?t1[...] JOIN ?t2[...]") {
+		const string tmpl = "SELECT * FROM ?t1[a, b] AS x JOIN ?t2[c, d] AS y ON x.id = y.id";
+		auto peg = ParseDecideTemplate(*con.context, tmpl);
+		auto des = ParseDecideTemplateViaDesugarer(*con.context, tmpl);
+		REQUIRE(peg.statement);
+		REQUIRE(des.statement);
+		CHECK(peg.statement->ToString() == des.statement->ToString());
+		AssertSlotsEqual(peg.slots, des.slots);
+		REQUIRE(peg.slots.size() == 2);
+		CHECK(peg.slots[0].kind == DecideSlotKind::TABLE_CHOICE);
+		CHECK(peg.slots[1].kind == DecideSlotKind::TABLE_CHOICE);
+	}
+
+	SECTION("ORDER BY coalesce(a, b) ?dir[DESC, ASC] and ORDER BY ?dim[a, b] DESC") {
+		const string tmpl1 = "SELECT a, b FROM t ORDER BY coalesce(a, b) ?dir[DESC, ASC]";
+		auto peg1 = ParseDecideTemplate(*con.context, tmpl1);
+		auto des1 = ParseDecideTemplateViaDesugarer(*con.context, tmpl1);
+		REQUIRE(peg1.statement);
+		REQUIRE(des1.statement);
+		CHECK(peg1.statement->ToString() == des1.statement->ToString());
+		AssertSlotsEqual(peg1.slots, des1.slots);
+		REQUIRE(peg1.slots.size() == 1);
+		CHECK(peg1.slots[0].kind == DecideSlotKind::ORDER_DIRECTION);
+
+		const string tmpl2 = "SELECT a, b FROM t ORDER BY ?dim[a, b] DESC";
+		auto peg2 = ParseDecideTemplate(*con.context, tmpl2);
+		auto des2 = ParseDecideTemplateViaDesugarer(*con.context, tmpl2);
+		REQUIRE(peg2.statement);
+		REQUIRE(des2.statement);
+		CHECK(peg2.statement->ToString() == des2.statement->ToString());
+		AssertSlotsEqual(peg2.slots, des2.slots);
+		REQUIRE(peg2.slots.size() == 1);
+		CHECK(peg2.slots[0].kind == DecideSlotKind::CHOICE_EXPR);
+	}
+
+	SECTION("Subquery ORDER BY reset and QUALIFY choice expr") {
+		const string tmpl1 = "SELECT * FROM (SELECT x, y FROM t ORDER BY y ?dir[DESC, ASC]) s WHERE a = ?opt[1, 2]";
+		auto peg1 = ParseDecideTemplate(*con.context, tmpl1);
+		auto des1 = ParseDecideTemplateViaDesugarer(*con.context, tmpl1);
+		REQUIRE(peg1.statement);
+		REQUIRE(des1.statement);
+		CHECK(peg1.statement->ToString() == des1.statement->ToString());
+		AssertSlotsEqual(peg1.slots, des1.slots);
+		REQUIRE(peg1.slots.size() == 2);
+		CHECK(peg1.slots[0].kind == DecideSlotKind::ORDER_DIRECTION);
+		CHECK(peg1.slots[1].kind == DecideSlotKind::CHOICE_EXPR);
+
+		const string tmpl2 = "SELECT * FROM t QUALIFY ?q[1, 2] = 1";
+		auto peg2 = ParseDecideTemplate(*con.context, tmpl2);
+		auto des2 = ParseDecideTemplateViaDesugarer(*con.context, tmpl2);
+		REQUIRE(peg2.statement);
+		REQUIRE(des2.statement);
+		CHECK(peg2.statement->ToString() == des2.statement->ToString());
+		AssertSlotsEqual(peg2.slots, des2.slots);
+		REQUIRE(peg2.slots.size() == 1);
+		CHECK(peg2.slots[0].kind == DecideSlotKind::CHOICE_EXPR);
+	}
+
+	SECTION("Unbalanced bracket throws ParserException") {
+		CHECK_THROWS(DesugarDecideTemplateToSql("SELECT ?dim[a, b FROM t"));
+	}
+
+	if (HasDecidePegDialectSupport()) {
+		SECTION("Round-trip DECIDE inline template through ParseDecideTemplate") {
+			REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+			auto sql = ParseToSql(*con.context,
+			                      "DECIDE 'Total spend' FROM card_spend SELECT ?agg[SUM, AVG](amount)");
+			CHECK(sql.find("anofox_decide_query") != string::npos);
+			auto parsed = ParseDecideTemplate(*con.context, "FROM card_spend SELECT ?agg[SUM, AVG](amount)");
+			REQUIRE(parsed.statement);
+			REQUIRE(parsed.slots.size() == 1);
+			CHECK(parsed.slots[0].kind == DecideSlotKind::CALL_CHOICE);
+		}
 	}
 }
