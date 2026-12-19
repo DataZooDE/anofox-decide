@@ -1064,8 +1064,34 @@ void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
 	qnode.modifiers = std::move(new_mods);
 }
 
+struct Stage1Audit {
+	bool has_routing = false;
+	string routing_selected;
+	vector<pair<string, double>> routing_candidates;
+
+	bool has_parts = false;
+	string root_part;
+	vector<string> selected_parts;
+	vector<string> bridge_parts;
+	struct PartEntry {
+		string name;
+		double probability = 0.0;
+		string status; // "selected", "bridge", "pruned"
+	};
+	vector<PartEntry> part_entries;
+	struct JoinEntry {
+		string from_part;
+		string to_part;
+		string join_type;
+		string on_sql;
+		string source;
+	};
+	vector<JoinEntry> join_entries;
+};
+
 string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals &literals,
-                          const vector<DecideQuestion> &questions, const vector<DecideAnswer> &answers) {
+                          const vector<DecideQuestion> &questions, const vector<DecideAnswer> &answers,
+                          const Stage1Audit *stage1_audit = nullptr) {
 	auto *doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
 	auto *root = duckdb_yyjson::yyjson_mut_obj(doc);
 	duckdb_yyjson::yyjson_mut_doc_set_root(doc, root);
@@ -1107,6 +1133,61 @@ string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals
 		duckdb_yyjson::yyjson_mut_arr_append(q_arr, qo);
 	}
 	duckdb_yyjson::yyjson_mut_obj_add_val(doc, root, "decisions", q_arr);
+
+	if (stage1_audit && stage1_audit->has_routing) {
+		auto *rt_obj = duckdb_yyjson::yyjson_mut_obj(doc);
+		duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, rt_obj, "selected", stage1_audit->routing_selected.c_str());
+		auto *cand_arr = duckdb_yyjson::yyjson_mut_arr(doc);
+		for (const auto &c : stage1_audit->routing_candidates) {
+			auto *co = duckdb_yyjson::yyjson_mut_obj(doc);
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, co, "name", c.first.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_real(doc, co, "probability", c.second);
+			duckdb_yyjson::yyjson_mut_arr_append(cand_arr, co);
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, rt_obj, "candidates", cand_arr);
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, root, "routing", rt_obj);
+	}
+
+	if (stage1_audit && stage1_audit->has_parts) {
+		auto *pt_obj = duckdb_yyjson::yyjson_mut_obj(doc);
+		if (!stage1_audit->root_part.empty()) {
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, pt_obj, "root_part", stage1_audit->root_part.c_str());
+		}
+		auto *sel_arr = duckdb_yyjson::yyjson_mut_arr(doc);
+		for (const auto &s : stage1_audit->selected_parts) {
+			duckdb_yyjson::yyjson_mut_arr_append(sel_arr, duckdb_yyjson::yyjson_mut_strcpy(doc, s.c_str()));
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, pt_obj, "selected", sel_arr);
+
+		auto *br_arr = duckdb_yyjson::yyjson_mut_arr(doc);
+		for (const auto &b : stage1_audit->bridge_parts) {
+			duckdb_yyjson::yyjson_mut_arr_append(br_arr, duckdb_yyjson::yyjson_mut_strcpy(doc, b.c_str()));
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, pt_obj, "bridge", br_arr);
+
+		auto *cand_arr = duckdb_yyjson::yyjson_mut_arr(doc);
+		for (const auto &pe : stage1_audit->part_entries) {
+			auto *po = duckdb_yyjson::yyjson_mut_obj(doc);
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, po, "name", pe.name.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_real(doc, po, "probability", pe.probability);
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, po, "status", pe.status.c_str());
+			duckdb_yyjson::yyjson_mut_arr_append(cand_arr, po);
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, pt_obj, "candidates", cand_arr);
+
+		auto *jn_arr = duckdb_yyjson::yyjson_mut_arr(doc);
+		for (const auto &je : stage1_audit->join_entries) {
+			auto *jo = duckdb_yyjson::yyjson_mut_obj(doc);
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, jo, "from", je.from_part.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, jo, "to", je.to_part.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, jo, "join_type", je.join_type.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, jo, "on", je.on_sql.c_str());
+			duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, jo, "source", je.source.c_str());
+			duckdb_yyjson::yyjson_mut_arr_append(jn_arr, jo);
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, pt_obj, "joins", jn_arr);
+		duckdb_yyjson::yyjson_mut_obj_add_val(doc, root, "parts", pt_obj);
+	}
 
 	char *raw = duckdb_yyjson::yyjson_mut_write(doc, 0, nullptr);
 	string out = raw ? string(raw) : "{}";
@@ -1822,7 +1903,8 @@ double ScoreColumnLexicalMatch(const string &phrase, const string &raw_opt,
 	return std::max(0.0, score);
 }
 
-double ScoreAggLexicalPrior(const string &prompt, const string &raw_agg_opt, bool has_grouping) {
+double ScoreAggLexicalPrior(const string &prompt, const string &raw_agg_opt, bool has_grouping,
+                            bool has_numeric_metric_match = true) {
 	const string u = StringUtil::Upper(raw_agg_opt);
 	const string lp = StringUtil::Lower(prompt);
 	auto toks = TokenizePromptWords(prompt);
@@ -1856,8 +1938,14 @@ double ScoreAggLexicalPrior(const string &prompt, const string &raw_agg_opt, boo
 	if (explicit_min) {
 		return (u == "MIN") ? 3.5 : 0.0;
 	}
-	// Unqualified additive BI phrasing ("Monthly revenue by channel", "Which channel brings in the highest revenue")
-	if (has_grouping && u == "SUM") {
+	// Unqualified additive BI phrasing ("Monthly revenue by channel", "Monthly revenue in Q1 2025")
+	// vs pure entity-count phrasing ("Top 2 customers by late shipments" where no numeric column matched).
+	bool has_period_word = has_word("monthly") || has_word("weekly") || has_word("daily") || has_word("quarterly") ||
+	                       has_word("yearly");
+	if ((has_grouping || has_period_word) && !has_numeric_metric_match && u == "COUNT") {
+		return 9.0;
+	}
+	if ((has_grouping || has_period_word) && has_numeric_metric_match && u == "SUM") {
 		return 2.2;
 	}
 	return 0.0;
@@ -1997,6 +2085,193 @@ void FuseChoiceDistributionWithPrior(DecideAnswer &ans, const vector<string> &di
 	}
 	ans.choice = disp_opts[best_k];
 	ans.probability = probs[best_k];
+}
+
+double ScoreNamedTemplateLexicalMatch(const string &prompt, const PromptClauseCues &cues,
+                                      const DecideSqlNamedTemplate &tpl) {
+	auto ptoks_all = TokenizePromptWords(prompt);
+	vector<string> ptoks;
+	for (const auto &t : ptoks_all) {
+		if (!IsGenericQueryWord(t) && !IsAllDigits(t) && t.size() >= 3) {
+			ptoks.push_back(t);
+		}
+	}
+	if (ptoks.empty()) {
+		return 0.0;
+	}
+	double score = 0.0;
+	auto match_tokens = [&](const vector<string> &cand_toks, double weight) {
+		for (const auto &ct : cand_toks) {
+			if (ct.size() < 3 || IsGenericQueryWord(ct)) {
+				continue;
+			}
+			const string ct_s = SingularizeWord(ct);
+			for (const auto &pt : ptoks) {
+				if (pt == ct || SingularizeWord(pt) == ct_s) {
+					score += weight;
+					break;
+				}
+			}
+		}
+	};
+	match_tokens(TokenizePromptWords(SplitIdentifierToWords(tpl.name)), 1.5);
+	if (!tpl.description.empty()) {
+		match_tokens(TokenizePromptWords(tpl.description), 1.4);
+	}
+	match_tokens(TokenizePromptWords(SplitIdentifierToWords(tpl.sql)), 0.5);
+	auto mtoks = TokenizePromptWords(cues.metric_phrase);
+	if (!mtoks.empty()) {
+		auto desc_toks = TokenizePromptWords(SplitIdentifierToWords(tpl.name + " " + tpl.description));
+		for (const auto &dt : desc_toks) {
+			if (dt.size() < 3) {
+				continue;
+			}
+			const string dt_s = SingularizeWord(dt);
+			for (const auto &mt : mtoks) {
+				if (!IsGenericQueryWord(mt) && mt.size() >= 3 && (mt == dt || SingularizeWord(mt) == dt_s)) {
+					score += 1.2;
+					break;
+				}
+			}
+		}
+	}
+	return score;
+}
+
+struct PartLexicalSignal {
+	double binary_score = 0.0;
+	double primary_score = 0.0;
+	bool sample_hit = false;
+};
+
+PartLexicalSignal ScorePartLexicalMatch(const string &prompt, const PromptClauseCues &cues,
+                                        const DecideSqlPartMeta &meta) {
+	PartLexicalSignal sig;
+	auto ptoks_all = TokenizePromptWords(prompt);
+	vector<string> ptoks;
+	for (const auto &t : ptoks_all) {
+		if (!IsGenericQueryWord(t) && !IsAllDigits(t) && t.size() >= 3) {
+			ptoks.push_back(t);
+		}
+	}
+	if (ptoks.empty()) {
+		return sig;
+	}
+	const string lower_prompt = StringUtil::Lower(prompt);
+	auto mtoks = TokenizePromptWords(cues.metric_phrase);
+
+	auto match_against = [&](const vector<string> &cand_toks, double weight, double &target_score) {
+		for (const auto &ct : cand_toks) {
+			if (ct.size() < 3 || IsGenericQueryWord(ct)) {
+				continue;
+			}
+			const string ct_s = SingularizeWord(ct);
+			for (const auto &pt : ptoks) {
+				if (pt == ct || SingularizeWord(pt) == ct_s) {
+					target_score += weight;
+					break;
+				}
+			}
+		}
+	};
+
+	// 1. Part name & base tables
+	match_against(TokenizePromptWords(SplitIdentifierToWords(meta.name)), 1.4, sig.binary_score);
+	match_against(TokenizePromptWords(SplitIdentifierToWords(meta.name)), 1.2, sig.primary_score);
+	for (const auto &bt : meta.base_tables) {
+		if (!StringUtil::CIEquals(bt, meta.name)) {
+			match_against(TokenizePromptWords(SplitIdentifierToWords(bt)), 1.0, sig.binary_score);
+		}
+	}
+	// 2. Description tokens
+	if (!meta.description.empty()) {
+		match_against(TokenizePromptWords(meta.description), 0.7, sig.binary_score);
+	}
+	// 3. Exposed columns & sample values
+	for (const auto &col : meta.columns) {
+		const string lo_cname = StringUtil::Lower(col.name);
+		if (col.is_pk || lo_cname == "id" || StringUtil::EndsWith(lo_cname, "_id")) {
+			continue;
+		}
+		auto ctoks = TokenizePromptWords(SplitIdentifierToWords(col.name));
+		const double w = (col.category == "numeric" || col.category == "boolean" || col.category == "temporal") ? 1.3 : 0.9;
+		match_against(ctoks, w, sig.binary_score);
+
+		// Primary metric match against numeric/boolean columns
+		if (col.category == "numeric" || col.category == "boolean") {
+			for (const auto &ct : ctoks) {
+				if (ct.size() < 3) {
+					continue;
+				}
+				const string ct_s = SingularizeWord(ct);
+				for (const auto &mt : mtoks) {
+					if (!IsGenericQueryWord(mt) && mt.size() >= 3 && (mt == ct || SingularizeWord(mt) == ct_s)) {
+						sig.primary_score += 2.0;
+						break;
+					}
+				}
+			}
+		}
+
+		// Exact/whole-token sample value match (e.g. 'Electronics', 'UPS', 'Germany')
+		for (const auto &sv : col.sample_values) {
+			string lo_sv = StringUtil::Lower(sv);
+			StringUtil::Trim(lo_sv);
+			if (lo_sv.size() < 3) {
+				continue;
+			}
+			auto pos = lower_prompt.find(lo_sv);
+			if (pos != string::npos) {
+				bool left_ok = (pos == 0 || !std::isalnum(static_cast<unsigned char>(lower_prompt[pos - 1])));
+				size_t end_pos = pos + lo_sv.size();
+				bool right_ok = (end_pos >= lower_prompt.size() ||
+				                 !std::isalnum(static_cast<unsigned char>(lower_prompt[end_pos])));
+				if (left_ok && right_ok) {
+					sig.binary_score += 1.8;
+					sig.sample_hit = true;
+					break;
+				}
+			}
+		}
+	}
+	if (sig.primary_score > 0.0 && !meta.fk_columns.empty()) {
+		sig.primary_score += 1.0;
+	}
+	return sig;
+}
+
+double FuseBinaryProbabilityWithLexical(double model_p, const PartLexicalSignal &sig) {
+	if (sig.binary_score <= 0.0) {
+		return model_p;
+	}
+	const double min_p = sig.sample_hit ? 0.04 : 0.10;
+	if (model_p < min_p) {
+		return model_p;
+	}
+	double clamped = std::max(1e-4, std::min(1.0 - 1e-4, model_p));
+	double logit = std::log(clamped / (1.0 - clamped)) + 0.70 * std::min(sig.binary_score, 2.5);
+	return 1.0 / (1.0 + std::exp(-logit));
+}
+
+string BuildPartOptionSummary(const DecideSqlPartMeta &meta) {
+	std::ostringstream os;
+	os << meta.name;
+	if (!meta.description.empty()) {
+		os << " — " << meta.description;
+	}
+	vector<string> col_names;
+	for (const auto &c : meta.columns) {
+		if (!c.is_pk) {
+			col_names.push_back(c.name);
+			if (col_names.size() >= 6) {
+				break;
+			}
+		}
+	}
+	if (!col_names.empty()) {
+		os << " (columns: " << StringUtil::Join(col_names, ", ") << ")";
+	}
+	return os.str();
 }
 
 void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_map<string, string> &col_comments,
@@ -2155,11 +2430,363 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	unordered_map<string, string> col_comments;
 	unordered_map<string, string> alias_to_table;
 	double stage1_conf = 1.0;
+	Stage1Audit stage1_audit;
 	const bool is_stub_model = StringUtil::CIEquals(entry.provider, "stub");
 	const PromptClauseCues clause_cues = ExtractPromptClauseCues(options.prompt);
+	const auto literals = DecideExtractPromptLiterals(options.prompt, options.reference_date_iso);
 
 	if (options.template_sql.has_value() && !options.template_sql->empty()) {
 		template_sql = *options.template_sql;
+	} else if (!options.templates.empty()) {
+		// Stage 1a: CHOOSE(...) 1-of-N template routing
+		for (const auto &tpl : options.templates) {
+			try {
+				auto check = ParseDecideTemplate(context, tpl.sql);
+				(void)check;
+			} catch (std::exception &ex) {
+				result.status = "bind_error";
+				result.bind_ok = false;
+				result.has_sql = false;
+				result.bind_error = "Invalid SQL in template '" + tpl.name + "': " + ex.what();
+				result.decisions_json = "{\"status\":\"bind_error\",\"decisions\":[]}";
+				return result;
+			}
+		}
+
+		idx_t winner_idx = 0;
+		stage1_audit.has_routing = true;
+		if (options.templates.size() == 1) {
+			stage1_audit.routing_candidates.emplace_back(options.templates[0].name, 1.0);
+		} else {
+			vector<idx_t> candidates(options.templates.size());
+			for (idx_t i = 0; i < options.templates.size(); i++) {
+				candidates[i] = i;
+			}
+			DecideAnswer final_ans;
+			vector<string> final_disp_opts;
+			vector<idx_t> final_cand_indices;
+			double final_max_prior = 0.0;
+
+			while (candidates.size() > 1) {
+				vector<idx_t> next_round;
+				bool is_final_round = (candidates.size() <= STAGE1_CHUNK_SIZE);
+				for (idx_t start = 0; start < candidates.size(); start += STAGE1_CHUNK_SIZE) {
+					idx_t end = std::min<idx_t>(candidates.size(), start + STAGE1_CHUNK_SIZE);
+					std::ostringstream state_os;
+					state_os << "Question: " << options.prompt << "\n\nCandidate SQL templates:\n";
+					vector<string> disp_opts;
+					vector<idx_t> round_indices;
+					for (idx_t j = start; j < end; j++) {
+						const auto &tpl = options.templates[candidates[j]];
+						string opt_label = tpl.name;
+						if (!tpl.description.empty()) {
+							opt_label += " — " + tpl.description;
+						}
+						state_os << "- " << opt_label << "\n";
+						disp_opts.push_back(opt_label);
+						round_indices.push_back(candidates[j]);
+					}
+					DecideQuestion q;
+					q.id = is_final_round ? "template_choose" : ("template_choose_r_" + std::to_string(start));
+					q.kind = "choice";
+					q.instruction = "Which SQL query template best answers the user's question?";
+					q.options = disp_opts;
+					auto answers = DecideEvaluate(context, entry, state_os.str(), {q}, "decide_sql", options.local_only);
+					DecideAnswer ans = answers[0];
+					double round_max_prior = 0.0;
+					if (!is_stub_model) {
+						vector<double> priors;
+						priors.reserve(round_indices.size());
+						for (idx_t idx : round_indices) {
+							double p = ScoreNamedTemplateLexicalMatch(options.prompt, clause_cues, options.templates[idx]);
+							round_max_prior = std::max(round_max_prior, p);
+							priors.push_back(p);
+						}
+						FuseChoiceDistributionWithPrior(ans, disp_opts, priors, 1.0);
+					}
+					if (is_final_round) {
+						final_ans = ans;
+						final_disp_opts = disp_opts;
+						final_cand_indices = round_indices;
+						final_max_prior = round_max_prior;
+					}
+					idx_t picked = DConstants::INVALID_INDEX;
+					for (idx_t k = 0; k < disp_opts.size(); k++) {
+						if (StringUtil::CIEquals(disp_opts[k], ans.choice)) {
+							picked = round_indices[k];
+							break;
+						}
+					}
+					if (picked == DConstants::INVALID_INDEX) {
+						result.status = "needs_clarification";
+						result.has_sql = false;
+						result.has_clarification = true;
+						result.confidence = ans.probability;
+						result.clarification = "Model returned an unrecognized template choice '" + ans.choice +
+						                       "'. Please clarify your request or pass template := ...";
+						result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+						return result;
+					}
+					next_round.push_back(picked);
+				}
+				candidates = std::move(next_round);
+			}
+			winner_idx = candidates[0];
+
+			vector<pair<string, double>> ranked;
+			for (idx_t k = 0; k < final_disp_opts.size() && k < final_cand_indices.size(); k++) {
+				double p = 0.0;
+				for (const auto &kv : final_ans.distribution) {
+					if (StringUtil::CIEquals(kv.first, final_disp_opts[k])) {
+						p = kv.second;
+						break;
+					}
+				}
+				ranked.emplace_back(options.templates[final_cand_indices[k]].name, p);
+			}
+			std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+			stage1_audit.routing_candidates = ranked;
+
+			double top1 = ranked.empty() ? final_ans.probability : ranked[0].second;
+			double top2 = ranked.size() >= 2 ? ranked[1].second : 0.0;
+			stage1_conf = top1;
+			const double stage1_min_top1 = (!is_stub_model && final_max_prior <= 0.0) ? 0.65 : 0.40;
+			if (top1 - top2 < 0.08 || top1 < stage1_min_top1) {
+				result.status = "needs_clarification";
+				result.has_sql = false;
+				result.has_clarification = true;
+				result.confidence = top1;
+				std::ostringstream clar;
+				clar << "Multiple templates could answer this question: ";
+				for (idx_t i = 0; i < std::min<idx_t>(ranked.size(), 3); i++) {
+					if (i > 0) {
+						clar << ", ";
+					}
+					clar << "'" << ranked[i].first << "' (" << StringUtil::Format("%.2f", ranked[i].second) << ")";
+				}
+				clar << ". Please clarify your request or pass template := ...";
+				result.clarification = clar.str();
+				result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+				return result;
+			}
+		}
+
+		const auto &winner = options.templates[winner_idx];
+		stage1_audit.routing_selected = winner.name;
+		result.slots.emplace_back("__template__", winner.name);
+		template_sql = winner.sql;
+	} else if (!options.parts.empty()) {
+		// Stage 1b: PARTS(...) / COMBINE(...) multi-part composition
+		vector<DecideSqlRelation> relations;
+		DecideSqlScope introspect_scope = options.scope;
+		introspect_scope.sample_values = false;
+		auto introspect = [&]() {
+			relations = DecideIntrospectCatalog(context, introspect_scope);
+		};
+		if (context.transaction.HasActiveTransaction()) {
+			introspect();
+		} else {
+			context.RunFunctionInTransaction(introspect);
+		}
+
+		const bool do_sample = options.sample_values_explicit ? options.scope.sample_values : true;
+		vector<DecideSqlPartMeta> parts_meta;
+		parts_meta.reserve(options.parts.size());
+		for (const auto &part : options.parts) {
+			auto meta = AnalyzeTemplatePart(context, part, relations, do_sample, options.scope.sample_limit);
+			if (!meta.valid) {
+				result.status = "bind_error";
+				result.bind_ok = false;
+				result.has_sql = false;
+				result.bind_error = "Invalid template part '" + part.name + "': " + meta.error_message;
+				result.decisions_json = "{\"status\":\"bind_error\",\"decisions\":[]}";
+				return result;
+			}
+			parts_meta.push_back(std::move(meta));
+		}
+
+		std::ostringstream state_os;
+		state_os << "Question: " << options.prompt << "\n\nAvailable SQL parts:\n";
+		vector<DecideQuestion> part_qs;
+		vector<string> primary_opts;
+		for (const auto &meta : parts_meta) {
+			const string summary = BuildPartOptionSummary(meta);
+			state_os << "- " << summary << "\n";
+			DecideQuestion bq;
+			bq.id = "part_" + meta.name;
+			bq.kind = "noul";
+			bq.instruction = "The user's question asks about or filters on " + meta.name +
+			                 (meta.description.empty() ? "" : (" (" + meta.description + ")")) + ".";
+			part_qs.push_back(std::move(bq));
+			primary_opts.push_back(summary);
+		}
+		DecideQuestion pq;
+		pq.id = "primary_part";
+		pq.kind = "choice";
+		pq.instruction = "Which part holds the main metric or entity the user is asking about?";
+		pq.options = primary_opts;
+		part_qs.push_back(std::move(pq));
+
+		auto part_answers =
+		    DecideEvaluate(context, entry, state_os.str(), part_qs, "decide_sql", options.local_only);
+
+		vector<PartLexicalSignal> lex_sigs(parts_meta.size());
+		vector<double> bin_probs(parts_meta.size(), 0.0);
+		double max_bin_p = 0.0;
+		for (idx_t i = 0; i < parts_meta.size(); i++) {
+			double raw_p = part_answers[i].probability;
+			if (!is_stub_model) {
+				lex_sigs[i] = ScorePartLexicalMatch(options.prompt, clause_cues, parts_meta[i]);
+				bin_probs[i] = FuseBinaryProbabilityWithLexical(raw_p, lex_sigs[i]);
+			} else {
+				bin_probs[i] = raw_p;
+			}
+			max_bin_p = std::max(max_bin_p, bin_probs[i]);
+		}
+
+		DecideAnswer primary_ans = part_answers[parts_meta.size()];
+		if (!is_stub_model) {
+			vector<double> primary_priors(parts_meta.size(), 0.0);
+			for (idx_t i = 0; i < parts_meta.size(); i++) {
+				primary_priors[i] = lex_sigs[i].primary_score;
+			}
+			FuseChoiceDistributionWithPrior(primary_ans, primary_opts, primary_priors, 0.8);
+		}
+
+		idx_t primary_idx = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < primary_opts.size(); i++) {
+			if (StringUtil::CIEquals(primary_opts[i], primary_ans.choice)) {
+				primary_idx = i;
+				break;
+			}
+		}
+		if (primary_idx == DConstants::INVALID_INDEX) {
+			stage1_audit.has_parts = true;
+			for (idx_t i = 0; i < parts_meta.size(); i++) {
+				stage1_audit.part_entries.push_back({parts_meta[i].name, bin_probs[i], "pruned"});
+			}
+			result.status = "needs_clarification";
+			result.has_sql = false;
+			result.has_clarification = true;
+			result.confidence = max_bin_p;
+			result.clarification = "Model returned an unrecognized primary part choice '" + primary_ans.choice +
+			                       "'. Please clarify your request.";
+			result.decisions_json = BuildDecisionsJson(result, literals, part_qs, part_answers, &stage1_audit);
+			return result;
+		}
+
+		vector<idx_t> selected_indices;
+		unordered_set<idx_t> selected_set;
+		bool any_part_lex = false;
+		for (idx_t i = 0; i < parts_meta.size(); i++) {
+			if (lex_sigs[i].binary_score > 0.0) {
+				any_part_lex = true;
+				break;
+			}
+		}
+		for (idx_t i = 0; i < parts_meta.size(); i++) {
+			double eff_thresh = options.part_threshold;
+			if (!is_stub_model && any_part_lex && lex_sigs[i].binary_score <= 0.0 && i != primary_idx) {
+				eff_thresh = std::max(eff_thresh, 0.995);
+			}
+			if (bin_probs[i] >= eff_thresh) {
+				selected_indices.push_back(i);
+				selected_set.insert(i);
+			}
+		}
+		if (selected_indices.empty()) {
+			if (primary_ans.probability >= options.min_confidence && bin_probs[primary_idx] >= 0.35) {
+				selected_indices.push_back(primary_idx);
+				selected_set.insert(primary_idx);
+			} else {
+				stage1_audit.has_parts = true;
+				for (idx_t i = 0; i < parts_meta.size(); i++) {
+					stage1_audit.part_entries.push_back({parts_meta[i].name, bin_probs[i], "pruned"});
+				}
+				result.status = "needs_clarification";
+				result.has_sql = false;
+				result.has_clarification = true;
+				result.confidence = max_bin_p;
+				result.clarification =
+				    "No template parts matched this question confidently. Please rephrase using the available "
+				    "entities or lower part_threshold.";
+				result.decisions_json = BuildDecisionsJson(result, literals, part_qs, part_answers, &stage1_audit);
+				return result;
+			}
+		} else if (!selected_set.count(primary_idx)) {
+			if (primary_ans.probability >= options.min_confidence && bin_probs[primary_idx] >= 0.45) {
+				selected_indices.push_back(primary_idx);
+				selected_set.insert(primary_idx);
+			} else {
+				// Pick the highest-probability selected part as primary_idx
+				primary_idx = selected_indices[0];
+				for (idx_t idx : selected_indices) {
+					if (bin_probs[idx] > bin_probs[primary_idx]) {
+						primary_idx = idx;
+					}
+				}
+			}
+		}
+
+		auto edges = BuildPartJoinGraph(parts_meta, relations);
+		auto plan =
+		    ComposeTemplateParts(context, parts_meta, edges, selected_indices, primary_idx, options.combine_sql);
+
+		stage1_audit.has_parts = true;
+		stage1_audit.root_part = plan.root_part;
+		stage1_audit.selected_parts = plan.selected_parts;
+		stage1_audit.bridge_parts = plan.bridge_parts;
+		unordered_set<string> bridge_set(plan.bridge_parts.begin(), plan.bridge_parts.end());
+		unordered_set<string> sel_name_set(plan.selected_parts.begin(), plan.selected_parts.end());
+		for (idx_t i = 0; i < parts_meta.size(); i++) {
+			string st = "pruned";
+			if (sel_name_set.count(parts_meta[i].name)) {
+				st = "selected";
+			} else if (bridge_set.count(parts_meta[i].name)) {
+				st = "bridge";
+			}
+			stage1_audit.part_entries.push_back({parts_meta[i].name, bin_probs[i], st});
+		}
+		for (const auto &je : plan.ordered_joins) {
+			stage1_audit.join_entries.push_back({je.from_part, je.to_part, je.join_type, je.on_sql, je.source});
+		}
+
+		if (!plan.connected) {
+			result.status = "needs_clarification";
+			result.has_sql = false;
+			result.has_clarification = true;
+			result.confidence = max_bin_p;
+			result.clarification = "Selected parts (" + StringUtil::Join(plan.disconnected_parts, ", ") +
+			                       ") are disconnected and cannot be joined without a CROSS JOIN. Add an explicit "
+			                       "ON(...) clause or clarify which entity to query.";
+			result.decisions_json = BuildDecisionsJson(result, literals, part_qs, part_answers, &stage1_audit);
+			return result;
+		}
+		if (plan.chasm_trap) {
+			result.status = "needs_clarification";
+			result.has_sql = false;
+			result.has_clarification = true;
+			result.confidence = max_bin_p;
+			result.clarification = plan.chasm_detail.empty()
+			                           ? "Selected parts form an N:1:M chasm trap that would multiply rows."
+			                           : plan.chasm_detail;
+			result.decisions_json = BuildDecisionsJson(result, literals, part_qs, part_answers, &stage1_audit);
+			return result;
+		}
+
+		double sum_sel_p = 0.0;
+		for (idx_t idx : selected_indices) {
+			sum_sel_p += bin_probs[idx];
+		}
+		stage1_conf = sum_sel_p / static_cast<double>(selected_indices.size());
+
+		result.slots.emplace_back("__parts__", StringUtil::Join(plan.selected_parts, ","));
+		if (!plan.bridge_parts.empty()) {
+			result.slots.emplace_back("__bridge_parts__", StringUtil::Join(plan.bridge_parts, ","));
+		}
+		template_sql = plan.composed_template_sql;
+		alias_to_table = plan.alias_to_table;
+		col_comments = plan.col_comments;
 	} else {
 		// Stage 1: Introspect catalog without sampling every table; only winner + FK neighbors are sampled below.
 		vector<string> skipped_notes;
@@ -2342,7 +2969,17 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 	// Parse template into sentinel AST + slot descriptors
 	auto parsed = ParseDecideTemplate(context, template_sql);
-	auto literals = DecideExtractPromptLiterals(options.prompt, options.reference_date_iso);
+	for (const auto &slot : parsed.slots) {
+		if (slot.kind == DecideSlotKind::CHOICE_WILDCARD) {
+			result.status = "bind_error";
+			result.bind_ok = false;
+			result.has_sql = false;
+			result.bind_error =
+			    "Wildcard slot ?" + slot.slot_name + "[*] is only supported inside PARTS (...) COMBINE (...)";
+			result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+			return result;
+		}
+	}
 
 	// Map child slots to their enclosing optional clause (if any)
 	unordered_map<string, string> child_to_opt;
@@ -2535,6 +3172,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						prv.chosen_str = "true";
 						resolved[m.parent_optional_id] = std::move(prv);
 					}
+				} else if (!is_stub_model && !options.parts.empty() && !m.parent_optional_id.empty()) {
+					mark_parent_false(m);
 				}
 			} else if (s.typed_kind == "DATE") {
 				if (literals.date_spans.empty()) {
@@ -2931,6 +3570,18 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 							}
 						}
 						lambda = 1.25;
+					} else if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
+					           clause_cues.grouping_phrase.empty() && s.allow_none) {
+						const string lp = StringUtil::Lower(options.prompt);
+						if (lp.find(" each ") == string::npos && lp.find(" every ") == string::npos &&
+						    lp.find("breakdown") == string::npos) {
+							for (size_t k = 0; k < raw_opts.size(); ++k) {
+								if (IsNoneLiteral(raw_opts[k])) {
+									priors[k] = 2.5;
+								}
+							}
+							lambda = 1.0;
+						}
 					} else if (s.kind == DecideSlotKind::CHOICE_EXPR &&
 					           (sname == "metric" || sname == "filter_metric") &&
 					           !clause_cues.metric_phrase.empty()) {
@@ -2941,9 +3592,25 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						}
 						lambda = 1.15;
 					} else if (s.kind == DecideSlotKind::CALL_CHOICE) {
+						bool has_num_match = true;
+						if (!options.parts.empty()) {
+							has_num_match = false;
+							for (const auto &m_slot : metas) {
+								if (m_slot.slot.kind == DecideSlotKind::CHOICE_EXPR &&
+								    StringUtil::CIEquals(m_slot.slot.slot_name, "metric")) {
+									for (const auto &mopt : m_slot.slot.options) {
+										if (ScoreColumnLexicalMatch(clause_cues.metric_phrase, mopt, alias_to_table,
+										                            col_comments) > 0.0) {
+											has_num_match = true;
+											break;
+										}
+									}
+								}
+							}
+						}
 						for (size_t k = 0; k < raw_opts.size(); ++k) {
 							priors[k] = ScoreAggLexicalPrior(options.prompt, raw_opts[k],
-							                                 !clause_cues.grouping_phrase.empty());
+							                                 !clause_cues.grouping_phrase.empty(), has_num_match);
 						}
 						lambda = 1.0;
 					} else if (s.kind == DecideSlotKind::ORDER_DIRECTION) {
@@ -3009,7 +3676,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 							result.confidence = reject_conf;
 							result.clarification = "Requested grouping '" + clause_cues.grouping_phrase +
 							                       "' did not match any column in the selected table. Please clarify.";
-							result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+							result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
 							return result;
 						}
 					}
@@ -3050,7 +3717,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						}
 						clar << ". Please clarify your question.";
 						result.clarification = clar.str();
-						result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+						result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
 						return result;
 					}
 				}
@@ -3216,7 +3883,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	if (!verified_stmt) {
 		result.bind_ok = false;
 		result.status = "bind_error";
-		result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+		result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
 		return result;
 	}
 	result.bind_ok = true;
@@ -3256,7 +3923,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		batch_answers.push_back(vans[0]);
 		if (vans[0].probability < 0.5) {
 			result.status = "fallback_recommended";
-			result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+			result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
 			return result;
 		}
 	}
@@ -3266,7 +3933,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	} else {
 		result.status = "ok";
 	}
-	result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+	result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
 	return result;
 }
 

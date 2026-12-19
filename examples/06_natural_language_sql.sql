@@ -153,6 +153,81 @@ DECIDE 'Count of tickets by refund flag'
 WITH (tables = ['support_tickets'], local_only = true);
 
 -- ---------------------------------------------------------------------------
+-- 7. E-Commerce Multi-Template Routing (CHOOSE) & Composable Parts (PARTS)
+--    4-table FK schema: ecom_customers, ecom_products, ecom_orders, ecom_shipments
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE TABLE ecom_customers (
+    customer_id  INTEGER PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country      VARCHAR NOT NULL
+);
+CREATE OR REPLACE TABLE ecom_products (
+    product_id   INTEGER PRIMARY KEY,
+    product_name VARCHAR NOT NULL,
+    category     VARCHAR NOT NULL,
+    unit_price   DOUBLE NOT NULL
+);
+CREATE OR REPLACE TABLE ecom_orders (
+    order_id     INTEGER PRIMARY KEY,
+    customer_id  INTEGER REFERENCES ecom_customers(customer_id),
+    product_id   INTEGER REFERENCES ecom_products(product_id),
+    order_date   DATE NOT NULL,
+    amount       DOUBLE NOT NULL
+);
+CREATE OR REPLACE TABLE ecom_shipments (
+    shipment_id  INTEGER PRIMARY KEY,
+    order_id     INTEGER REFERENCES ecom_orders(order_id),
+    carrier      VARCHAR NOT NULL,
+    shipped_at   DATE NOT NULL,
+    delay_days   DOUBLE NOT NULL
+);
+
+INSERT INTO ecom_customers VALUES (1, 'Acme Corp', 'Germany'), (2, 'Beta GmbH', 'Austria');
+INSERT INTO ecom_products  VALUES (10, 'Laptop Pro', 'Electronics', 1200.0), (11, 'Office Chair', 'Furniture', 300.0);
+INSERT INTO ecom_orders    VALUES (100, 1, 10, DATE '2025-01-15', 2400.0), (101, 2, 11, DATE '2025-02-10', 900.0), (102, 1, 10, DATE '2025-03-05', 1200.0);
+INSERT INTO ecom_shipments VALUES (1000, 100, 'DHL', DATE '2025-01-18', 2.0), (1001, 101, 'UPS', DATE '2025-02-15', 5.0), (1002, 102, 'DHL', DATE '2025-03-08', 4.0);
+
+-- 7a. CHOOSE: 1-of-N routing across incompatible report shapes
+DECIDE 'Top 2 carriers by average delivery delay'
+WITH (local_only = true)
+CHOOSE (
+    products 'Product catalog, prices, categories': (
+        FROM ecom_products SELECT ?dim[category, product_name] AS breakdown, ?agg[AVG, MAX](unit_price) AS val GROUP BY ALL
+    ),
+    shipments 'Deliveries, carriers, transit delay days': (
+        FROM ecom_shipments SELECT ?dim[carrier] AS breakdown, ?agg[AVG, SUM](delay_days) AS val GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER
+    )
+);
+
+-- 7b. PARTS: 1-part, 2-part, and auto-bridged 3-part ([products, shipments] via orders)
+DECIDE 'Average unit price by product category'
+WITH (local_only = true)
+PARTS (
+    customers 'Customer accounts': (FROM ecom_customers c SELECT c.customer_id, c.company_name, c.country),
+    products  'Product catalog, categories, unit prices': (FROM ecom_products p SELECT p.product_id, p.product_name, p.category, p.unit_price WHERE? p.category = ?cat:TEXT),
+    orders    'Customer orders, order dates, revenue': (FROM ecom_orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.amount WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE),
+    shipments 'Deliveries, carriers, ship dates, transit delay days': (FROM ecom_shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE)
+);
+
+DECIDE 'Total order revenue by product category in 2025'
+WITH (local_only = true)
+PARTS (
+    customers 'Customer accounts': (FROM ecom_customers c SELECT c.customer_id, c.company_name, c.country),
+    products  'Product catalog, categories, unit prices': (FROM ecom_products p SELECT p.product_id, p.product_name, p.category, p.unit_price WHERE? p.category = ?cat:TEXT),
+    orders    'Customer orders, order dates, revenue': (FROM ecom_orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.amount WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE),
+    shipments 'Deliveries, carriers, ship dates, transit delay days': (FROM ecom_shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE)
+);
+
+DECIDE 'Average delivery delay for Electronics products in Q1 2025'
+WITH (local_only = true)
+PARTS (
+    customers 'Customer accounts': (FROM ecom_customers c SELECT c.customer_id, c.company_name, c.country),
+    products  'Product catalog, categories, unit prices': (FROM ecom_products p SELECT p.product_id, p.product_name, p.category, p.unit_price WHERE? p.category = ?cat:TEXT),
+    orders    'Customer orders, order dates, revenue': (FROM ecom_orders o SELECT o.order_id, o.customer_id, o.product_id, o.order_date, o.amount WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE),
+    shipments 'Deliveries, carriers, ship dates, transit delay days': (FROM ecom_shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE)
+);
+
+-- ---------------------------------------------------------------------------
 -- Using DuckDB prior to 2.0 (e.g. DuckDB 1.5.6)?
 -- The PEG dialect requires DuckDB 2.0+, so use the portable table functions
 -- decide_sql(...) and decide_query(...) with template := $$...$$ instead —

@@ -164,7 +164,11 @@ FROM decide_sql(
 | Parameter | Type | Default | Meaning |
 |---|---|---|---|
 | `question` | `VARCHAR` | (required) | Natural-language question or analytical request |
-| `template` | `VARCHAR` | `NULL` | Optional PEG SQL template; `NULL` triggers catalog introspection and Stage 1 table selection |
+| `template` | `VARCHAR` | `NULL` | Optional PEG SQL template; `NULL` triggers catalog introspection and Stage 1 table selection (mutually exclusive with `templates` and `parts`) |
+| `templates` | `MAP(VARCHAR, VARCHAR)` or `STRUCT(name, [description,] sql)[]` | `NULL` | Candidate named templates for 1-of-N `CHOOSE` routing (up to 32 templates) |
+| `parts` | `MAP(VARCHAR, VARCHAR)` or `STRUCT(name, [description,] [on,] sql)[]` | `NULL` | Modular SQL-first parts for multi-part `PARTS` composition with automatic FK/Steiner bridging (up to 16 parts) |
+| `combine` | `VARCHAR` | `NULL` | Optional outer `SELECT` template for `PARTS` supporting `?dim[*]`, `?metric[*]`, `?period[*]` wildcards (requires `parts`) |
+| `part_threshold` | `DOUBLE` | `0.55` | Minimum binary relevance probability in `(0.0, 1.0)` to include a part |
 | `model` | `VARCHAR` | `NULL` | Model id; `NULL` uses `anofox_decide_model` |
 | `local_only` | `BOOLEAN` | `false` | Atomically reject remote/hosted models before any network activity |
 | `catalog` | `VARCHAR` | `NULL` | Restrict auto-catalog introspection to one attached database |
@@ -210,6 +214,41 @@ FROM decide_query(
         LIMIT? ?top_n:NUMBER
     $$,
     local_only := true
+);
+```
+
+### Multi-template routing (`CHOOSE`) & composable parts (`PARTS` / `COMBINE`)
+
+When a question may target one of several distinct reports, pass `CHOOSE (...)` (DuckDB 2.0 PEG) or `templates := ...` (DuckDB 1.5.6+):
+
+```text
+SET current_dialect = 'decide';
+
+DECIDE 'Top 2 carriers by average delivery delay'
+CHOOSE (
+    products 'Product catalog and unit prices': (
+        FROM products SELECT ?dim[category, product_name] AS breakdown, ?agg[AVG, MAX](unit_price) AS val GROUP BY ALL
+    ),
+    shipments 'Deliveries, carriers, transit delay days': (
+        FROM shipments SELECT ?dim[carrier] AS breakdown, ?agg[AVG, SUM](delay_days) AS val GROUP BY ALL ORDER BY val ?dir[DESC, ASC] LIMIT? ?top_n:NUMBER
+    )
+);
+```
+
+When a question spans 1 or more modular tables/CTEs, pass `PARTS (...) [COMBINE (...)]` (or `parts := ..., combine := ...`). Only relevant parts are selected, intermediate tables are auto-bridged via DuckDB's live FK graph (or explicit `ON (...)` edges) with unasked filters pruned, joins are rooted at the finest-grain `N:1` part, and `?dim[*]` / `?metric[*]` / `?period[*]` wildcards expand strictly over selected parts:
+
+```text
+DECIDE 'Top 2 product categories by average delivery delay'
+PARTS (
+    products 'Product catalog, categories, prices': (FROM products p SELECT p.product_id, p.category, p.unit_price),
+    orders 'Customer orders': (FROM orders o SELECT o.order_id, o.product_id, o.order_date, o.amount),
+    shipments 'Deliveries, carriers, delay days': (FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.delay_days)
+)
+COMBINE (
+    SELECT ?dim[*] AS breakdown, ?agg[AVG, SUM, COUNT](?metric[*]) AS metric_value
+    GROUP BY ALL
+    ORDER BY metric_value ?dir[DESC, ASC]
+    LIMIT? ?top_n:NUMBER
 );
 ```
 

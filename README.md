@@ -200,6 +200,17 @@ FROM decide_sql('Total card spend by department from March to May 2025 over 500'
 SELECT decide_sql_template();
 ```
 
+Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):
+
+```text
+DECIDE 'Average delivery delay for Electronics products in Q1 2025'
+PARTS (
+    products  'Product catalog, categories, unit prices': (FROM products p SELECT p.product_id, p.category, p.unit_price WHERE? p.category = ?cat:TEXT),
+    orders    'Customer orders and dates': (FROM orders o SELECT o.order_id, o.product_id, o.order_date, o.amount WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE),
+    shipments 'Deliveries, carriers, transit delay days': (FROM shipments s SELECT s.shipment_id, s.order_id, s.carrier, s.shipped_at, s.delay_days WHERE? s.shipped_at BETWEEN ?sfrom:DATE AND ?sto:DATE)
+);
+```
+
 Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthrough [`examples/06_natural_language_sql.sql`](examples/06_natural_language_sql.sql).
 
 ## Model Benchmark Snapshot

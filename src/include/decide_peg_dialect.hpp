@@ -16,6 +16,7 @@ namespace anofox {
 //! Kind of decision slot or optional clause in a DECIDE SQL template.
 enum class DecideSlotKind : uint8_t {
 	CHOICE_EXPR,      // ?name['a', 'b', NONE] or ?['a', 'b']
+	CHOICE_WILDCARD,  // ?dim[*], ?metric[*], ?period[*], ?[*]
 	CALL_CHOICE,      // ?agg[SUM, AVG, MAX, COUNT](expr)
 	SUBQUERY_OPTIONS, // ?dept(SELECT DISTINCT name FROM departments)
 	TYPED_LITERAL,    // ?from:DATE, ?min_amt:NUMBER, ?q:TEXT, ?flag:BOOL
