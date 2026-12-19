@@ -73,6 +73,7 @@ set(EXTENSION_SOURCES
         src/decide_gpu_precompile.cpp
         src/decide_sql_literals.cpp
         src/decide_sql_catalog.cpp
+        src/decide_sql_compose.cpp
         src/decide_peg_dialect.cpp
         src/decide_sql_engine.cpp
         src/decide_sql.cpp
@@ -145,6 +146,7 @@ set(DECIDE_CPP_TEST_SOURCES
     test/cpp/test_decide_plugin.cpp
     test/cpp/test_decide_sql_literals.cpp
     test/cpp/test_decide_sql_catalog.cpp
+    test/cpp/test_decide_sql_compose.cpp
     test/cpp/test_decide_peg_dialect.cpp
     test/cpp/test_decide_sql.cpp
 )
