@@ -155,7 +155,7 @@ ok	true
 
 # 3. Templated Northwind query: date span (March to May 1997) + multi-number (Top 2 over 100) + FK join
 query TI
-SELECT c.company_name, SUM(od.unit_price * od.quantity)::INTEGER AS revenue
+SELECT company_name, revenue::INTEGER
 FROM decide_query(
     'Top 2 customers by revenue from March to May 1997 over 100',
     template := $$
@@ -173,12 +173,7 @@ FROM decide_query(
     local_only := true,
     min_confidence := 0.0,
     verify := false
-) AS sub
-JOIN customers c ON c.company_name = sub.company_name
-JOIN orders o ON o.customer_id = c.customer_id
-JOIN order_details od ON od.order_id = o.order_id
-WHERE o.order_date BETWEEN DATE '1997-03-01' AND DATE '1997-05-31'
-GROUP BY c.company_name;
+);
 ----
 Ernst Handel	530
 

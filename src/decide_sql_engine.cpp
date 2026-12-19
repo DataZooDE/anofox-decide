@@ -1680,9 +1680,31 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		DecideQuestion vq;
 		vq.id = "verify_sql";
 		vq.kind = "noul";
-		vq.instruction = "Does this SQL query accurately answer the user's question?";
-		string vstate = "Question: " + options.prompt + "\nSQL:\n" + result.sql;
-		auto vans = DecideEvaluate(context, entry, vstate, {vq}, "decide_sql", options.local_only);
+		vq.instruction = "The compiled SQL query and resolved bindings match the user's question.";
+		std::ostringstream vs;
+		vs << "User question: " << options.prompt << "\n";
+		if (!result.tables.empty()) {
+			vs << "Selected tables: ";
+			for (idx_t i = 0; i < result.tables.size(); i++) {
+				if (i > 0) {
+					vs << ", ";
+				}
+				vs << result.tables[i];
+			}
+			vs << "\n";
+		}
+		if (!result.slots.empty()) {
+			vs << "Resolved bindings: ";
+			for (idx_t i = 0; i < result.slots.size(); i++) {
+				if (i > 0) {
+					vs << ", ";
+				}
+				vs << result.slots[i].first << "=" << result.slots[i].second;
+			}
+			vs << "\n";
+		}
+		vs << "Compiled SQL: " << result.sql;
+		auto vans = DecideEvaluate(context, entry, vs.str(), {vq}, "decide_sql", options.local_only);
 		batch.push_back(std::move(vq));
 		batch_answers.push_back(vans[0]);
 		if (vans[0].probability < 0.5) {
