@@ -1,0 +1,129 @@
+# name: test/sql/decide_sql.test
+# description: Portable offline SQL logic tests for decide_sql, decide_query, and decide_sql_template
+#              (compatible with DuckDB 1.5.6 and 2.0.1).
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer VARCHAR,
+    region VARCHAR,
+    amount DOUBLE,
+    order_date DATE
+);
+
+statement ok
+INSERT INTO orders VALUES
+    (1, 'Acme', 'EMEA', 650.0, DATE '2025-03-10'),
+    (2, 'Globex', 'US', 1200.0, DATE '2025-04-15'),
+    (3, 'Initech', 'EMEA', 300.0, DATE '2025-04-20');
+
+# 1. decide_sql_template: 0-arg, 1-arg, and 5-arg overloads
+query I
+SELECT (decide_sql_template() LIKE '%orders%')::INTEGER;
+----
+1
+
+query I
+SELECT (decide_sql_template('orders') LIKE '%orders%')::INTEGER;
+----
+1
+
+query I
+SELECT (decide_sql_template(NULL, NULL, ['orders'], true, 10) LIKE '%orders%')::INTEGER;
+----
+1
+
+# 2. Zero-template decide_sql with local_only := true
+query TTIT
+SELECT status, bind_ok::VARCHAR, array_length(tables), (sql LIKE '%orders%')::VARCHAR
+FROM decide_sql('Total order amount', model := 'stub', local_only := true, verify := false);
+----
+ok	true	1	true
+
+# 3. Templated decide_sql with $$...$$, date spans, and multi-number disambiguation
+query TT
+SELECT status, bind_ok::VARCHAR
+FROM decide_sql(
+    'Top 2 orders from March to May 2025 over 500',
+    template := $$
+        SELECT o.customer, o.amount
+        FROM orders o
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+          AND? o.amount >= ?min_amt:NUMBER
+        ORDER BY o.amount ?dir[DESC, ASC]
+        LIMIT? ?top_n:NUMBER
+    $$,
+    model := 'stub',
+    local_only := true,
+    min_confidence := 0.0,
+    verify := false
+);
+----
+ok	true
+
+# 4. decide_query read-only bind_replace execution
+query TI
+SELECT customer, amount::INTEGER
+FROM decide_query(
+    'Top 2 orders from March to May 2025 over 500',
+    template := $$
+        SELECT o.customer, o.amount
+        FROM orders o
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+          AND? o.amount >= ?min_amt:NUMBER
+        ORDER BY o.amount ?dir[DESC, ASC]
+        LIMIT? ?top_n:NUMBER
+    $$,
+    model := 'stub',
+    local_only := true,
+    min_confidence := 0.0,
+    verify := false
+);
+----
+Globex	1200
+Acme	650
+
+# 5. Attached secondary catalog
+statement ok
+ATTACH ':memory:' AS ext_db;
+
+statement ok
+CREATE TABLE ext_db.main.invoices (id INTEGER, total DOUBLE);
+
+statement ok
+INSERT INTO ext_db.main.invoices VALUES (10, 420.0);
+
+query I
+SELECT total::INTEGER
+FROM decide_query(
+    'Total invoice amount',
+    template := $$SELECT ?agg[SUM, COUNT](total) AS total FROM ?tbl[ext_db.main.invoices, orders]$$,
+    model := 'stub',
+    local_only := true,
+    verify := false
+);
+----
+420
+
+# 6. Error guidance on low_confidence and invalid min_confidence
+statement error
+SELECT * FROM decide_query(
+    'Total revenue',
+    template := $$FROM orders SELECT ?agg[SUM, COUNT](amount) AS total LIMIT? 5$$,
+    model := 'stub',
+    min_confidence := 1.0,
+    verify := false
+);
+----
+decide_sql
+
+statement error
+SELECT * FROM decide_sql('Total', model := 'stub', min_confidence := 1.5, verify := false);
+----
+between 0 and 1

@@ -1,18 +1,19 @@
 -- examples/02_support_triage.sql
 -- Triage support tickets: is a refund requested, which team owns it, how frustrated is the writer,
--- and how good is that against labels you already have. Works with any model; it starts on the
--- built-in 'stub' so it runs offline (the numbers are then meaningless).
+-- and how good is that against labels you already have. Uses the local in-process 'laya-multilingual'
+-- model (no API key, 100% offline after the one-time download).
 --
--- REAL MODEL: replace the three lines below. A hosted model needs the opt-in and a key:
+-- Optional hosted alternative:
 --   export LIQUID_API_KEY=...                       -- or CREATE SECRET (TYPE anofox_decide, SERVICE 'liquid', API_KEY '...')
 --   SET anofox_decide_allow_remote = true;
 --   SELECT decide_register_model('d1.2', 'liquid');
 --   SET anofox_decide_model = 'd1.2';
 -- Run from the repository root (the data path is relative to it).
--- offline: yes (with the stub)
+-- offline: no (the first CALL decide_download fetches ~0.7 GB once into ~/.cache/anofox-decide)
 
 LOAD anofox_decide;
-SET anofox_decide_model = 'stub';
+CALL decide_download('laya-multilingual');
+SET anofox_decide_model = 'laya-multilingual';
 
 CREATE OR REPLACE TABLE tickets AS
 SELECT * FROM read_csv('examples/data/support_tickets.csv');   -- id, text, refund (label), team (label)

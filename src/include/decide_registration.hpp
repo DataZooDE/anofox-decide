@@ -27,6 +27,8 @@ case_insensitive_set_t SnapshotSystemFunctionNames(ExtensionLoader &loader);
 void RegisterDecideContract(ExtensionLoader &loader);
 void ApplyDecideContractTags(ExtensionLoader &loader, const case_insensitive_set_t &preexisting);
 void RegisterDecideLocalDiagnostics(ExtensionLoader &loader); // decide_local_nli.cpp (__anofox_decide_local_sessions)
+void RegisterDecidePegDialect(ExtensionLoader &loader);       // decide_peg_dialect.cpp (DuckDB 2.0+ "decide" PEG dialect)
+void RegisterDecideSql(ExtensionLoader &loader);              // decide_sql.cpp (decide_sql, decide_query, decide_sql_template)
 
 } // namespace anofox
 } // namespace duckdb

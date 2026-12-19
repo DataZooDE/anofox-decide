@@ -50,8 +50,9 @@ hosted models (see `anofox-decide-questions`).
 7. **No GPU needs a compile step.** The plugins build a shape's graph on first use. `decide_gpu_precompile`
    is deprecated: still accepted on ROCm, where it compiles nothing (it only loads the model onto the GPU), and refused on CUDA and MLX.
 8. **Guarantee no network egress with `local_only := true`.** Pass `local_only := true` on any `decide_*` call
-   to atomically reject remote/hosted models even if `anofox_decide_allow_remote = true` or another connection
-   re-registers the model id mid-query. Every query pins its resolved model revision across chunks.
+   (including `decide_query` and `decide_sql` for 100% offline natural-language-to-SQL) to atomically reject
+   remote/hosted models even if `anofox_decide_allow_remote = true` or another connection re-registers the
+   model id mid-query. Every query pins its resolved model revision across chunks.
 
 ## The catalog
 
