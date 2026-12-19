@@ -6,6 +6,17 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.19] - 2026-12-19
+
+### Added
+- **Atomic `local_only := true` policy & per-query model revision pinning** (#80, fixes #74): every scoring function (`decide_probability`, `decide_choice`, `decide_choice_distribution`, `decide_score`, `decide_decision`, `decide_many`, `decide_answers`, and `decide_table` including `LATERAL`) now accepts `local_only := true`, enforced atomically against the exact resolved registry entry (and again before dispatch) with zero provider setup or network activity. Every registration gets a monotonic `revision` and each query pins its resolved model entries across chunks and threads so concurrent unregister/re-register cannot mix models mid-query or redirect an in-flight query to a hosted provider; prepared statements re-resolve fresh on each `EXECUTE`.
+- **NVIDIA Nemotron 3.5 Decision 8B & Perplexity Decider / Guardian 1** (#79): live-verified support via OpenRouter (`nvidia/nemotron-3.5-decision-8b`, `perplexity/pplx-decider-v1.3:free`, `perplexity/guardian-1-decider`) plus self-hosted `systemone` docs, recorded fixtures, and live E2E coverage.
+- **Liquid D1.3 / D1.3 Ultra** (#79): added `d1.3` and `d1.3-ultra` to direct Liquid AI hints/docs/examples/skills and updated retired `d1` guidance.
+- **December 2026 evaluation refresh** (#79): 200-ticket Bitext benchmark results across Perplexity Decider v1.3, Perplexity Guardian 1, TypeSafe Jev, NVIDIA Nemotron 3.5 Decision 8B, Liquid D1.3 / D1.3 Ultra, Cloudflare Clef 2, and Google Gemini Decision 2 in `docs/EVALUATION.md`.
+
+### Changed
+- **Test harness cleanup** (#80, fixes #63): removed the temporary `DECIDE_ERRORS_REPEAT=25` workaround in `Makefile` after ONNX Runtime removal (#61) resolved the one-time Windows teardown crash.
+
 ## [2026.12.16] - 2026-12-16
 
 ### Added
