@@ -6,6 +6,16 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.20] - 2026-12-19
+
+### Added
+- **DuckDB 2.0 `DECIDE` PEG dialect & decomposed decision-model SQL engine** (#83): runtime-extensible `DialectExtension("decide")` (`SET current_dialect = 'decide';`) supporting `DECIDE '<prompt>' [template]`, `DECIDE SQL '<prompt>' [template]`, `WITH (...)` options, CTE composition, typed/choice/call/subquery slots (`?name[...]`, `?agg[...](x)`, `?col(SELECT ...)`, `:DATE/:NUMBER/:TEXT/:BOOL`), and optional clauses (`JOIN?`, `WHERE?`, `AND?`, `LIMIT?`) with full DuckDB 1.5.6 token-desugarer parity.
+- **SQL functions & catalog scaffolding** (#83): `decide_query` (`TableFunction::bind_replace` → `SubqueryRef`), `decide_sql` (8-column audit row with `sql`, `status`, `confidence`, `clarification`, `slots`, `tables`, `bind_ok`, `decisions`), and `decide_sql_template` (`0/1/5`-arg positional overloads) with live DuckDB catalog & `ATTACH`ed-database introspection, `COMMENT ON TABLE/COLUMN` semantics, 2-table FK join discovery, bounded 4096-row `sample_values`, strict option-whitelist enforcement, DuckDB `Binder` verification, and declarative `verify := true` intent checking.
+- **Enterprise reference benchmark & `anofox-decide-sql` skill** (#83): 26-case enterprise SQL benchmark (`scripts/eval_decide_sql.py`, `test/sql/decide_sql_enterprise.test`, `test/sql/decide_sql_live_enterprise.test`) grounded in `DataZooDE/anofox-visualization` dashboards (`support_tickets`, `insurance_claims`, `acme_orders`, `suppliers`/`purchase_orders`), NYC Yellow Taxi (`y.y`), Northwind, and FinOps — achieving 26/26 exact matches on both local `laya-multilingual` and hosted Liquid `d1.2`; plus the new `anofox-decide-sql` Claude Code skill and `examples/06_natural_language_sql.sql`.
+
+### Changed
+- **README presentation & real-model examples** (#82, #83): polished README quick-start and badges, updated Claude Code skills, and migrated all `examples/*.sql` off `stub` to real in-process `laya-multilingual`.
+
 ## [2026.12.19] - 2026-12-19
 
 ### Added
