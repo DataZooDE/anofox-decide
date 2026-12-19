@@ -5,6 +5,7 @@ Every function is available as `anofox_decide_<name>` and as the short alias `de
 
 - [What you can ask](#what-you-can-ask)
 - [Function reference](#function-reference)
+- [Natural Language to SQL](#natural-language-to-sql)
 - [Several questions at once](#several-questions-at-once)
 - [NULLs](#nulls)
 - [Scoring many rows](#scoring-many-rows)
@@ -36,6 +37,16 @@ at query time, per row if you like.
 | `decide_answers(state, questions[, model][, local_only])` | `LIST(STRUCT(...))` | the rows of `decide_table` as a value: `unnest(decide_answers(...), recursive := true)` gives its columns for every row of a table, scored concurrently |
 
 Every scoring function accepts an optional `local_only := true` argument (default `false`). When set, the extension atomically checks that the exact resolved registry entry is non-remote (`local` or `stub`) before any provider setup or network activity, even if `anofox_decide_allow_remote = true`. Every scoring query also pins the resolved model entry (provider, configuration and monotonic registration revision) on first resolution so concurrent `decide_unregister_model` / `decide_register_model` calls on another connection cannot silently mix revisions between batches or redirect an in-flight query to a remote provider. Prepared statements re-resolve fresh on each `EXECUTE`.
+
+### Natural-language SQL functions
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `decide_query(question[, template][, ...])` | table | compile and execute a read-only `SELECT` from natural language (zero-template or PEG template) via `bind_replace` |
+| `decide_sql(question[, template][, ...])` | table (1 row) | compile, AST-specialize, and bind-verify SQL without executing it; returns `sql`, `status`, `confidence`, `clarification`, `slots`, `tables`, `bind_ok`, `decisions` |
+| `decide_sql_template([catalog, schema, tables, sample_values, sample_limit])` | `VARCHAR` | scaffold an editable PEG SQL template from DuckDB's live catalog (tables, views, comments, 2-table FKs, attached catalogs) |
+
+See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
 ### Evaluation and calibration
 
@@ -69,6 +80,148 @@ See [Evaluate and calibrate](../guides/03-evaluate-and-calibrate.md) for how to 
 | `decide_accelerate()` | table | finds the GPU, downloads and verifies its plugin, activates it for this session ([GPU](04-gpu.md)) |
 | `decide_download_runtime(backend)` | table | download and verify the plugin of `'cuda'`, `'rocm'` or `'mlx'` ([GPU](04-gpu.md)) |
 | `decide_gpu_precompile(model[, seq := N])` | table | compiled a local model's shape buckets ahead of time for the former MIGraphX plugin; deprecated: still accepted on ROCm, where the ggml plugin has nothing to compile and it only loads the model onto the GPU ([ROCm](../GPU_ROCM.md)) |
+
+## Natural Language to SQL
+
+Turn natural-language questions into bind-verified, read-only DuckDB SQL using decomposed decision-model calls — either through the **DuckDB 2.0 `decide` PEG dialect** or the **portable `decide_query` / `decide_sql` / `decide_sql_template` functions** (identical behavior on DuckDB 1.5.6 and 2.0.1, across native tables, views, and attached catalogs such as SQLite, Postgres, MySQL, Iceberg, or DuckLake).
+
+### DuckDB 2.0 PEG dialect (`SET current_dialect = 'decide';`)
+
+On DuckDB 2.0, `anofox_decide` registers a native `DialectExtension` named `'decide'` that extends DuckDB's Packrat PEG grammar (`SelectAtom`, `InnerTableRef`, `JoinClause`, `SingleExpression`, `WhereClause`, `DescOrAsc`, and `LimitClause`). Standard DuckSQL and `?` prepared-statement parameters remain intact.
+
+```text
+SET current_dialect = 'decide';
+
+-- 1. Zero-template drop-in query (executes read-only):
+DECIDE 'Top 5 departments by total card spend from March to May 2025';
+
+-- 2. Inspect compiled SQL, status, confidence, slots, and decision trace (never executes):
+DECIDE SQL 'Top 5 departments by total card spend from March to May 2025';
+
+-- 3. Compose inside CTEs, subqueries, CREATE TABLE AS, or anofox_plot(...):
+WITH q AS (
+    DECIDE 'Monthly revenue by channel in 2025' WITH (catalog = 'pg_prod')
+)
+SELECT anofox_plot(q) FROM q;
+
+-- 4. Inline PEG SQL template ("SQL with decision holes"):
+DECIDE 'Average card spend by vendor per quarter for Engineering over 500'
+FROM card_spend s
+JOIN? vendors v USING (vendor_id)                              -- Optional JOIN (binary decision)
+JOIN? departments d USING (department_id)
+SELECT
+    date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
+    ?dim[v.name, d.name, s.category, NONE] AS breakdown,       -- Choice expression (NONE omits item)
+    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend              -- Function choice
+WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)   -- Optional WHERE + live SQL option query
+  AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE            -- Optional date-range slot
+  AND? s.amount >= ?min_amt:NUMBER                             -- Optional numeric literal slot
+GROUP BY ALL
+ORDER BY spend ?dir[DESC, ASC]                                 -- Sort direction choice
+LIMIT? ?top_n:NUMBER;                                          -- Optional LIMIT clause
+```
+
+`WITH (...)` accepts the same options as `decide_sql` except `template` (such as `model`, `local_only`, `catalog`, `schema`, `tables`, `min_confidence`, `sample_values`, `sample_limit`, `reference_date`, `verify`).
+
+#### Inline PEG template holes and optional clauses
+
+| Syntax | Role | Notes |
+|---|---|---|
+| `?name[opt1, opt2, ...]` | Expression or literal choice | `NONE` omits the SELECT item or expression |
+| `?agg[SUM, AVG, ...](expr)` | Aggregate / function choice | Replaces the function identifier in the AST |
+| `?dept(SELECT ...)` | Live subquery option list | Executes the read-only `SELECT` to populate candidate values |
+| `FROM ?tbl[t1, t2]` | Table choice | Picks the target relation in `FROM` / `JOIN` |
+| `?d:DATE`, `?n:NUMBER`, `?s:TEXT`, `?b:BOOL` | Typed literal slot | Filled from extracted prompt dates, numbers, strings, or booleans |
+| `JOIN? <table> <cond>` | Optional join | Binary decision; pruned from AST when `false` |
+| `WHERE? <expr>` / `AND? <expr>` | Optional filter predicates | Pruned when `false`; `WHERE` dropped if all predicates prune |
+| `ORDER BY <expr> ?dir[DESC, ASC]` | Sort direction choice | Chooses `DESC` or `ASC` |
+| `LIMIT? <n \| ?slot:NUMBER>` | Optional limit clause | Pruned when `false` |
+
+### `decide_sql` — inspect and bind-verify without executing
+
+`decide_sql(question[, template][, ...])` (alias `anofox_decide_sql`) resolves all slots via batched decision-model calls, specializes the DuckDB `SelectStatement` AST, bind-checks the resulting SQL against the live catalog without executing it, and (when `verify := true`) runs a final yes/no intent verification pass.
+
+```sql
+SELECT sql, status, confidence, clarification, slots, tables, bind_ok
+FROM decide_sql(
+    'Total card spend by department from March to May 2025 over 500',
+    template       := NULL,
+    model          := 'stub',
+    local_only     := true,
+    catalog        := NULL,
+    schema         := NULL,
+    tables         := NULL,
+    min_confidence := 0.65,
+    sample_values  := false,
+    sample_limit   := 25,
+    reference_date := NULL,
+    verify         := true
+);
+```
+
+#### Named parameters (`decide_sql` & `decide_query`)
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `question` | `VARCHAR` | (required) | Natural-language question or analytical request |
+| `template` | `VARCHAR` | `NULL` | Optional PEG SQL template; `NULL` triggers catalog introspection and Stage 1 table selection |
+| `model` | `VARCHAR` | `NULL` | Model id; `NULL` uses `anofox_decide_model` |
+| `local_only` | `BOOLEAN` | `false` | Atomically reject remote/hosted models before any network activity |
+| `catalog` | `VARCHAR` | `NULL` | Restrict auto-catalog introspection to one attached database |
+| `schema` | `VARCHAR` | `NULL` | Restrict auto-catalog introspection to one schema |
+| `tables` | `VARCHAR[]` | `NULL` | Explicit allow-list of table or view names |
+| `min_confidence` | `DOUBLE` | `0.65` | Minimum calibrated confidence for `status = 'ok'` |
+| `sample_values` | `BOOLEAN` | `false` | Opt-in bounded `SELECT DISTINCT ... LIMIT N` probing for categorical string/enum filters |
+| `sample_limit` | `BIGINT` | `25` | Maximum distinct values sampled per string/enum column when `sample_values := true` |
+| `reference_date` | `DATE` | `NULL` | Anchor date for relative windows (`'last quarter'`, `'last 30 days'`); defaults to `current_date` |
+| `verify` | `BOOLEAN` | `true` | Run final yes/no intent check against the compiled SQL |
+
+#### Output columns of `decide_sql` (1 row)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `sql` | `VARCHAR` | Clean, AST-specialized standalone DuckDB `SELECT` statement (`NULL` if `needs_clarification` before table selection) |
+| `status` | `VARCHAR` | `'ok'`, `'needs_clarification'`, `'low_confidence'`, `'bind_error'`, or `'fallback_recommended'` |
+| `confidence` | `DOUBLE` | Calibrated overall confidence (0 to 1) |
+| `clarification` | `VARCHAR` | Follow-up prompt naming near-tie candidates when `status = 'needs_clarification'`, else `NULL` |
+| `slots` | `MAP(VARCHAR, VARCHAR)` | Resolved slot bindings (e.g. `{'grain': '''month''', 'agg': 'SUM'}`) |
+| `tables` | `VARCHAR[]` | Fully qualified relation(s) referenced in `sql` |
+| `bind_ok` | `BOOLEAN` | `true` when DuckDB's parser and binder verified `sql` against the live catalog without executing it |
+| `decisions` | `VARCHAR` | JSON audit trace of every decision question, candidate options, calibrated probabilities, and extracted literals |
+
+### `decide_query` — execute read-only (`bind_replace`)
+
+`decide_query(question[, template][, ...])` (alias `anofox_decide_query`) accepts the exact same positional and named parameters as `decide_sql`. At bind time, `TableFunction::bind_replace` rewrites the call into a verified read-only `SubqueryRef` (`SELECT_STATEMENT` enforced), pushing filters and projections into native tables, views, and any attached storage-extension catalog (`sqlite`, `postgres`, `mysql`, `iceberg`, `ducklake`).
+
+On DuckDB 2.0, `template := $$...$$` is parsed by the compiled `decide` PEG grammar even when `current_dialect` is unset; on DuckDB 1.5.6, a built-in token desugarer lowers the exact same template syntax into identical AST nodes.
+
+If `status != 'ok'` or `!bind_ok`, `decide_query` throws an actionable `InvalidInputException` containing any `clarification` prompt and the exact `decide_sql(...)` inspection command.
+
+```sql
+SELECT *
+FROM decide_query(
+    'Top 5 departments by total card spend',
+    template := $$
+        FROM card_spend s
+        JOIN? departments d USING (department_id)
+        SELECT d.name AS department, ?agg[SUM, AVG](s.amount) AS spend
+        GROUP BY ALL
+        ORDER BY spend ?dir[DESC, ASC]
+        LIMIT? ?top_n:NUMBER
+    $$,
+    local_only := true
+);
+```
+
+### `decide_sql_template` — catalog-driven PEG scaffolding
+
+`decide_sql_template([catalog, schema, tables, sample_values, sample_limit])` (alias `anofox_decide_sql_template`) introspects DuckDB's live catalog (`Catalog::GetAllSchemas`, `COMMENT ON TABLE / COLUMN`, and 2-table `ForeignKeyConstraint` joins) and returns an editable `FROM ... JOIN? ... SELECT ... WHERE? ... AND? ... LIMIT? ...` PEG template string.
+
+```sql
+SELECT decide_sql_template();
+SELECT decide_sql_template(catalog := NULL, schema := NULL, tables := ['orders', 'customers'],
+                           sample_values := false, sample_limit := 25);
+```
 
 ## Several questions at once
 
