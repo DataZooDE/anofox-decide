@@ -848,18 +848,20 @@ public:
 		for (idx_t i = 0; i < tokens.size(); i++) {
 			if (i + 1 < tokens.size() && tokens[i + 1].text == "?" &&
 			    tokens[i].offset + tokens[i].length == tokens[i + 1].offset) {
+				// Prefix merged tokens with '?' so IdentifierMatcher::IsIdentifier rejects them
+				// and unaliased `FROM tbl WHERE? ...` / `FROM tbl LIMIT? ...` never eats them as TableAlias.
 				if (StringUtil::CIEquals(tokens[i].text, "AND")) {
-					merged.emplace_back("AND?", tokens[i].offset, TokenType::KEYWORD);
+					merged.emplace_back("?AND", tokens[i].offset, TokenType::OPERATOR);
 					i++;
 					continue;
 				}
 				if (StringUtil::CIEquals(tokens[i].text, "WHERE")) {
-					merged.emplace_back("WHERE?", tokens[i].offset, TokenType::KEYWORD);
+					merged.emplace_back("?WHERE", tokens[i].offset, TokenType::OPERATOR);
 					i++;
 					continue;
 				}
 				if (StringUtil::CIEquals(tokens[i].text, "LIMIT")) {
-					merged.emplace_back("LIMIT?", tokens[i].offset, TokenType::KEYWORD);
+					merged.emplace_back("?LIMIT", tokens[i].offset, TokenType::OPERATOR);
 					i++;
 					continue;
 				}
@@ -914,8 +916,8 @@ public:
 		g.PrependChoice("SingleExpression", "DecideSlotCall");
 
 		// 5. Optional WHERE / AND predicates (single sequence rule, zero choice ambiguity)
-		g.AddRule("DecideOptionalAndTail <- 'AND?' Expression", TransformDecideOptionalAndTailProcess);
-		g.AddRule("DecideWhereKw <- 'WHERE?' / 'WHERE'");
+		g.AddRule("DecideOptionalAndTail <- '?AND' Expression", TransformDecideOptionalAndTailProcess);
+		g.AddRule("DecideWhereKw <- '?WHERE' / 'WHERE'");
 		g.ReplaceRule("WhereClause <- DecideWhereKw Expression DecideOptionalAndTail*",
 		              TransformDecideWhereClauseProcess);
 
@@ -923,7 +925,7 @@ public:
 		g.AddRule("DecideOrderSlot <- '?' ColLabel? '[' List(DescOrAsc) ']'");
 		g.ReplaceRule("OrderByExpression <- Expression DecideOrderSlot? DescOrAsc? NullsFirstOrLast?",
 		              TransformDecideOrderByClauseProcess);
-		g.AddRule("DecideLimitKw <- 'LIMIT?' / 'LIMIT'");
+		g.AddRule("DecideLimitKw <- '?LIMIT' / 'LIMIT'");
 		g.ReplaceRule("LimitClause <- DecideLimitKw LimitValue", TransformDecideLimitClauseProcess);
 	}
 };

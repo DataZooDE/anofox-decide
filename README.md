@@ -177,7 +177,7 @@ JOIN? departments d USING (department_id)
 SELECT
     date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
     ?dim[v.name, d.name, s.category, NONE] AS breakdown,
-    ?agg[SUM, AVG, MAX, COUNT] (s.amount) AS spend
+    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend
 WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)
   AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE
   AND? s.amount >= ?min_amt:NUMBER
@@ -200,7 +200,7 @@ FROM decide_sql('Total card spend by department from March to May 2025 over 500'
 SELECT decide_sql_template();
 ```
 
-Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql).
+Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthrough [`examples/06_natural_language_sql.sql`](examples/06_natural_language_sql.sql).
 
 ## Model Benchmark Snapshot
 
@@ -268,7 +268,7 @@ df = con.execute("""
 
 | Topic | Description |
 |---|---|
-| [Functions](docs/api/01-functions.md) | Every function, question kinds, `local_only := true`, `decide_table` columns, NULLs, concurrency |
+| [Functions](docs/api/01-functions.md) | Every function, `DECIDE` PEG dialect & `decide_query` / `decide_sql`, question kinds, `local_only := true`, `decide_table` columns, NULLs, concurrency |
 | [Providers](docs/api/02-providers.md) | Registering models, per-model options, each hosted provider, API keys & secrets, local servers |
 | [Local models](docs/api/03-local-models.md) | Laya & Julia in-process, your own exported ONNX model, long text, batching |
 | [GPU acceleration](docs/api/04-gpu.md) | CUDA, ROCm, and Apple MLX plugins (`anofox-ggml-adapter`), devices, verification |

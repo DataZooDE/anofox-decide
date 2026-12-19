@@ -9,6 +9,7 @@ output of `decide_doctor()` and the failing call (without your key).
 - [Providers, keys and endpoints](#providers-keys-and-endpoints)
 - [Local models](#local-models)
 - [GPU](#gpu)
+- [Natural language to SQL](#natural-language-to-sql)
 - [Values and types](#values-and-types)
 
 ## Choosing and calling a model
@@ -69,6 +70,16 @@ output of `decide_doctor()` and the failing call (without your key).
 | `the 'cuda' backend ... a runtime library it needs is missing` / `ran out of device memory` | the NVIDIA driver (`libcuda.so.1`), the ROCm HIP, hipBLAS and rocBLAS libraries or Apple MLX (`brew install mlx mlx-c`) is not installed; or the batch does not fit the card | install it, then `CALL decide_accelerate();`; for memory `SET anofox_decide_batch_tokens = 4096;` or `SET anofox_decide_device = 'cpu';`. More in [docs/GPU_BACKENDS.md](../GPU_BACKENDS.md#troubleshooting) |
 | `cannot load the GPU plugin '...': a runtime library it needs is missing (...)` | the plugin is installed, but the driver, ROCm or MLX it links is not | the Fix names what to install (the NVIDIA driver; ROCm's HIP, hipBLAS and rocBLAS; `brew install mlx mlx-c`), then `CALL decide_accelerate();` |
 | `cannot load the GPU plugin '...'` / `'...' is not an anofox GPU plugin` / `the GPU plugin '...' was built against plugin ABI version ...` | the plugin file is missing, damaged or for another version of the extension | `CALL decide_accelerate();` installs the verified plugin |
+
+## Natural language to SQL
+
+| You see | It means | Do this |
+|---|---|---|
+| `decide_query failed with status 'needs_clarification'` | two or more candidate tables or required slot choices are near-ties | run the suggested `SELECT * FROM decide_sql(...)` to read `clarification`, narrow `tables := ['...']` or `catalog := '...'`, or rephrase the prompt |
+| `decide_query failed with status 'low_confidence'` | overall calibrated confidence is below `min_confidence` (default `0.65`) | inspect `decisions` JSON via `decide_sql(...)`, supply an explicit `template := $$...$$`, or lower `min_confidence` |
+| `decide_query failed with status 'bind_error'` | the specialized SQL did not pass DuckDB's binder (or no tables matched the catalog scope) | inspect `sql` from `decide_sql(...)`, verify `catalog` / `schema` / `tables`, or check attached database visibility |
+| `decide_query failed with status 'fallback_recommended': final intent verification failed (verify := true)` | the final binary verification check flagged a mismatch between the compiled SQL and the prompt | inspect `sql` and `slots` via `decide_sql(...)`, refine the prompt or template, or pass `verify := false` after reviewing |
+| `decide_sql_template: no tables or views found` | no user tables or views exist in the requested catalog/schema/tables scope | create or `ATTACH` a database first, or widen `catalog` / `schema` / `tables` |
 
 ## Values and types
 

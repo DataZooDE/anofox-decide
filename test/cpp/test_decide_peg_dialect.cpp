@@ -366,4 +366,25 @@ TEST_CASE("ParseDecideTemplate and Token Desugarer parity for all slot construct
 			CHECK(parsed.slots[0].kind == DecideSlotKind::CALL_CHOICE);
 		}
 	}
+
+	SECTION("Unaliased FROM table followed directly by WHERE? or LIMIT? is not eaten as TableAlias") {
+		const string tmpl = "SELECT ship_country, ?agg[SUM, COUNT](freight) AS total "
+		                    "FROM nw_archive.main.legacy_orders "
+		                    "WHERE? order_date BETWEEN ?from:DATE AND ?to:DATE "
+		                    "GROUP BY ALL LIMIT? ?top_n:NUMBER";
+		auto peg = ParseDecideTemplate(*con.context, tmpl);
+		auto des = ParseDecideTemplateViaDesugarer(*con.context, tmpl);
+		REQUIRE(peg.statement);
+		REQUIRE(des.statement);
+		CHECK(peg.statement->ToString() == des.statement->ToString());
+		AssertSlotsEqual(peg.slots, des.slots);
+
+		const string tmpl_limit = "SELECT ship_country FROM legacy_orders LIMIT? ?top_n:NUMBER";
+		auto peg2 = ParseDecideTemplate(*con.context, tmpl_limit);
+		auto des2 = ParseDecideTemplateViaDesugarer(*con.context, tmpl_limit);
+		REQUIRE(peg2.statement);
+		REQUIRE(des2.statement);
+		CHECK(peg2.statement->ToString() == des2.statement->ToString());
+		AssertSlotsEqual(peg2.slots, des2.slots);
+	}
 }

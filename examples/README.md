@@ -15,7 +15,8 @@ community repository, plain `duckdb` works.)
 | [`02_support_triage.sql`](02_support_triage.sql) | Refund, routing and frustration for tickets, then accuracy / Brier / calibration against labels | yes (stub) |
 | [`03_scoring_many_rows.sql`](03_scoring_many_rows.sql) | Scoring a table: concurrency, retries, timeouts, and which SQL shape is fast | yes (stub) |
 | [`04_compare_models.sql`](04_compare_models.sql) | Several hosted models on the same labelled tickets, side by side | no (keys) |
-| [`05_local_model.sql`](05_local_model.sql) | A local ONNX decision model, fully offline after setup | no (your graph) |
+| [`05_local_model.sql`](05_local_model.sql) | A local in-process decision model (`laya-multilingual` / `julia-*` via built-in ggml), fully offline after download | no (download) |
+| [`06_natural_language_sql.sql`](06_natural_language_sql.sql) | Natural language to SQL: `decide_sql_template`, `decide_sql`, `decide_query`, inline `?` PEG holes, `ATTACH`ed catalogs, and DuckDB 2.0 `DECIDE` dialect | yes (stub) |
 
 The offline examples start on the built-in `stub` model, which returns constants: they check that your
 SQL is right, not that an answer is. Swap in a real model with the lines marked `REAL MODEL` at the top of
