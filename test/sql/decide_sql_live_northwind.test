@@ -1,0 +1,146 @@
+# name: test/sql/decide_sql_live_northwind.test
+# description: LIVE Northwind SQL E2E using Liquid AI D1 (d1.2) and local in-process
+#              laya-multilingual (local_only := true). NOT part of the offline suite;
+#              run via `make test-live`.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+CREATE TABLE categories (
+    category_id INTEGER PRIMARY KEY,
+    category_name VARCHAR NOT NULL,
+    description VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE categories IS 'Product categories such as Beverages and Condiments';
+
+statement ok
+CREATE TABLE products (
+    product_id INTEGER PRIMARY KEY,
+    product_name VARCHAR NOT NULL,
+    category_id INTEGER REFERENCES categories(category_id),
+    unit_price DOUBLE
+);
+
+statement ok
+CREATE TABLE customers (
+    customer_id VARCHAR PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country VARCHAR
+);
+
+statement ok
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer_id VARCHAR REFERENCES customers(customer_id),
+    order_date DATE,
+    freight DOUBLE,
+    ship_country VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE orders IS 'Customer sales orders with order_date, freight, and ship_country';
+
+statement ok
+CREATE TABLE order_details (
+    order_id INTEGER REFERENCES orders(order_id),
+    product_id INTEGER REFERENCES products(product_id),
+    unit_price DOUBLE,
+    quantity INTEGER
+);
+
+statement ok
+INSERT INTO categories VALUES
+    (1, 'Beverages', 'Soft drinks, coffees, teas'),
+    (2, 'Condiments', 'Sweet and savory sauces');
+
+statement ok
+INSERT INTO products VALUES
+    (1, 'Chai', 1, 18.0),
+    (2, 'Chang', 1, 19.0),
+    (3, 'Aniseed Syrup', 2, 10.0);
+
+statement ok
+INSERT INTO customers VALUES
+    ('ALFKI', 'Alfreds Futterkiste', 'Germany'),
+    ('ERNSH', 'Ernst Handel', 'Austria');
+
+statement ok
+INSERT INTO orders VALUES
+    (10248, 'ALFKI', DATE '1997-01-15', 32.38, 'Germany'),
+    (10249, 'ERNSH', DATE '1997-03-20', 11.61, 'Austria'),
+    (10250, 'ERNSH', DATE '1997-05-08', 65.83, 'Austria'),
+    (10251, 'ALFKI', DATE '1998-01-10', 41.34, 'Germany');
+
+statement ok
+INSERT INTO order_details VALUES
+    (10248, 1, 18.0, 10),
+    (10249, 2, 19.0, 20),
+    (10250, 3, 10.0, 15),
+    (10251, 1, 18.0, 5);
+
+# 1. Live zero-template decide_sql over multi-table Northwind catalog
+query TT
+SELECT (status IN ('ok', 'low_confidence'))::VARCHAR, bind_ok::VARCHAR
+FROM decide_sql(
+    'Total freight by ship_country in orders',
+    model := 'd1.2',
+    verify := false
+);
+----
+true	true
+
+# 2. Live templated decide_query matching exact ground-truth Northwind aggregation
+query TI
+SELECT ship_country, total_orders
+FROM decide_query(
+    'Order count by ship_country in 1997',
+    template := $$
+        SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
+        FROM orders o
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+        GROUP BY ALL
+        ORDER BY total_orders ?dir[DESC, ASC]
+    $$,
+    model := 'd1.2',
+    verify := false
+);
+----
+Austria	2
+Germany	1
+
+# 3. Live local in-process model (laya-multilingual) with local_only := true
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+query TT
+SELECT status, bind_ok::VARCHAR
+FROM decide_sql(
+    'Order count by ship_country in 1997',
+    template := $$
+        SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
+        FROM orders o
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+        GROUP BY ALL
+        ORDER BY total_orders ?dir[DESC, ASC]
+    $$,
+    model := 'laya-multilingual',
+    local_only := true,
+    min_confidence := 0.0,
+    verify := false
+);
+----
+ok	true

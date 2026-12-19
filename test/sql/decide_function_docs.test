@@ -78,7 +78,7 @@ WHERE (function_name LIKE 'decide\_%' ESCAPE '\' OR function_name LIKE 'anofox\_
   AND function_name NOT IN ('decide_models', 'anofox_decide_models', 'decide_doctor', 'anofox_decide_doctor',
                            'decide_devices', 'anofox_decide_devices', 'decide_backends', 'anofox_decide_backends',
                            'decide_accelerate', 'anofox_decide_accelerate', 'decide_services',
-                           'anofox_decide_services')
+                           'anofox_decide_services', 'decide_sql_template', 'anofox_decide_sql_template')
   AND len(parameters) = 0
 ----
 0

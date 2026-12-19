@@ -3,7 +3,7 @@ name: anofox-decide-sql
 description: >
   Natural-language-to-SQL generation and DuckDB 2.0 PEG dialect with the anofox_decide DuckDB
   extension. Covers SET current_dialect = 'decide', DECIDE and DECIDE SQL statements, WITH (...)
-  options, CTE composition, and inline PEG template holes (?name[...], ?agg[SUM, AVG](x),
+  options, CTE composition, and inline PEG template holes (?name[...], ?agg[SUM, AVG] (x),
   ?dept(SELECT ...), ?d:DATE, ?n:NUMBER, ?s:TEXT, ?b:BOOL, FROM ?tbl[...], JOIN?, WHERE?, AND?,
   ORDER BY ... ?dir[DESC, ASC], LIMIT?). Covers the portable function surface (DuckDB 1.5.6 and
   2.0.1) decide_query (read-only execution via bind_replace across native and attached
@@ -71,7 +71,7 @@ JOIN? departments d USING (department_id)
 SELECT
     date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
     ?dim[v.name, d.name, s.category, NONE] AS breakdown,
-    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend
+    ?agg[SUM, AVG, MAX, COUNT] (s.amount) AS spend
 WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)
   AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE
   AND? s.amount >= ?min_amt:NUMBER
@@ -83,7 +83,7 @@ LIMIT? ?top_n:NUMBER;
 | PEG Construct | Purpose |
 |---|---|
 | `?name[opt1, opt2, ...]` | Expression or literal choice (`NONE` omits a `SELECT` item) |
-| `?agg[SUM, AVG, ...](expr)` | Aggregate / function identifier choice |
+| `?agg[SUM, AVG, ...] (expr)` | Aggregate / function identifier choice |
 | `?dept(SELECT ...)` | Live read-only subquery populating candidate options |
 | `FROM ?tbl[t1, t2]` | Table choice in `FROM` / `JOIN` |
 | `?d:DATE`, `?n:NUMBER`, `?s:TEXT`, `?b:BOOL` | Typed literal slot filled from prompt extraction |
@@ -104,7 +104,7 @@ FROM decide_sql(
     'Count tickets by body',
     template       := $$
         FROM tickets t
-        SELECT t.body, ?agg[COUNT, SUM](t.id) AS total
+        SELECT t.body, ?agg[COUNT, SUM] (t.id) AS total
         GROUP BY ALL
     $$,
     model          := 'stub',

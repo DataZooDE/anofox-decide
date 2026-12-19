@@ -1,0 +1,217 @@
+# name: test/sql/decide_sql_northwind.test
+# description: Realistic multi-table Northwind schema offline SQL logic tests for
+#              decide_sql_template, decide_sql, and decide_query (DuckDB 1.5.6 + 2.0.1).
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE categories (
+    category_id INTEGER PRIMARY KEY,
+    category_name VARCHAR NOT NULL,
+    description VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE categories IS 'Product categories such as Beverages, Condiments, and Confections';
+
+statement ok
+CREATE TABLE suppliers (
+    supplier_id INTEGER PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country VARCHAR
+);
+
+statement ok
+CREATE TABLE products (
+    product_id INTEGER PRIMARY KEY,
+    product_name VARCHAR NOT NULL,
+    supplier_id INTEGER REFERENCES suppliers(supplier_id),
+    category_id INTEGER REFERENCES categories(category_id),
+    unit_price DOUBLE
+);
+
+statement ok
+CREATE TABLE customers (
+    customer_id VARCHAR PRIMARY KEY,
+    company_name VARCHAR NOT NULL,
+    country VARCHAR
+);
+
+statement ok
+CREATE TABLE employees (
+    employee_id INTEGER PRIMARY KEY,
+    first_name VARCHAR NOT NULL,
+    last_name VARCHAR NOT NULL,
+    title VARCHAR
+);
+
+statement ok
+CREATE TABLE shippers (
+    shipper_id INTEGER PRIMARY KEY,
+    company_name VARCHAR NOT NULL
+);
+
+statement ok
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer_id VARCHAR REFERENCES customers(customer_id),
+    employee_id INTEGER REFERENCES employees(employee_id),
+    order_date DATE,
+    ship_via INTEGER REFERENCES shippers(shipper_id),
+    freight DOUBLE,
+    ship_country VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE orders IS 'Customer sales orders with order_date, freight, and ship_country';
+
+statement ok
+CREATE TABLE order_details (
+    order_id INTEGER REFERENCES orders(order_id),
+    product_id INTEGER REFERENCES products(product_id),
+    unit_price DOUBLE,
+    quantity INTEGER,
+    discount DOUBLE
+);
+
+statement ok
+INSERT INTO categories VALUES
+    (1, 'Beverages', 'Soft drinks, coffees, teas'),
+    (2, 'Condiments', 'Sweet and savory sauces');
+
+statement ok
+INSERT INTO suppliers VALUES
+    (1, 'Exotic Liquids', 'UK'),
+    (2, 'New Orleans Cajun Delights', 'USA');
+
+statement ok
+INSERT INTO products VALUES
+    (1, 'Chai', 1, 1, 18.0),
+    (2, 'Chang', 1, 1, 19.0),
+    (3, 'Aniseed Syrup', 1, 2, 10.0);
+
+statement ok
+INSERT INTO customers VALUES
+    ('ALFKI', 'Alfreds Futterkiste', 'Germany'),
+    ('ERNSH', 'Ernst Handel', 'Austria');
+
+statement ok
+INSERT INTO employees VALUES
+    (1, 'Nancy', 'Davolio', 'Sales Representative'),
+    (2, 'Andrew', 'Fuller', 'Vice President, Sales');
+
+statement ok
+INSERT INTO shippers VALUES
+    (1, 'Speedy Express'),
+    (2, 'United Package');
+
+statement ok
+INSERT INTO orders VALUES
+    (10248, 'ALFKI', 1, DATE '1997-01-15', 1, 32.38, 'Germany'),
+    (10249, 'ERNSH', 2, DATE '1997-03-20', 2, 11.61, 'Austria'),
+    (10250, 'ERNSH', 2, DATE '1997-05-08', 2, 65.83, 'Austria'),
+    (10251, 'ALFKI', 1, DATE '1998-01-10', 1, 41.34, 'Germany');
+
+statement ok
+INSERT INTO order_details VALUES
+    (10248, 1, 18.0, 10, 0.0),
+    (10249, 2, 19.0, 20, 0.0),
+    (10250, 3, 10.0, 15, 0.0),
+    (10251, 1, 18.0, 5, 0.0);
+
+# Secondary attached archive catalog
+statement ok
+ATTACH ':memory:' AS nw_archive;
+
+statement ok
+CREATE TABLE nw_archive.main.legacy_orders (region VARCHAR, total DOUBLE);
+
+statement ok
+INSERT INTO nw_archive.main.legacy_orders VALUES ('EU', 250.0);
+
+# 1. FK auto-scaffolding via decide_sql_template('products') includes categories & suppliers
+query II
+SELECT (tpl LIKE '%categories%')::INTEGER, (tpl LIKE '%suppliers%')::INTEGER
+FROM (SELECT decide_sql_template('products') AS tpl);
+----
+1	1
+
+# 2. Zero-template decide_sql with explicit table allow-list over Northwind orders
+query TT
+SELECT status, bind_ok::VARCHAR
+FROM decide_sql(
+    'Total freight by country in Q1 1997',
+    tables := ['orders'],
+    model := 'stub',
+    local_only := true,
+    verify := false
+);
+----
+ok	true
+
+# 3. Templated Northwind query: date span (March to May 1997) + multi-number (Top 2 over 100) + FK join
+query TI
+SELECT c.company_name, SUM(od.unit_price * od.quantity)::INTEGER AS revenue
+FROM decide_query(
+    'Top 2 customers by revenue from March to May 1997 over 100',
+    template := $$
+        SELECT c.company_name, SUM(od.unit_price * od.quantity) AS revenue
+        FROM orders o
+        JOIN? customers c USING (customer_id)
+        JOIN? order_details od USING (order_id)
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+          AND? (od.unit_price * od.quantity) >= ?min_amt:NUMBER
+        GROUP BY ALL
+        ORDER BY revenue ?dir[DESC, ASC]
+        LIMIT? ?top_n:NUMBER
+    $$,
+    model := 'stub',
+    local_only := true,
+    min_confidence := 0.0,
+    verify := false
+) AS sub
+JOIN customers c ON c.company_name = sub.company_name
+JOIN orders o ON o.customer_id = c.customer_id
+JOIN order_details od ON od.order_id = o.order_id
+WHERE o.order_date BETWEEN DATE '1997-03-01' AND DATE '1997-05-31'
+GROUP BY c.company_name;
+----
+Ernst Handel	530
+
+# 4. Direct decide_query over Northwind template verifying exact aggregated rows (1997 orders)
+query TI
+SELECT ship_country, total_orders
+FROM decide_query(
+    'Order count by ship_country in 1997',
+    template := $$
+        SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
+        FROM orders o
+        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+        GROUP BY ALL
+        ORDER BY total_orders ?dir[DESC, ASC]
+    $$,
+    model := 'stub',
+    local_only := true,
+    min_confidence := 0.0,
+    verify := false
+);
+----
+Austria	2
+Germany	1
+
+# 5. Scope restricted to attached nw_archive catalog
+query I
+SELECT total_val::INTEGER
+FROM decide_query(
+    'Total legacy orders',
+    catalog := 'nw_archive',
+    model := 'stub',
+    local_only := true,
+    verify := false
+) AS t(order_id, total_val);
+----
+250

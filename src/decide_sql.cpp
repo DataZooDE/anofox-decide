@@ -214,6 +214,18 @@ string BuildScaffoldTemplate(ClientContext &context, const DecideSqlScope &scope
 		    "decide_sql_template: no tables or views matched the requested scope (check catalog/schema/tables filters)");
 	}
 	auto primary = relations[0];
+	// When scope.tables narrowed to a single table, also introspect the broader catalog/schema
+	// so direct FK neighbors are still discovered for JOIN? scaffolding.
+	vector<DecideSqlRelation> all_relations = relations;
+	if (!scope.tables.empty()) {
+		DecideSqlScope broader = scope;
+		broader.tables.clear();
+		broader.sample_values = false;
+		auto broader_rels = DecideIntrospectCatalog(context, broader);
+		if (!broader_rels.empty()) {
+			all_relations = std::move(broader_rels);
+		}
+	}
 	vector<DecideSqlRelation> neighbors;
 	unordered_set<string> neighbor_seen;
 	neighbor_seen.insert(StringUtil::Lower(primary.display_name));
@@ -222,13 +234,13 @@ string BuildScaffoldTemplate(ClientContext &context, const DecideSqlScope &scope
 		       StringUtil::CIEquals(r.qualified_sql, target);
 	};
 	for (const auto &fk : primary.foreign_keys) {
-		for (const auto &rel : relations) {
+		for (const auto &rel : all_relations) {
 			if (matches_rel(rel, fk.to_relation) && neighbor_seen.insert(StringUtil::Lower(rel.display_name)).second) {
 				neighbors.push_back(rel);
 			}
 		}
 	}
-	for (const auto &rel : relations) {
+	for (const auto &rel : all_relations) {
 		for (const auto &fk : rel.foreign_keys) {
 			if (matches_rel(primary, fk.to_relation) &&
 			    neighbor_seen.insert(StringUtil::Lower(rel.display_name)).second) {
@@ -293,9 +305,12 @@ void DecideSqlTemplate5Fun(DataChunk &args, ExpressionState &state, Vector &resu
 		auto tpl = BuildScaffoldTemplate(ctx, scope);
 		if (args.size() == 1) {
 			duckdb_compat::ReferenceValue(result, Value(tpl), 1);
-		} else {
-			result.SetValue(row, Value(tpl));
+			return;
 		}
+		result.SetValue(row, Value(tpl));
+	}
+	if (args.size() > 1) {
+		duckdb_compat::SetVectorSize(result, args.size());
 	}
 }
 

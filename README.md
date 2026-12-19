@@ -177,7 +177,7 @@ JOIN? departments d USING (department_id)
 SELECT
     date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
     ?dim[v.name, d.name, s.category, NONE] AS breakdown,
-    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend
+    ?agg[SUM, AVG, MAX, COUNT] (s.amount) AS spend
 WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)
   AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE
   AND? s.amount >= ?min_amt:NUMBER

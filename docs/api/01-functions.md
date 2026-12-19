@@ -112,7 +112,7 @@ JOIN? departments d USING (department_id)
 SELECT
     date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
     ?dim[v.name, d.name, s.category, NONE] AS breakdown,       -- Choice expression (NONE omits item)
-    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend              -- Function choice
+    ?agg[SUM, AVG, MAX, COUNT] (s.amount) AS spend              -- Function choice
 WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)   -- Optional WHERE + live SQL option query
   AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE            -- Optional date-range slot
   AND? s.amount >= ?min_amt:NUMBER                             -- Optional numeric literal slot
@@ -128,7 +128,7 @@ LIMIT? ?top_n:NUMBER;                                          -- Optional LIMIT
 | Syntax | Role | Notes |
 |---|---|---|
 | `?name[opt1, opt2, ...]` | Expression or literal choice | `NONE` omits the SELECT item or expression |
-| `?agg[SUM, AVG, ...](expr)` | Aggregate / function choice | Replaces the function identifier in the AST |
+| `?agg[SUM, AVG, ...] (expr)` | Aggregate / function choice | Replaces the function identifier in the AST |
 | `?dept(SELECT ...)` | Live subquery option list | Executes the read-only `SELECT` to populate candidate values |
 | `FROM ?tbl[t1, t2]` | Table choice | Picks the target relation in `FROM` / `JOIN` |
 | `?d:DATE`, `?n:NUMBER`, `?s:TEXT`, `?b:BOOL` | Typed literal slot | Filled from extracted prompt dates, numbers, strings, or booleans |
@@ -204,7 +204,7 @@ FROM decide_query(
     template := $$
         FROM card_spend s
         JOIN? departments d USING (department_id)
-        SELECT d.name AS department, ?agg[SUM, AVG](s.amount) AS spend
+        SELECT d.name AS department, ?agg[SUM, AVG] (s.amount) AS spend
         GROUP BY ALL
         ORDER BY spend ?dir[DESC, ASC]
         LIMIT? ?top_n:NUMBER
