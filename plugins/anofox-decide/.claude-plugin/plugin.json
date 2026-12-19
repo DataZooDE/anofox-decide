@@ -1,7 +1,7 @@
 {
   "name": "anofox-decide",
   "description": "Natural-language decision and SQL generation skills for the anofox_decide DuckDB extension: yes/no, choice and score questions as SQL functions, natural-language-to-SQL (DECIDE PEG dialect, decide_query, decide_sql, decide_sql_template), hosted and in-process decision models, API keys and secrets, local models and GPU, and evaluating and calibrating probabilities.",
-  "version": "2026.12.19",
+  "version": "2026.12.20",
   "author": {
     "name": "DataZoo GmbH",
     "url": "https://github.com/DataZooDE"
