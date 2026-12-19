@@ -1,6 +1,7 @@
 #include "decide_sql_literals.hpp"
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <utility>
@@ -147,7 +148,7 @@ bool ParseIsoDate(const string &s, int &y, int &m, int &d) {
 }
 
 string FormatIsoDate(int y, int m, int d) {
-	char buf[16];
+	char buf[32];
 	std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
 	return string(buf);
 }
@@ -275,11 +276,23 @@ bool IsRangeConnectorGap(const string &gap) {
 	return trimmed == "-" || trimmed == ".." || trimmed == "to" || trimmed == "and";
 }
 
+bool IsDateAdjacentGap(const string &gap) {
+	if (gap.empty()) {
+		return false;
+	}
+	for (char c : gap) {
+		if (!IsAsciiSpace(c) && c != '-' && c != '/' && c != ',') {
+			return false;
+		}
+	}
+	return true;
+}
+
 void ExtractQuotedStrings(const string &prompt, DecidePromptLiterals &out, vector<Span> &consumed) {
 	size_t i = 0;
 	while (i < prompt.size()) {
 		char q = prompt[i];
-		if (q == '\'' || q == '"') {
+		if ((q == '"' || (q == '\'' && (i == 0 || !IsWordChar(prompt[i - 1]))))) {
 			size_t start = i;
 			++i;
 			string val;
@@ -314,6 +327,7 @@ void ExtractQuotedStrings(const string &prompt, DecidePromptLiterals &out, vecto
 				out.strings.push_back({val, true, val + " (from \"" + snippet + "\")"});
 				continue;
 			}
+			i = start;
 		}
 		++i;
 	}
@@ -457,6 +471,7 @@ void ExtractWordDatePatterns(const string &prompt, int ref_y, int ref_m, int ref
 	// 2. Quarters: "Q1 2025", "2025 Q1", "2025-Q1", optionally preceded by "since" / "in" / "for".
 	for (size_t i = 0; i + 1 < toks.size(); ++i) {
 		if (is_consumed_tok(i) || is_consumed_tok(i + 1)) continue;
+		if (!IsDateAdjacentGap(GapBetween(prompt, toks[i].end, toks[i + 1].start))) continue;
 		int q = 0;
 		int y = 0;
 		bool matched = false;
@@ -485,6 +500,7 @@ void ExtractWordDatePatterns(const string &prompt, int ref_y, int ref_m, int ref
 	// 3. Single months: "[since|in|for|during] Month Year".
 	for (size_t i = 0; i + 1 < toks.size(); ++i) {
 		if (is_consumed_tok(i) || is_consumed_tok(i + 1)) continue;
+		if (!IsDateAdjacentGap(GapBetween(prompt, toks[i].end, toks[i + 1].start))) continue;
 		int m = ParseMonthName(toks[i].lower);
 		int y = 0;
 		if (m > 0 && ParseFourDigitYear(toks[i + 1].text, y)) {
@@ -725,12 +741,17 @@ void ExtractNumbers(const string &prompt, const vector<Span> &consumed, DecidePr
 		}
 		(void)neg;
 
-		// Gather up to 2 preceding words for limit detection and context_hint.
+		// Gather up to 2 preceding words (skipping currency/comparison symbols) for limit detection and context_hint.
+		auto is_prefix_symbol = [](unsigned char ch) {
+			return ch == '$' || ch == '>' || ch == '<' || ch == '=' || ch == '!' || ch == '~' ||
+			       ch >= 0x80; // UTF-8 currency symbols like €, £, ¥
+		};
 		vector<string> prev_words;
 		size_t scan = start;
 		size_t ctx_start = start;
 		for (int w = 0; w < 2 && scan > 0; ++w) {
-			while (scan > 0 && IsAsciiSpace(prompt[scan - 1])) {
+			while (scan > 0 && (IsAsciiSpace(prompt[scan - 1]) ||
+			                    is_prefix_symbol(static_cast<unsigned char>(prompt[scan - 1])))) {
 				--scan;
 			}
 			if (scan == 0) break;
@@ -747,12 +768,27 @@ void ExtractNumbers(const string &prompt, const vector<Span> &consumed, DecidePr
 		if (!prev_words.empty() && IsLimitCue(ToLowerAscii(prev_words[0]))) {
 			looks_like_limit = true;
 		}
-		string snippet_start = (!prev_words.empty()) ? prev_words[0] + " " + raw : raw;
 		if (prev_words.size() >= 2 && ToLowerAscii(prev_words[1]) == "up" && ToLowerAscii(prev_words[0]) == "to") {
 			looks_like_limit = true;
-			snippet_start = prompt.substr(ctx_start, end - ctx_start);
 		}
-		string hint = raw + " (from '" + snippet_start + "')";
+		// Include the exact preceding context (preserving currency/comparison symbols) in context_hint.
+		size_t snippet_start_pos = start;
+		if (!prev_words.empty()) {
+			// If we have 2 words, include 2 words only when it's a 2-word cue or operator; 1 word + symbol is concise.
+			size_t one_word_pos = start;
+			while (one_word_pos > 0 && (IsAsciiSpace(prompt[one_word_pos - 1]) ||
+			                            is_prefix_symbol(static_cast<unsigned char>(prompt[one_word_pos - 1])))) {
+				--one_word_pos;
+			}
+			while (one_word_pos > 0 && IsWordChar(prompt[one_word_pos - 1])) {
+				--one_word_pos;
+			}
+			snippet_start_pos = looks_like_limit && prev_words.size() >= 2 && ToLowerAscii(prev_words[1]) == "up"
+			                        ? ctx_start
+			                        : one_word_pos;
+		}
+		string snippet = prompt.substr(snippet_start_pos, end - snippet_start_pos);
+		string hint = raw + " (from '" + snippet + "')";
 		out.numbers.push_back({raw, val, !has_dot, looks_like_limit, hint});
 		i = end;
 	}

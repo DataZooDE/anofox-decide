@@ -289,3 +289,63 @@ TEST_CASE("String candidates and suggested time grain", "[anofox_decide][decide_
 		CHECK(DecideExtractPromptLiterals("Total spend by vendor").suggested_grain.empty());
 	}
 }
+
+TEST_CASE("Edge cases: apostrophes, unclosed quotes, currency/operators, punctuation boundaries, and injection safety",
+          "[anofox_decide][decide_sql_literals]") {
+	SECTION("mid-word apostrophe does not swallow later quoted literal") {
+		auto res = DecideExtractPromptLiterals("Bob's spend for 'Acme'");
+		REQUIRE(res.strings.size() == 1);
+		CHECK(res.strings[0].value == "Acme");
+		CHECK(res.strings[0].was_quoted);
+	}
+
+	SECTION("unclosed quote does not skip later double-quoted literal") {
+		auto res = DecideExtractPromptLiterals("Bob's spend for \"Acme\"");
+		REQUIRE(res.strings.size() == 1);
+		CHECK(res.strings[0].value == "Acme");
+		CHECK(res.strings[0].was_quoted);
+	}
+
+	SECTION("SQL-injection-shaped quoted string preserves literal safely") {
+		auto res = DecideExtractPromptLiterals("Spend for 'a''; DROP TABLE x; --'");
+		REQUIRE(res.strings.size() == 1);
+		CHECK(res.strings[0].value == "a'; DROP TABLE x; --");
+		CHECK(res.strings[0].was_quoted);
+	}
+
+	SECTION("currency symbol and comparison operators preserve preceding context") {
+		auto res = DecideExtractPromptLiterals("Top 5 departments by spend over $500 and amount >= 100");
+		REQUIRE(res.numbers.size() == 3);
+		CHECK(res.numbers[0].looks_like_limit);
+		CHECK(res.numbers[1].value == Approx(500.0));
+		CHECK_FALSE(res.numbers[1].looks_like_limit);
+		CHECK_THAT(res.numbers[1].context_hint, Contains("over"));
+		CHECK(res.numbers[2].value == Approx(100.0));
+		CHECK_THAT(res.numbers[2].context_hint, Contains(">="));
+	}
+
+	SECTION("quarters and months do not merge across sentence/clause punctuation") {
+		auto q_sep = DecideExtractPromptLiterals("Spend over 2000; Q1 revenue");
+		CHECK(q_sep.date_spans.empty());
+		REQUIRE(q_sep.numbers.size() == 1);
+		CHECK(q_sep.numbers[0].value == Approx(2000.0));
+
+		auto m_sep = DecideExtractPromptLiterals("Orders in March. 2025 total");
+		CHECK(m_sep.date_spans.empty());
+		REQUIRE(m_sep.numbers.size() == 1);
+		CHECK(m_sep.numbers[0].value == Approx(2025.0));
+	}
+
+	SECTION("empty prompt and invalid reference_date_iso") {
+		auto empty_res = DecideExtractPromptLiterals("");
+		CHECK(empty_res.date_spans.empty());
+		CHECK(empty_res.numbers.empty());
+		CHECK(empty_res.strings.empty());
+		CHECK(empty_res.suggested_grain.empty());
+
+		auto bad_ref = DecideExtractPromptLiterals("Spend in Q1 2025", "not-a-date");
+		REQUIRE(bad_ref.date_spans.size() == 1);
+		CHECK(bad_ref.date_spans[0].from_iso == "2025-01-01");
+		CHECK(bad_ref.date_spans[0].to_iso == "2025-03-31");
+	}
+}
