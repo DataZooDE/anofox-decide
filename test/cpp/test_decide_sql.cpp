@@ -10,6 +10,7 @@
 #include "httplib.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 
@@ -17,6 +18,14 @@ using namespace duckdb;
 using namespace duckdb::anofox;
 
 namespace {
+
+static void SetTestEnv(const char *name, const char *value) {
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
+#endif
+}
 
 // Flexible loopback HTTP server supporting SystemOne JSON requests for testing
 // Stage 1 table selection, batched slot resolution, near-tie clarification, and verify pass.
@@ -248,7 +257,7 @@ TEST_CASE("ExecuteDecideSql prunes false optional clauses, NONE items, and orpha
 		return out;
 	});
 
-	setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
 	fx.RegisterMockRemote("mock_prune", srv);
 
 	const std::string tpl =
@@ -289,7 +298,7 @@ TEST_CASE("ExecuteDecideSql near-tie table selection triggers needs_clarificatio
 		(void)body;
 		return R"({"answers":{"table_select":{"type":"choice","choice":"orders_a","probabilities":{"orders_a":0.51,"orders_b":0.49}}}})";
 	});
-	setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
 	fx.RegisterMockRemote("mock_tie", srv);
 
 	DecideSqlOptions opts;
@@ -313,7 +322,7 @@ TEST_CASE("ExecuteDecideSql local_only blocks remote HTTP hits", "[decide_sql]")
 	DecideSqlLoopback srv([](const std::string &) {
 		return R"({"answers":{}})";
 	});
-	setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
 	fx.RegisterMockRemote("mock_remote", srv);
 
 	DecideSqlOptions opts;
@@ -493,7 +502,7 @@ TEST_CASE("ExecuteDecideSql BOOL, qualified TABLE_CHOICE, Top-5 vs over-500, ope
 			duckdb_yyjson::yyjson_doc_free(doc);
 			return out;
 		});
-		setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+		SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
 		fx.RegisterMockRemote("mock_dup", srv);
 
 		auto r = fx.con.Query(
@@ -517,7 +526,7 @@ TEST_CASE("ExecuteDecideSql rejects out-of-whitelist model choice (injection saf
 	DecideSqlLoopback srv([](const std::string &) {
 		return R"({"answers":{"__anofox_slot_0":{"type":"choice","choice":"(SELECT 1); DROP TABLE card_spend","probabilities":{"SUM":0.05,"AVG":0.95}}}})";
 	});
-	setenv("ANOFOX_TEST_DUMMY_KEY", "test-key", 1);
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
 	fx.RegisterMockRemote("mock_evil", srv);
 
 	DecideSqlOptions opts;
