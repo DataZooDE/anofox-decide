@@ -1,6 +1,8 @@
 #include "catch.hpp"
 #include "decide_sql_literals.hpp"
 
+#include <clocale>
+
 using namespace duckdb;
 using namespace duckdb::anofox;
 using Catch::Matchers::Contains;
@@ -347,5 +349,73 @@ TEST_CASE("Edge cases: apostrophes, unclosed quotes, currency/operators, punctua
 		REQUIRE(bad_ref.date_spans.size() == 1);
 		CHECK(bad_ref.date_spans[0].from_iso == "2025-01-01");
 		CHECK(bad_ref.date_spans[0].to_iso == "2025-03-31");
+	}
+}
+
+TEST_CASE("Locale independence, reversed ranges, year bounds, quoted grain, and extra windows",
+          "[anofox_decide][decide_sql_literals]") {
+	SECTION("decimal parsing is independent of LC_NUMERIC") {
+		const char *prev = std::setlocale(LC_NUMERIC, nullptr);
+		string saved_locale = prev ? prev : "C";
+		// Try common comma-decimal locales if installed; even if not, this verifies no regression.
+		if (!std::setlocale(LC_NUMERIC, "de_DE.UTF-8")) {
+			std::setlocale(LC_NUMERIC, "fr_FR.UTF-8");
+		}
+		auto res = DecideExtractPromptLiterals("Orders over 1,250.75 and €500");
+		std::setlocale(LC_NUMERIC, saved_locale.c_str());
+
+		REQUIRE(res.numbers.size() == 2);
+		CHECK(res.numbers[0].value == Approx(1250.75));
+		CHECK_FALSE(res.numbers[0].is_integer);
+		CHECK(res.numbers[1].value == Approx(500.0));
+		CHECK_THAT(res.numbers[1].context_hint, Contains("€500"));
+	}
+
+	SECTION("reversed ISO and month ranges are normalized") {
+		auto iso_rev = DecideExtractPromptLiterals("Invoices between 2025-05-31 and 2025-01-15");
+		REQUIRE(iso_rev.date_spans.size() == 1);
+		CHECK(iso_rev.date_spans[0].from_iso == "2025-01-15");
+		CHECK(iso_rev.date_spans[0].to_iso == "2025-05-31");
+
+		auto mon_rev = DecideExtractPromptLiterals("Spend from May 2025 to March 2025");
+		REQUIRE(mon_rev.date_spans.size() == 1);
+		CHECK(mon_rev.date_spans[0].from_iso == "2025-03-01");
+		CHECK(mon_rev.date_spans[0].to_iso == "2025-05-31");
+	}
+
+	SECTION("year 0000 is rejected in ISO dates and reference_date_iso") {
+		auto z_date = DecideExtractPromptLiterals("Spend on 0000-01-01");
+		CHECK(z_date.date_spans.empty());
+
+		auto z_ref = DecideExtractPromptLiterals("Spend last year", "0000-01-01");
+		REQUIRE(z_ref.date_spans.size() == 1);
+		CHECK(z_ref.date_spans[0].from_iso.size() == 10);
+		CHECK(z_ref.date_spans[0].from_iso[0] != '-');
+	}
+
+	SECTION("grain words inside quoted literals do not trigger suggested_grain") {
+		auto res = DecideExtractPromptLiterals("Show 'monthly' totals");
+		CHECK(res.suggested_grain.empty());
+		REQUIRE(res.strings.size() == 1);
+		CHECK(res.strings[0].value == "monthly");
+		CHECK(res.strings[0].was_quoted);
+	}
+
+	SECTION("up to N, year to date, and since ISO date") {
+		auto upto = DecideExtractPromptLiterals("Show up to 10 vendors");
+		REQUIRE(upto.numbers.size() == 1);
+		CHECK(upto.numbers[0].value == Approx(10.0));
+		CHECK(upto.numbers[0].looks_like_limit);
+		CHECK_THAT(upto.numbers[0].context_hint, Contains("up to 10"));
+
+		auto ytd = DecideExtractPromptLiterals("Spend year to date", "2025-05-15");
+		REQUIRE(ytd.date_spans.size() == 1);
+		CHECK(ytd.date_spans[0].from_iso == "2025-01-01");
+		CHECK(ytd.date_spans[0].to_iso == "2025-05-15");
+
+		auto since_iso = DecideExtractPromptLiterals("Orders since 2025-03-01", "2025-05-15");
+		REQUIRE(since_iso.date_spans.size() == 1);
+		CHECK(since_iso.date_spans[0].from_iso == "2025-03-01");
+		CHECK(since_iso.date_spans[0].to_iso == "2025-05-15");
 	}
 }

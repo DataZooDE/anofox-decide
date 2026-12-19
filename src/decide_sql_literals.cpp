@@ -136,7 +136,7 @@ bool ParseIsoDateAt(const string &s, size_t pos, int &y, int &m, int &d) {
 	y = std::stoi(s.substr(pos, 4));
 	m = std::stoi(s.substr(pos + 5, 2));
 	d = std::stoi(s.substr(pos + 8, 2));
-	if (m < 1 || m > 12) {
+	if (y < 1900 || y > 2100 || m < 1 || m > 12) {
 		return false;
 	}
 	int max_d = DaysInMonth(y, m);
@@ -379,7 +379,9 @@ void ExtractIsoDatesAndRanges(const string &prompt, const string &ref_iso, bool 
 					}
 				}
 				string raw = prompt.substr(range_start, h2.end - range_start);
-				RecordDateSpan(out, consumed, range_start, h2.end, h1.iso, h2.iso, h1.iso + " to " + h2.iso, raw);
+				string from_iso = h1.iso <= h2.iso ? h1.iso : h2.iso;
+				string to_iso = h1.iso <= h2.iso ? h2.iso : h1.iso;
+				RecordDateSpan(out, consumed, range_start, h2.end, from_iso, to_iso, from_iso + " to " + to_iso, raw);
 				++idx;
 				continue;
 			}
@@ -430,6 +432,9 @@ void ExtractWordDatePatterns(const string &prompt, int ref_y, int ref_m, int ref
 			if (m2 > 0 && j + 2 < toks.size() && ParseFourDigitYear(toks[j + 2].text, y2) && !is_consumed_tok(j + 2)) {
 				if (!has_y1) {
 					y1 = (m1 <= m2) ? y2 : (y2 - 1);
+				} else if (y1 > y2 || (y1 == y2 && m1 > m2)) {
+					std::swap(y1, y2);
+					std::swap(m1, m2);
 				}
 				size_t span_start = toks[i].start;
 				if (i > 0 && (toks[i - 1].lower == "from" || toks[i - 1].lower == "between") &&
@@ -454,6 +459,9 @@ void ExtractWordDatePatterns(const string &prompt, int ref_y, int ref_m, int ref
 				if (m2 > 0 && ParseFourDigitYear(toks[j + 1].text, y2)) {
 					if (!has_y1) {
 						y1 = (m1 <= m2) ? y2 : (y2 - 1);
+					} else if (y1 > y2 || (y1 == y2 && m1 > m2)) {
+						std::swap(y1, y2);
+						std::swap(m1, m2);
 					}
 					size_t span_start = toks[i].start;
 					size_t span_end = toks[j + 1].end;
@@ -651,9 +659,8 @@ void ExtractWordDatePatterns(const string &prompt, int ref_y, int ref_m, int ref
 	}
 }
 
-string DetectSuggestedGrain(const string &prompt) {
-	vector<Span> empty;
-	vector<Token> toks = TokenizeWords(prompt, empty);
+string DetectSuggestedGrain(const string &prompt, const vector<Span> &consumed) {
+	vector<Token> toks = TokenizeWords(prompt, consumed);
 	for (size_t i = 0; i < toks.size(); ++i) {
 		const string &w = toks[i].lower;
 		if (w == "daily") return "day";
@@ -679,14 +686,57 @@ bool IsLimitCue(const string &lower_word) {
 	       lower_word == "largest" || lower_word == "smallest" || lower_word == "cheapest";
 }
 
+bool ParseDecimalAscii(const string &clean, double &out_val) {
+	if (clean.empty()) {
+		return false;
+	}
+	size_t idx = 0;
+	bool neg = false;
+	if (clean[idx] == '-') {
+		neg = true;
+		++idx;
+	}
+	if (idx >= clean.size()) {
+		return false;
+	}
+	double int_part = 0.0;
+	double frac_part = 0.0;
+	double frac_scale = 0.1;
+	bool in_frac = false;
+	bool seen_digit = false;
+	for (; idx < clean.size(); ++idx) {
+		char c = clean[idx];
+		if (IsAsciiDigit(c)) {
+			seen_digit = true;
+			int digit = c - '0';
+			if (!in_frac) {
+				int_part = int_part * 10.0 + digit;
+			} else {
+				frac_part += digit * frac_scale;
+				frac_scale *= 0.1;
+			}
+		} else if (c == '.' && !in_frac) {
+			in_frac = true;
+		} else {
+			return false;
+		}
+	}
+	if (!seen_digit) {
+		return false;
+	}
+	out_val = int_part + frac_part;
+	if (neg) {
+		out_val = -out_val;
+	}
+	return true;
+}
+
 void ExtractNumbers(const string &prompt, const vector<Span> &consumed, DecidePromptLiterals &out) {
 	size_t i = 0;
 	while (i < prompt.size()) {
-		bool neg = false;
 		size_t start = i;
 		if (prompt[i] == '-' && i + 1 < prompt.size() && IsAsciiDigit(prompt[i + 1]) &&
 		    (i == 0 || !IsWordChar(prompt[i - 1]))) {
-			neg = true;
 			++i;
 		}
 		if (!IsAsciiDigit(prompt[i])) {
@@ -733,13 +783,11 @@ void ExtractNumbers(const string &prompt, const vector<Span> &consumed, DecidePr
 				clean.push_back(c);
 			}
 		}
-		char *parse_end = nullptr;
-		double val = std::strtod(clean.c_str(), &parse_end);
-		if (parse_end != clean.c_str() + clean.size()) {
+		double val = 0.0;
+		if (!ParseDecimalAscii(clean, val)) {
 			i = end;
 			continue;
 		}
-		(void)neg;
 
 		// Gather up to 2 preceding words (skipping currency/comparison symbols) for limit detection and context_hint.
 		auto is_prefix_symbol = [](unsigned char ch) {
@@ -886,7 +934,7 @@ DecidePromptLiterals DecideExtractPromptLiterals(const string &prompt, const str
 	ExtractQuotedStrings(prompt, out, consumed);
 	ExtractIsoDatesAndRanges(prompt, ref_iso, has_ref, out, consumed);
 	ExtractWordDatePatterns(prompt, ref_y, ref_m, ref_d, ref_iso, has_ref, out, consumed);
-	out.suggested_grain = DetectSuggestedGrain(prompt);
+	out.suggested_grain = DetectSuggestedGrain(prompt, consumed);
 	ExtractNumbers(prompt, consumed, out);
 	ExtractUnquotedEntities(prompt, consumed, out);
 
