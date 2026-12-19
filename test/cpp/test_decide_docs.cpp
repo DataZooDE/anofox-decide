@@ -5,6 +5,7 @@
 // (plugins/anofox-decide), whose offline SQL blocks also run, and whose versions follow the extension's.
 #include "catch.hpp"
 #include "anofox_decide_extension.hpp"
+#include "decide_peg_dialect.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
@@ -209,7 +210,14 @@ TEST_CASE("the example files run (offline ones) or parse (the rest)", "[anofox_d
 		const std::string path = std::string("examples/") + name + ".sql";
 		const auto sql = ReadFile(path);
 		const bool offline = sql.find("-- offline: yes") != std::string::npos;
+		const bool uses_peg_dialect = sql.find("SET current_dialect = 'decide'") != std::string::npos;
+		if (uses_peg_dialect && !anofox::HasDecidePegDialectSupport()) {
+			continue; // DuckDB 2.0+ PEG dialect example; skipped on DuckDB 1.5.x
+		}
 		Docs docs;
+		if (uses_peg_dialect) {
+			docs.Run("SET current_dialect = 'decide';");
+		}
 		auto statements = docs.con.ExtractStatements(sql);
 		INFO("file: " << path);
 		REQUIRE(statements.size() >= 3);

@@ -1,21 +1,23 @@
 -- examples/06_natural_language_sql.sql
--- Natural language to SQL with anofox_decide using a real local in-process decision model
--- (laya-multilingual on the built-in ggml engine — no API key, 100% local after the one-time
--- model download, enforced with local_only := true).
+-- Natural language to SQL using DuckDB 2.0's native DECIDE PEG dialect and the local
+-- in-process 'laya-multilingual' decision model (no API key, 100% local after the one-time
+-- model download, enforced with local_only = true).
 --
 -- Covers:
---   1. Catalog-driven PEG template scaffolding (decide_sql_template)
---   2. Zero-template SQL compilation & bind verification (decide_sql)
---   3. Templated SQL with inline '?' decision holes, date spans & multi-number disambiguation
---   4. Read-only execution via decide_query + live subquery-backed options (?country(SELECT ...))
---   5. Querying an ATTACHed secondary catalog
---   6. DuckDB 2.0 native DECIDE PEG dialect (commented so this file also parses on DuckDB 1.5.6)
+--   1. Activating the DuckDB 2.0 PEG dialect (SET current_dialect = 'decide';)
+--   2. Scaffolding an editable PEG template from the live catalog (decide_sql_template)
+--   3. Zero-template DECIDE SQL inspection (compile & bind-verify without executing)
+--   4. Inline PEG SQL template ("SQL with decision holes": ?dim, ?agg, JOIN?, WHERE?, AND?, LIMIT?)
+--   5. Live subquery-backed options (?country(SELECT DISTINCT ...)) & CTE composition
+--   6. Querying an ATTACHed secondary catalog with DECIDE
+--   7. (Commented at bottom) DuckDB 1.5.x portable function surface (decide_query / decide_sql)
 --
 --   run it:  duckdb -unsigned < examples/06_natural_language_sql.sql
 -- (use `duckdb < ...` once the extension is installed from the community repository)
 -- offline: no (the first CALL decide_download fetches ~0.7 GB once into ~/.cache/anofox-decide)
 
 LOAD anofox_decide;
+SET current_dialect = 'decide';
 
 -- Download once (cached in ~/.cache/anofox-decide) and select the local in-process model:
 CALL decide_download('laya-multilingual');
@@ -75,100 +77,75 @@ INSERT INTO nw_archive.legacy_orders VALUES
     (9002, DATE '1996-12-18', 250.00, 'Austria');
 
 -- ---------------------------------------------------------------------------
--- 1. Scaffold an editable PEG SQL template directly from DuckDB's live catalog
+-- 1. Scaffold an editable PEG template directly from DuckDB's live catalog
 -- ---------------------------------------------------------------------------
 SELECT decide_sql_template('orders') AS orders_template;
 
--- Positional 5-arg overload: (catalog, schema, tables, sample_values, sample_limit)
-SELECT decide_sql_template(NULL, NULL, ['orders', 'customers'], true, 25) AS sampled_template;
+-- ---------------------------------------------------------------------------
+-- 2. Zero-template DECIDE SQL: inspect compiled SQL & confidence without executing
+-- ---------------------------------------------------------------------------
+DECIDE SQL 'Total freight by ship_country in 1997' WITH (tables = ['orders'], local_only = true);
 
 -- ---------------------------------------------------------------------------
--- 2. Zero-template inspection: compile & bind-verify without executing
+-- 3. Inline PEG SQL template: date-span extraction ('March to May 1997')
+--    and multi-number disambiguation ('top 2 ... over 50')
 -- ---------------------------------------------------------------------------
-SELECT sql, status, round(confidence, 3) AS confidence, bind_ok, tables, slots
-FROM decide_sql(
-    'Total freight by ship_country in 1997',
-    tables     := ['orders'],
-    local_only := true
-);
+DECIDE SQL 'Top 2 customers by total freight from March to May 1997 over 50' WITH (local_only = true)
+FROM orders o
+JOIN? customers c USING (customer_id)
+SELECT
+    ?dim[c.company_name, o.ship_country, NONE] AS breakdown,
+    ?agg[SUM, AVG, COUNT](o.freight) AS total_freight
+WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+  AND? o.freight >= ?min_freight:NUMBER
+GROUP BY ALL
+ORDER BY total_freight ?dir[DESC, ASC]
+LIMIT? ?top_n:NUMBER;
 
 -- ---------------------------------------------------------------------------
--- 3. Templated SQL with inline '?' decision holes, optional clauses,
---    date-span extraction ('March to May 1997'), and multi-number
---    disambiguation ('top 2 ... over 50').
+-- 4. Execute read-only with live subquery-backed options (?country(SELECT ...))
 -- ---------------------------------------------------------------------------
-SELECT sql, status, round(confidence, 3) AS confidence, bind_ok, slots
-FROM decide_sql(
-    'Top 2 customers by total freight from March to May 1997 over 50',
-    template := $$
-        FROM orders o
-        JOIN? customers c USING (customer_id)
-        SELECT
-            ?dim[c.company_name, o.ship_country, NONE] AS breakdown,
-            ?agg[SUM, AVG, COUNT](o.freight) AS total_freight
-        WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
-          AND? o.freight >= ?min_freight:NUMBER
-        GROUP BY ALL
-        ORDER BY total_freight ?dir[DESC, ASC]
-        LIMIT? ?top_n:NUMBER
-    $$,
-    local_only := true
-);
+DECIDE 'Total freight by ship_country for Austria in 1997' WITH (local_only = true)
+SELECT o.ship_country, round(?agg[SUM, AVG, COUNT](o.freight), 2) AS total_freight
+FROM orders o
+WHERE o.ship_country = ?country(SELECT DISTINCT country FROM customers ORDER BY country)
+  AND? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+GROUP BY ALL;
 
 -- ---------------------------------------------------------------------------
--- 4. Execute read-only via decide_query (TableFunction::bind_replace)
---    with live subquery-backed option values: ?country(SELECT DISTINCT ...)
+-- 5. Compose DECIDE inside a standard CTE over an ATTACHed secondary catalog
 -- ---------------------------------------------------------------------------
-SELECT *
-FROM decide_query(
-    'Total freight by ship_country for Austria in 1997',
-    template := $$
-        SELECT o.ship_country, round(?agg[SUM, AVG, COUNT](o.freight), 2) AS total_freight
-        FROM orders o
-        WHERE o.ship_country = ?country(SELECT DISTINCT country FROM customers ORDER BY country)
-          AND? o.order_date BETWEEN ?from:DATE AND ?to:DATE
-        GROUP BY ALL
-    $$,
-    local_only := true
-);
+WITH archived AS (
+    DECIDE 'Total archived freight by ship_country in 1996'
+    WITH (catalog = 'nw_archive', tables = ['legacy_orders'], local_only = true)
+    SELECT ship_country, ?agg[SUM, COUNT](freight) AS archived_freight
+    FROM nw_archive.main.legacy_orders
+    WHERE? order_date BETWEEN ?from:DATE AND ?to:DATE
+    GROUP BY ALL
+    ORDER BY archived_freight ?dir[DESC, ASC]
+)
+SELECT * FROM archived;
 
 -- ---------------------------------------------------------------------------
--- 5. Query across an ATTACHed secondary catalog (SQLite, Postgres, Iceberg, ...)
--- ---------------------------------------------------------------------------
-SELECT *
-FROM decide_query(
-    'Total archived freight by ship_country in 1996',
-    catalog  := 'nw_archive',
-    tables   := ['legacy_orders'],
-    template := $$
-        SELECT ship_country, ?agg[SUM, COUNT](freight) AS archived_freight
-        FROM nw_archive.main.legacy_orders
-        WHERE? order_date BETWEEN ?from:DATE AND ?to:DATE
-        GROUP BY ALL
-        ORDER BY archived_freight ?dir[DESC, ASC]
-    $$,
-    local_only := true
-);
-
--- ---------------------------------------------------------------------------
--- 6. DuckDB 2.0 native PEG dialect (uncomment on DuckDB 2.0+):
+-- Using DuckDB prior to 2.0 (e.g. DuckDB 1.5.6)?
+-- The PEG dialect requires DuckDB 2.0+, so use the portable table functions
+-- decide_sql(...) and decide_query(...) with template := $$...$$ instead —
+-- they support the exact same '?' decision holes via the built-in desugarer:
 --
---   SET current_dialect = 'decide';
+--   SELECT sql, status, confidence, bind_ok
+--   FROM decide_sql('Total freight by ship_country in 1997',
+--                   tables := ['orders'], local_only := true);
 --
---   -- Zero-template drop-in execution:
---   DECIDE 'Top 2 ship countries by total freight in 1997' WITH (local_only = true);
---
---   -- Inspect compiled SQL & decision trace without executing:
---   DECIDE SQL 'Top 2 ship countries by total freight in 1997' WITH (local_only = true);
---
---   -- Inline PEG template inside a CTE:
---   WITH q AS (
---       DECIDE 'Order count by ship_country in 1997' WITH (local_only = true)
---       SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
---       FROM orders o
---       WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
---       GROUP BY ALL
---       ORDER BY total_orders ?dir[DESC, ASC]
---   )
---   SELECT * FROM q;
+--   SELECT *
+--   FROM decide_query(
+--       'Total freight by ship_country for Austria in 1997',
+--       template := $$
+--           SELECT o.ship_country, round(?agg[SUM, AVG, COUNT](o.freight), 2) AS total_freight
+--           FROM orders o
+--           WHERE o.ship_country = ?country(SELECT DISTINCT country FROM customers ORDER BY country)
+--             AND? o.order_date BETWEEN ?from:DATE AND ?to:DATE
+--           GROUP BY ALL
+--       $$,
+--       local_only := true
+--   );
 -- ---------------------------------------------------------------------------
