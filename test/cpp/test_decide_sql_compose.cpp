@@ -432,5 +432,82 @@ TEST_CASE("ComposeTemplateParts rejects DML and multi-statement SQL injection",
 		REQUIRE_THROWS(ComposeTemplateParts(*con.context, metas, edges, {1}, 1, string("DELETE FROM products")));
 		REQUIRE_THROWS(
 		    ComposeTemplateParts(*con.context, metas, edges, {1}, 1, string("SELECT 1; DROP TABLE products")));
+		REQUIRE_THROWS(ComposeTemplateParts(
+		    *con.context, metas, edges, {1}, 1,
+		    string("WITH x AS (SELECT 1 AS a) SELECT a FROM x")));
+	}
+
+	SECTION("join_on with ORDER BY / HAVING / LIMIT is rejected") {
+		DecideSqlTemplatePart bad{"bad", "Bad", "1=1 ORDER BY 1 LIMIT 1",
+		                          "FROM products SELECT product_id, category"};
+		auto meta = AnalyzeTemplatePart(*con.context, bad, rels);
+		CHECK(!meta.valid);
+	}
+}
+
+TEST_CASE("ComposeTemplateParts review regressions: col_comments, explicit_on key_pairs, COMBINE FROM+ORDER BY, chasm integer dim",
+          "[anofox_decide][decide_sql_compose]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	SetupEcommerceSchema(con);
+	REQUIRE_NO_FAIL(con.Query("COMMENT ON COLUMN orders.amount IS 'Order revenue in USD'"));
+	auto rels = IntrospectAll(con, false);
+	auto parts = MakeEcommerceParts();
+	auto metas = AnalyzeAll(con, parts, rels);
+	auto edges = BuildPartJoinGraph(metas, rels);
+
+	SECTION("col_comments stored under unqualified lowercase column name") {
+		auto plan = ComposeTemplateParts(*con.context, metas, edges, {2}, 2, std::nullopt);
+		REQUIRE(plan.col_comments.count("amount") == 1);
+		CHECK(plan.col_comments.at("amount") == "Order revenue in USD");
+	}
+
+	SECTION("explicit_on populates key_pairs and infers N:1 direction from PK") {
+		vector<DecideSqlTemplatePart> vparts = {
+		    {"p_a", "Catalog", "", "FROM products SELECT product_id, category, unit_price"},
+		    {"p_b", "Bridge", "p_b.product_id = p_a.product_id", "FROM orders SELECT order_id, product_id, amount"},
+		};
+		auto vmetas = AnalyzeAll(con, vparts, rels);
+		auto vedges = BuildPartJoinGraph(vmetas, {});
+		REQUIRE(vedges.size() == 1);
+		CHECK(vedges[0].source == "explicit_on");
+		CHECK(!vedges[0].key_pairs.empty());
+		CHECK(vedges[0].from_part == "p_b");
+		CHECK(vedges[0].to_part == "p_a");
+		CHECK(vedges[0].from_is_child_many);
+	}
+
+	SECTION("COMBINE with explicit FROM and ?dim[*] in SELECT + ORDER BY preserves AST rewrite") {
+		const string combine_sql =
+		    "SELECT ?dim[*] AS breakdown, ?agg[AVG, COUNT](?metric[*]) AS v "
+		    "FROM part_shipments JOIN part_orders ON part_shipments.order_id = part_orders.order_id "
+		    "JOIN part_products ON part_orders.product_id = part_products.product_id "
+		    "GROUP BY ALL ORDER BY ?dim[*] ASC";
+		auto plan = ComposeTemplateParts(*con.context, metas, edges, {1, 3}, 3, combine_sql);
+		CHECK(plan.composed_template_sql.find("?dim[*]") == string::npos);
+		CHECK(plan.composed_template_sql.find("?metric[*]") == string::npos);
+		CHECK(plan.composed_template_sql.find("__anofox_slot_wildcard") == string::npos);
+	}
+
+	SECTION("Chasm-trap rejects pre-aggregation when sibling has categorical integer column") {
+		REQUIRE_NO_FAIL(con.Query(R"(
+			CREATE TABLE ticket_cats (
+				ticket_id INTEGER PRIMARY KEY,
+				customer_id INTEGER REFERENCES customers(customer_id),
+				category_code INTEGER,
+				resolution_hours DOUBLE
+			);
+		)"));
+		auto rels2 = IntrospectAll(con, false);
+		vector<DecideSqlTemplatePart> cparts = {
+		    {"customers", "Customers", "", "FROM customers SELECT customer_id, company_name, country"},
+		    {"orders", "Orders", "", "FROM orders SELECT order_id, customer_id, amount"},
+		    {"ticket_cats", "Tickets", "",
+		     "FROM ticket_cats SELECT ticket_id, customer_id, category_code, resolution_hours"},
+		};
+		auto cmetas = AnalyzeAll(con, cparts, rels2);
+		auto cedges = BuildPartJoinGraph(cmetas, rels2);
+		auto plan = ComposeTemplateParts(*con.context, cmetas, cedges, {1, 2}, 1, std::nullopt);
+		CHECK(plan.chasm_trap);
 	}
 }

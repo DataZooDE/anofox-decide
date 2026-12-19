@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -11,6 +12,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -481,9 +483,8 @@ bool StripOptionalFiltersFromExpr(unique_ptr<ParsedExpression> &expr) {
 	if (GetExprClass(*expr) == ExpressionClass::CONJUNCTION) {
 		auto &conj = expr->Cast<ConjunctionExpression>();
 		const ExpressionType conj_type = GetExprType(*expr);
-		auto children = GetConjChildrenMut(conj);
 		vector<unique_ptr<ParsedExpression>> kept;
-		for (auto &ch : children) {
+		for (auto &ch : GetConjChildrenMut(conj)) {
 			unique_ptr<ParsedExpression> copy_ch = ch->Copy();
 			StripOptionalFiltersFromExpr(copy_ch);
 			if (copy_ch) {
@@ -1099,16 +1100,17 @@ string BuildBridgePartCteSql(ClientContext &context, const DecideSqlPartMeta &me
 			if (sn.select_list.empty()) {
 				sn.select_list.push_back(make_uniq<StarExpression>());
 			}
-			string sql_str = parsed.statement->ToString();
-			// Ensure SELECT DISTINCT on bridge CTE so bridge rows cannot multiply
-			auto pos = sql_str.find("SELECT ");
-			if (pos != string::npos) {
-				string after = sql_str.substr(pos + 7);
-				if (!StringUtil::StartsWith(StringUtil::Upper(after), "DISTINCT ")) {
-					sql_str = sql_str.substr(0, pos) + "SELECT DISTINCT " + after;
+			bool has_distinct = false;
+			for (const auto &mod : sn.modifiers) {
+				if (mod && mod->type == ResultModifierType::DISTINCT_MODIFIER) {
+					has_distinct = true;
+					break;
 				}
 			}
-			return sql_str;
+			if (!has_distinct) {
+				sn.modifiers.insert(sn.modifiers.begin(), make_uniq<DistinctModifier>());
+			}
+			return parsed.statement->ToString();
 		}
 	} catch (...) {
 	}
@@ -1155,7 +1157,7 @@ DecideSqlPartMeta AnalyzeTemplatePart(ClientContext &context, const DecideSqlTem
 			return meta;
 		}
 		try {
-			auto on_stmts = duckdb_compat::ParseStatements(context, "SELECT 1 WHERE " + part.join_on);
+			auto on_stmts = duckdb_compat::ParseStatements(context, "SELECT 1 WHERE (" + part.join_on + ")");
 			if (on_stmts.size() != 1 || on_stmts[0]->type != StatementType::SELECT_STATEMENT) {
 				meta.valid = false;
 				meta.error_message = "Join ON clause for part '" + part.name + "' is not a valid expression";
@@ -1168,9 +1170,10 @@ DecideSqlPartMeta AnalyzeTemplatePart(ClientContext &context, const DecideSqlTem
 				return meta;
 			}
 			auto &sn = sel.node->Cast<SelectNode>();
-			if (!sn.where_clause || ContainsSubqueryExpr(*sn.where_clause)) {
+			if (!sn.where_clause || ContainsSubqueryExpr(*sn.where_clause) || !sn.modifiers.empty() || sn.having ||
+			    sn.qualify || !sn.groups.grouping_sets.empty()) {
 				meta.valid = false;
-				meta.error_message = "Join ON clause for part '" + part.name + "' cannot contain subqueries";
+				meta.error_message = "Join ON clause for part '" + part.name + "' must be a pure boolean expression";
 				return meta;
 			}
 		} catch (std::exception &ex) {
@@ -1431,7 +1434,37 @@ vector<DecideSqlPartEdge> BuildPartJoinGraph(const vector<DecideSqlPartMeta> &pa
 			edge.source = "explicit_on";
 			edge.from_is_child_many = false;
 
-			// Enrich N:1 direction if catalog FKs confirm it
+			// Extract equality key pairs from explicit ON expression
+			std::function<void(const ParsedExpression &)> extract_eq_keys = [&](const ParsedExpression &e) {
+				if (GetExprClass(e) == ExpressionClass::COMPARISON &&
+				    (GetExprType(e) == ExpressionType::COMPARE_EQUAL ||
+				     GetExprType(e) == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+					vector<const ColumnRefExpression *> cr_pair;
+					ParsedExpressionIterator::EnumerateChildren(e, [&](const ParsedExpression &child) {
+						if (GetExprClass(child) == ExpressionClass::COLUMN_REF) {
+							cr_pair.push_back(&child.Cast<ColumnRefExpression>());
+						}
+					});
+					if (cr_pair.size() == 2) {
+						const auto lns = GetColumnNameStrings(*cr_pair[0]);
+						const auto rns = GetColumnNameStrings(*cr_pair[1]);
+						if (lns.size() >= 2 && rns.size() >= 2) {
+							if (StringUtil::CIEquals(lns[0], parts_meta[p_a].cte_name) &&
+							    StringUtil::CIEquals(rns[0], parts_meta[p_b].cte_name)) {
+								edge.key_pairs.emplace_back(lns.back(), rns.back());
+							} else if (StringUtil::CIEquals(lns[0], parts_meta[p_b].cte_name) &&
+							           StringUtil::CIEquals(rns[0], parts_meta[p_a].cte_name)) {
+								edge.key_pairs.emplace_back(rns.back(), lns.back());
+							}
+						}
+					}
+				}
+				ParsedExpressionIterator::EnumerateChildren(
+				    e, [&](const ParsedExpression &child) { extract_eq_keys(child); });
+			};
+			extract_eq_keys(*sn.where_clause);
+
+			// Enrich N:1 direction if catalog FKs confirm it, or infer from PK on one side
 			const auto *rel_a = parts_meta[p_a].primary_relation_qualified.empty()
 			                        ? nullptr
 			                        : FindCatalogRelation(catalog_relations, parts_meta[p_a].primary_relation_qualified);
@@ -1451,10 +1484,34 @@ vector<DecideSqlPartEdge> BuildPartJoinGraph(const vector<DecideSqlPartMeta> &pa
 						if (StringUtil::CIEquals(fk.from_relation, rel_b->qualified_sql) &&
 						    StringUtil::CIEquals(fk.to_relation, rel_a->qualified_sql)) {
 							std::swap(edge.from_part, edge.to_part);
+							for (auto &kp : edge.key_pairs) {
+								std::swap(kp.first, kp.second);
+							}
 							edge.from_is_child_many = true;
 							break;
 						}
 					}
+				}
+			}
+			if (!edge.from_is_child_many && !edge.key_pairs.empty()) {
+				auto is_col_pk = [](const DecideSqlPartMeta &pm, const string &cname) {
+					for (const auto &c : pm.columns) {
+						if (StringUtil::CIEquals(c.name, cname) && c.is_pk) {
+							return true;
+						}
+					}
+					return false;
+				};
+				bool a_pk = is_col_pk(parts_meta[p_a], edge.key_pairs[0].first);
+				bool b_pk = is_col_pk(parts_meta[p_b], edge.key_pairs[0].second);
+				if (b_pk && !a_pk) {
+					edge.from_is_child_many = true;
+				} else if (a_pk && !b_pk) {
+					std::swap(edge.from_part, edge.to_part);
+					for (auto &kp : edge.key_pairs) {
+						std::swap(kp.first, kp.second);
+					}
+					edge.from_is_child_many = true;
 				}
 			}
 			edges.push_back(std::move(edge));
@@ -1758,7 +1815,8 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 						}
 						if (col.category == "numeric" && !IsCategoricalNumericCol(parts_meta[v], col)) {
 							has_numeric_measure = true;
-						} else if (col.category == "string" || col.category == "temporal" || col.category == "boolean") {
+						} else if (col.category == "string" || col.category == "temporal" || col.category == "boolean" ||
+						           IsCategoricalNumericCol(parts_meta[v], col)) {
 							has_non_key_dim = true;
 						}
 					}
@@ -1835,13 +1893,13 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 		}
 
 		if (selected_set.count(idx)) {
-			// Record comments and samples for selected parts only
+			// Record comments and samples for selected parts only (unqualified lowercase key for HumanizeColumnOption)
 			for (const auto &col : meta.columns) {
 				if (!col.comment.empty()) {
-					plan.col_comments[meta.cte_name + "." + col.name] = col.comment;
+					plan.col_comments[StringUtil::Lower(col.name)] = col.comment;
 				}
 				if (!col.sample_values.empty()) {
-					plan.col_samples[meta.cte_name + "." + col.name] = col.sample_values;
+					plan.col_samples[StringUtil::Lower(col.name)] = col.sample_values;
 				}
 			}
 
@@ -1908,12 +1966,41 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 			throw InvalidInputException("COMBINE clause must be a single SELECT statement");
 		}
 		auto &sn = parsed_combine.statement->node->Cast<SelectNode>();
+		if (!sn.cte_map.map.empty()) {
+			throw InvalidInputException("COMBINE clause cannot contain a WITH CTE");
+		}
+		bool ast_replaced = false;
 		for (auto &expr : sn.select_list) {
-			ReplaceWildcardSentinelInExpr(expr, context, outer_cols.dim_list_sql, outer_cols.metric_list_sql,
-			                              outer_cols.period_list_sql, outer_cols.all_cols_list_sql);
+			if (ReplaceWildcardSentinelInExpr(expr, context, outer_cols.dim_list_sql, outer_cols.metric_list_sql,
+			                                  outer_cols.period_list_sql, outer_cols.all_cols_list_sql)) {
+				ast_replaced = true;
+			}
+		}
+		if (sn.where_clause &&
+		    ReplaceWildcardSentinelInExpr(sn.where_clause, context, outer_cols.dim_list_sql, outer_cols.metric_list_sql,
+		                                  outer_cols.period_list_sql, outer_cols.all_cols_list_sql)) {
+			ast_replaced = true;
+		}
+		if (sn.having &&
+		    ReplaceWildcardSentinelInExpr(sn.having, context, outer_cols.dim_list_sql, outer_cols.metric_list_sql,
+		                                  outer_cols.period_list_sql, outer_cols.all_cols_list_sql)) {
+			ast_replaced = true;
+		}
+		for (auto &mod : sn.modifiers) {
+			if (mod && mod->type == ResultModifierType::ORDER_MODIFIER) {
+				auto &om = mod->Cast<OrderModifier>();
+				for (auto &ord : om.orders) {
+					if (ord.expression &&
+					    ReplaceWildcardSentinelInExpr(ord.expression, context, outer_cols.dim_list_sql,
+					                                  outer_cols.metric_list_sql, outer_cols.period_list_sql,
+					                                  outer_cols.all_cols_list_sql)) {
+						ast_replaced = true;
+					}
+				}
+			}
 		}
 		if (!sn.from_table || sn.from_table->type == TableReferenceType::EMPTY_FROM) {
-			if (expanded_combine.find(SENTINEL_SLOT_WILDCARD) != string::npos) {
+			if (ast_replaced || expanded_combine.find(SENTINEL_SLOT_WILDCARD) != string::npos) {
 				auto from_stmts = duckdb_compat::ParseStatements(context, "SELECT 1 " + from_join_sql);
 				if (from_stmts.size() == 1 && from_stmts[0]->type == StatementType::SELECT_STATEMENT) {
 					auto &fsel = from_stmts[0]->Cast<SelectStatement>();
@@ -1926,7 +2013,7 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 				outer_sql = InsertFromClauseIntoCombineSql(expanded_combine, from_join_sql);
 			}
 		} else {
-			outer_sql = expanded_combine;
+			outer_sql = ast_replaced ? parsed_combine.statement->ToString() : expanded_combine;
 		}
 	} else {
 		outer_sql = BuildAutoOuterSelect(outer_cols, from_join_sql);

@@ -499,4 +499,34 @@ TEST_CASE("DECIDE CHOOSE, PARTS, COMBINE inline syntax and contextual keyword sa
 		REQUIRE_NO_FAIL(con.Query("INSERT INTO choose VALUES (1, 'p1', 42)"));
 		CHECK(GetScalarInt32(con.Query("SELECT combine FROM choose WHERE parts = 'p1'")) == 42);
 	}
+
+	SECTION("End-to-end DECIDE SQL CHOOSE and PARTS COMBINE execution under decide dialect") {
+		REQUIRE_NO_FAIL(con.Query("CREATE TEMP TABLE p_items (item_id INT PRIMARY KEY, category VARCHAR, price DOUBLE)"));
+		REQUIRE_NO_FAIL(con.Query("INSERT INTO p_items VALUES (1, 'Books', 20.0)"));
+
+		auto q_choose = con.Query(
+		    "SELECT status, bind_ok FROM ("
+		    "  DECIDE SQL 'Average price' WITH (model = 'stub', verify = false) "
+		    "  CHOOSE (items 'Catalog': (FROM p_items SELECT ?dim[category] AS b, ?agg[AVG, MAX](price) AS v GROUP BY ALL))"
+		    ")");
+		REQUIRE_FALSE(q_choose->HasError());
+		auto c_chunk = q_choose->Fetch();
+		REQUIRE(c_chunk);
+		REQUIRE(c_chunk->size() == 1);
+		CHECK(c_chunk->GetValue(0, 0).ToString() == "ok");
+		CHECK(BooleanValue::Get(c_chunk->GetValue(1, 0)));
+
+		auto q_parts = con.Query(
+		    "SELECT status, bind_ok FROM ("
+		    "  DECIDE SQL 'Average price' WITH (model = 'stub', part_threshold = 0.45, verify = false) "
+		    "  PARTS (items 'Catalog': (FROM p_items SELECT item_id, category, price)) "
+		    "  COMBINE (SELECT ?dim[*] AS b, ?agg[AVG, COUNT](?metric[*]) AS v GROUP BY ALL)"
+		    ")");
+		REQUIRE_FALSE(q_parts->HasError());
+		auto p_chunk = q_parts->Fetch();
+		REQUIRE(p_chunk);
+		REQUIRE(p_chunk->size() == 1);
+		CHECK(p_chunk->GetValue(0, 0).ToString() == "ok");
+		CHECK(BooleanValue::Get(p_chunk->GetValue(1, 0)));
+	}
 }

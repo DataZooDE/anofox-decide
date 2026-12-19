@@ -1060,4 +1060,94 @@ TEST_CASE("decide_sql CHOOSE and PARTS validation and mock HTTP execution", "[an
 		REQUIRE(res.has_clarification);
 		REQUIRE(res.clarification.find("CROSS JOIN") != std::string::npos);
 	}
+
+	// 2e. Strict whitelist check: unrecognized model choice in CHOOSE or PARTS returns needs_clarification
+	{
+		DecideSqlLoopback bad_srv([](const std::string &body) -> std::string {
+			auto *doc = duckdb_yyjson::yyjson_read(body.c_str(), body.size(), 0);
+			auto *root = duckdb_yyjson::yyjson_doc_get_root(doc);
+			auto *qs = duckdb_yyjson::yyjson_obj_get(root, "questions");
+
+			auto *resp_doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+			auto *resp_root = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+			duckdb_yyjson::yyjson_mut_doc_set_root(resp_doc, resp_root);
+			auto *ans_obj = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+
+			duckdb_yyjson::yyjson_obj_iter qiter;
+			duckdb_yyjson::yyjson_obj_iter_init(qs, &qiter);
+			duckdb_yyjson::yyjson_val *qk = nullptr;
+			while ((qk = duckdb_yyjson::yyjson_obj_iter_next(&qiter)) != nullptr) {
+				auto *q = duckdb_yyjson::yyjson_obj_iter_get_val(qk);
+				const char *qid_c = duckdb_yyjson::yyjson_get_str(qk);
+				const char *kind_c = duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_obj_get(q, "type"));
+				std::string kind = kind_c ? kind_c : "";
+				auto *ao = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+				if (kind == "noul") {
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "type", "noul");
+					duckdb_yyjson::yyjson_mut_obj_add_real(resp_doc, ao, "noul", 0.90);
+				} else {
+					auto *opts = duckdb_yyjson::yyjson_obj_get(q, "criteria");
+					auto *dist = duckdb_yyjson::yyjson_mut_obj(resp_doc);
+					std::vector<std::string> all_opts;
+					if (duckdb_yyjson::yyjson_is_arr(opts)) {
+						size_t idx = 0, max = 0;
+						duckdb_yyjson::yyjson_val *ok = nullptr;
+						yyjson_arr_foreach(opts, idx, max, ok) {
+							const char *s = duckdb_yyjson::yyjson_get_str(ok);
+							if (s) {
+								all_opts.emplace_back(s);
+							}
+						}
+					} else if (duckdb_yyjson::yyjson_is_obj(opts)) {
+						duckdb_yyjson::yyjson_obj_iter oiter;
+						duckdb_yyjson::yyjson_obj_iter_init(opts, &oiter);
+						duckdb_yyjson::yyjson_val *ok = nullptr;
+						while ((ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) != nullptr) {
+							const char *s = duckdb_yyjson::yyjson_get_str(ok);
+							if (s) {
+								all_opts.emplace_back(s);
+							}
+						}
+					}
+					for (size_t k = 0; k < all_opts.size(); k++) {
+						duckdb_yyjson::yyjson_mut_obj_add(
+						    dist, duckdb_yyjson::yyjson_mut_strcpy(resp_doc, all_opts[k].c_str()),
+						    duckdb_yyjson::yyjson_mut_real(resp_doc, k == 0 ? 0.9 : 0.1));
+					}
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "type", "choice");
+					duckdb_yyjson::yyjson_mut_obj_add_strcpy(resp_doc, ao, "choice", "HALLUCINATED_OPTION");
+					duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, ao, "probabilities", dist);
+				}
+				duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, ans_obj, qid_c ? qid_c : "", ao);
+			}
+			duckdb_yyjson::yyjson_mut_obj_add_val(resp_doc, resp_root, "answers", ans_obj);
+			char *raw = duckdb_yyjson::yyjson_mut_write(resp_doc, 0, nullptr);
+			std::string out = raw ? raw : "{}";
+			if (raw) {
+				free(raw);
+			}
+			duckdb_yyjson::yyjson_mut_doc_free(resp_doc);
+			duckdb_yyjson::yyjson_doc_free(doc);
+			return out;
+		});
+		fx.RegisterMockRemote("mock_bad_choice", bad_srv);
+
+		DecideSqlOptions opts_c;
+		opts_c.prompt = "q";
+		opts_c.model = "mock_bad_choice";
+		opts_c.templates = {
+		    {"a", "A", "FROM products SELECT count(*) AS c"},
+		    {"b", "B", "FROM shipments SELECT count(*) AS c"},
+		};
+		REQUIRE_THROWS(ExecuteDecideSql(*fx.con.context, opts_c));
+
+		DecideSqlOptions opts_p;
+		opts_p.prompt = "q";
+		opts_p.model = "mock_bad_choice";
+		opts_p.parts = {
+		    {"products", "P", "", "FROM products SELECT product_id, category"},
+		    {"orders", "O", "", "FROM orders SELECT order_id, product_id, amount"},
+		};
+		REQUIRE_THROWS(ExecuteDecideSql(*fx.con.context, opts_p));
+	}
 }

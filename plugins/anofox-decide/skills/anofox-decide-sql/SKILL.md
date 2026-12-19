@@ -39,10 +39,7 @@ analytical questions into bounded decision-model calls over DuckDB's live catalo
 4. **Offline SQL generation uses `local_only := true`.** Download a local model once (e.g.
    `CALL decide_download('laya-multilingual')`) and pass `local_only := true` so no prompt or schema
    metadata ever leaves the machine.
-5. **Opt in to categorical value probing with `sample_values := true`.** By default (`false`), no table
-   data is read during compilation—only catalog metadata (`Catalog::GetAllSchemas`, `COMMENT ON`, 2-table
-   foreign keys). Set `sample_values := true` (with `sample_limit := 25`) when string filter columns need
-   example values to pick the right literal.
+5. **Categorical value probing (`sample_values`) defaults to `true` in `decide_sql`/`decide_query` (`false` in `decide_sql_template`).** It runs a bounded 4096-row prefix scan (`sample_limit := 25`) on the selected table and its FK neighbors so string filter columns see example values. Pass `sample_values := false` (or `local_only := true`) when using a remote provider if you want to keep cell values strictly local.
 6. **Anchor relative dates with `reference_date`.** Phrases like `'last quarter'` or `'last 30 days'`
    resolve against `current_date` unless you pass `reference_date := DATE '2025-05-01'`.
 

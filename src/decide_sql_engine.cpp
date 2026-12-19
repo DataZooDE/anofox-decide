@@ -2510,12 +2510,22 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						final_cand_indices = round_indices;
 						final_max_prior = round_max_prior;
 					}
-					idx_t picked = round_indices[0];
+					idx_t picked = DConstants::INVALID_INDEX;
 					for (idx_t k = 0; k < disp_opts.size(); k++) {
 						if (StringUtil::CIEquals(disp_opts[k], ans.choice)) {
 							picked = round_indices[k];
 							break;
 						}
+					}
+					if (picked == DConstants::INVALID_INDEX) {
+						result.status = "needs_clarification";
+						result.has_sql = false;
+						result.has_clarification = true;
+						result.confidence = ans.probability;
+						result.clarification = "Model returned an unrecognized template choice '" + ans.choice +
+						                       "'. Please clarify your request or pass template := ...";
+						result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+						return result;
 					}
 					next_round.push_back(picked);
 				}
@@ -2643,12 +2653,26 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			FuseChoiceDistributionWithPrior(primary_ans, primary_opts, primary_priors, 0.8);
 		}
 
-		idx_t primary_idx = 0;
+		idx_t primary_idx = DConstants::INVALID_INDEX;
 		for (idx_t i = 0; i < primary_opts.size(); i++) {
 			if (StringUtil::CIEquals(primary_opts[i], primary_ans.choice)) {
 				primary_idx = i;
 				break;
 			}
+		}
+		if (primary_idx == DConstants::INVALID_INDEX) {
+			stage1_audit.has_parts = true;
+			for (idx_t i = 0; i < parts_meta.size(); i++) {
+				stage1_audit.part_entries.push_back({parts_meta[i].name, bin_probs[i], "pruned"});
+			}
+			result.status = "needs_clarification";
+			result.has_sql = false;
+			result.has_clarification = true;
+			result.confidence = max_bin_p;
+			result.clarification = "Model returned an unrecognized primary part choice '" + primary_ans.choice +
+			                       "'. Please clarify your request.";
+			result.decisions_json = BuildDecisionsJson(result, literals, part_qs, part_answers, &stage1_audit);
+			return result;
 		}
 
 		vector<idx_t> selected_indices;
