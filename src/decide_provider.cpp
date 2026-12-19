@@ -45,6 +45,7 @@ void DecideRegistry::EnsureBuiltin() {
 		stub.id = "stub";
 		stub.provider = "stub";
 		stub.mode = "test";
+		stub.revision = next_revision++;
 		models["stub"] = stub;
 	}
 }
@@ -378,13 +379,16 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 		// first scoring.
 		DecideValidateLocalFiles(context, entry, fn, tokenizer_hint, !profile.empty());
 	}
+	entry.revision = next_revision++;
 	models[id] = entry;
 }
 
 void DecideRegistry::RegisterCatalogModel(const DecideModelEntry &entry) {
 	lock_guard<mutex> guard(lock);
 	if (models.find(entry.id) == models.end()) {
-		models[entry.id] = entry;
+		DecideModelEntry copy = entry;
+		copy.revision = next_revision++;
+		models[entry.id] = std::move(copy);
 	}
 }
 
@@ -452,7 +456,7 @@ static string DescribeRegisteredModels(const vector<DecideModelEntry> &entries) 
 }
 
 DecideModelEntry DecideResolveModel(ClientContext &context, const string &function, const string &model,
-                                    bool from_setting) {
+                                    bool from_setting, bool local_only) {
 	auto registry = DecideRegistry::Get(context);
 	auto entries = registry->List();
 	vector<string> ids;
@@ -483,6 +487,9 @@ DecideModelEntry DecideResolveModel(ClientContext &context, const string &functi
 	}
 	DecideModelEntry entry;
 	if (registry->TryLookup(model, entry)) {
+		if (local_only) {
+			RequireLocalOnlyModel(entry, function.c_str());
+		}
 		return entry;
 	}
 	// A catalog model (decide_download): registered on the fly once its files are in the cache.
@@ -497,6 +504,9 @@ DecideModelEntry DecideResolveModel(ClientContext &context, const string &functi
 		DecideValidateLocalFiles(context, catalog_model, function, "", true);
 		registry->RegisterCatalogModel(catalog_model);
 		registry->TryLookup(model, entry);
+		if (local_only) {
+			RequireLocalOnlyModel(entry, function.c_str());
+		}
 		return entry;
 	}
 	const string close = DecideDidYouMean(model, ids);
@@ -528,6 +538,18 @@ void RequireKnownProvider(const DecideModelEntry &entry) {
 		                            "(SELECT * FROM decide_models() to list models)",
 		                            entry.id, entry.provider);
 	}
+}
+
+void RequireLocalOnlyModel(const DecideModelEntry &entry, const char *function) {
+	if (entry.mode == "remote" || DecideFindRemoteProfile(entry.provider) != nullptr) {
+		throw InvalidInputException(DecideMsg(
+		    function,
+		    "model '" + entry.id + "' uses remote provider '" + entry.provider +
+		        "', which is forbidden because local_only := true",
+		    "pass a local model (SELECT model FROM decide_models() WHERE mode = 'local'), or omit "
+		    "local_only := true to allow remote inference"));
+	}
+	RequireKnownProvider(entry);
 }
 
 static DecideRemoteTarget TargetOf(const DecideModelEntry &entry) {
@@ -640,8 +662,12 @@ DecideModelStatus DecideDescribeModel(ClientContext &context, const DecideModelE
 }
 
 static vector<DecideAnswer> DecideEvaluateRaw(ClientContext &context, const DecideModelEntry &entry, const string &state,
-                                              const vector<DecideQuestion> &questions, const char *function) {
+                                              const vector<DecideQuestion> &questions, const char *function,
+                                              bool local_only) {
 	RequireKnownProvider(entry);
+	if (local_only) {
+		RequireLocalOnlyModel(entry, function);
+	}
 	if (DecideFindRemoteProfile(entry.provider)) {
 		return DecideRemoteEvaluate(context, state, questions, TargetOf(entry), function);
 	}
@@ -691,8 +717,8 @@ static void ApplyCalibration(const DecideModelEntry &entry, vector<DecideAnswer>
 
 // Provider answers, then the model's own calibration.
 vector<DecideAnswer> DecideEvaluate(ClientContext &context, const DecideModelEntry &entry, const string &state,
-                                    const vector<DecideQuestion> &questions, const char *function) {
-	auto answers = DecideEvaluateRaw(context, entry, state, questions, function);
+                                    const vector<DecideQuestion> &questions, const char *function, bool local_only) {
+	auto answers = DecideEvaluateRaw(context, entry, state, questions, function, local_only);
 	ApplyCalibration(entry, answers);
 	return answers;
 }
@@ -738,6 +764,10 @@ void RegisterDecideProvider(ExtensionLoader &loader) {
 // cannot occur in ids but could in text; collisions would need the same separators in the same places.
 static string BatchRequestKey(const DecideBatchRequest &request) {
 	string key = request.entry.id;
+	key += '\x1f';
+	key += std::to_string(request.entry.revision);
+	key += '\x1f';
+	key += request.local_only ? '1' : '0';
 	key += '\x1f';
 	key += request.state;
 	for (auto &q : request.questions) {
@@ -798,10 +828,14 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 		const auto &request = requests[firsts[k]];
 		try {
 			RequireKnownProvider(request.entry);
+			if (request.local_only) {
+				RequireLocalOnlyModel(request.entry, function);
+			}
+			const string group_key = request.entry.id + '\x1f' + std::to_string(request.entry.revision);
 			if (DecideFindRemoteProfile(request.entry.provider)) {
-				auto found = configs.find(request.entry.id);
+				auto found = configs.find(group_key);
 				if (found == configs.end()) {
-					found = configs.emplace(request.entry.id,
+					found = configs.emplace(group_key,
 					                        DecideRemotePrepare(context, TargetOf(request.entry), function))
 					            .first;
 				}
@@ -812,14 +846,15 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 				jobs.push_back(std::move(job));
 				job_unique.push_back(k);
 			} else if (batch_tokens > 0 && request.entry.provider == "local") {
-				auto group = local_groups.find(request.entry.id);
+				auto group = local_groups.find(group_key);
 				if (group == local_groups.end()) {
-					group = local_groups.emplace(request.entry.id, vector<idx_t> {}).first;
-					local_order.push_back(request.entry.id);
+					group = local_groups.emplace(group_key, vector<idx_t> {}).first;
+					local_order.push_back(group_key);
 				}
 				group->second.push_back(k);
 			} else {
-				answers[k] = DecideEvaluate(context, request.entry, request.state, request.questions, function);
+				answers[k] = DecideEvaluate(context, request.entry, request.state, request.questions, function,
+				                            request.local_only);
 			}
 		} catch (...) {
 			errors[k] = std::current_exception();

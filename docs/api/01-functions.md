@@ -26,14 +26,16 @@ at query time, per row if you like.
 
 | Function | Returns | Purpose |
 |---|---|---|
-| `decide_probability(state, question[, model])` | `DOUBLE` | P(`question` holds for `state`) |
-| `decide_decision(state, question, threshold[, model])` | `BOOLEAN` | `true` when that probability reaches an explicit `threshold` (0 to 1); never guessed |
-| `decide_choice(state, question, options[, model])` | `VARCHAR` | the best of a list of options |
-| `decide_choice_distribution(state, question, options[, model])` | `MAP(VARCHAR, DOUBLE)` | the probability of every option (sums to 1), so you can threshold or abstain in SQL ([Abstaining](../guides/03-evaluate-and-calibrate.md#abstaining-on-choice-questions)) |
-| `decide_score(state, question, levels[, model])` | `DOUBLE` | the expected 0-based level on an ordered rubric |
-| `decide_many(state, questions[, model])` | `VARCHAR` (JSON) | several questions about one text in one request |
-| `decide_table(state, questions[, model])` | table | the same, one row per question |
-| `decide_answers(state, questions[, model])` | `LIST(STRUCT(...))` | the rows of `decide_table` as a value: `unnest(decide_answers(...), recursive := true)` gives its columns for every row of a table, scored concurrently |
+| `decide_probability(state, question[, model][, local_only])` | `DOUBLE` | P(`question` holds for `state`) |
+| `decide_decision(state, question, threshold[, model][, local_only])` | `BOOLEAN` | `true` when that probability reaches an explicit `threshold` (0 to 1); never guessed |
+| `decide_choice(state, question, options[, model][, local_only])` | `VARCHAR` | the best of a list of options |
+| `decide_choice_distribution(state, question, options[, model][, local_only])` | `MAP(VARCHAR, DOUBLE)` | the probability of every option (sums to 1), so you can threshold or abstain in SQL ([Abstaining](../guides/03-evaluate-and-calibrate.md#abstaining-on-choice-questions)) |
+| `decide_score(state, question, levels[, model][, local_only])` | `DOUBLE` | the expected 0-based level on an ordered rubric |
+| `decide_many(state, questions[, model][, local_only])` | `VARCHAR` (JSON) | several questions about one text in one request |
+| `decide_table(state, questions[, model][, local_only])` | table | the same, one row per question |
+| `decide_answers(state, questions[, model][, local_only])` | `LIST(STRUCT(...))` | the rows of `decide_table` as a value: `unnest(decide_answers(...), recursive := true)` gives its columns for every row of a table, scored concurrently |
+
+Every scoring function accepts an optional `local_only := true` argument (default `false`). When set, the extension atomically checks that the exact resolved registry entry is non-remote (`local` or `stub`) before any provider setup or network activity, even if `anofox_decide_allow_remote = true`. Every scoring query also pins the resolved model entry (provider, configuration and monotonic registration revision) on first resolution so concurrent `decide_unregister_model` / `decide_register_model` calls on another connection cannot silently mix revisions between batches or redirect an in-flight query to a remote provider. Prepared statements re-resolve fresh on each `EXECUTE`.
 
 ### Evaluation and calibration
 

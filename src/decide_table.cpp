@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <unordered_map>
 
 namespace duckdb {
 namespace anofox {
@@ -535,12 +537,32 @@ struct DecideTableData : public TableFunctionData {
 	// Per-row (lateral) path: inputs arrive per outer row instead.
 	bool per_row = false;
 	bool has_model_arg = false;
+	bool has_local_only_arg = false;
+	idx_t local_only_col = 0;
+	bool local_only = false;
 };
 
 struct DecideTableGlobalState : public GlobalTableFunctionState {
 	vector<DecideAnswer> answers;
 	string model;
 	idx_t offset = 0;
+	// Per-query model pins shared across all threads of a LATERAL decide_table scan.
+	std::mutex pin_lock;
+	std::unordered_map<string, DecideModelEntry> pinned_models;
+
+	DecideModelEntry ResolvePinned(ClientContext &context, const string &model_id, bool from_setting, bool local_only) {
+		std::lock_guard<std::mutex> guard(pin_lock);
+		auto it = pinned_models.find(model_id);
+		if (it != pinned_models.end()) {
+			if (local_only) {
+				RequireLocalOnlyModel(it->second, "decide_table");
+			}
+			return it->second;
+		}
+		auto entry = DecideResolveModel(context, "decide_table", model_id, from_setting, local_only);
+		pinned_models.emplace(model_id, entry);
+		return entry;
+	}
 };
 
 struct DecideTableLocalState : public LocalTableFunctionState {
@@ -582,7 +604,8 @@ void DecideTableColumns(vector<LogicalType> &return_types, duckdb_compat::BindNa
 string TableBindModel(ClientContext &context, TableFunctionBindInput &input, bool &from_setting) {
 	auto named_model = duckdb_compat::FindNamedParameter(input.named_parameters, "model");
 	const bool has_named = named_model && !named_model->IsNull();
-	const bool has_positional = input.inputs.size() > 2 && !input.inputs[2].IsNull();
+	const bool has_positional =
+	    input.inputs.size() > 2 && input.inputs[2].type().id() == LogicalTypeId::VARCHAR && !input.inputs[2].IsNull();
 	if (has_named && has_positional) {
 		throw BinderException(DecideMsg("decide_table", "the model was given twice (as the 3rd argument and as "
 		                                                "model :=)",
@@ -604,21 +627,61 @@ unique_ptr<FunctionData> DecideTableBind(ClientContext &context, TableFunctionBi
 	PostHogTelemetry::Instance().RecordFunctionCall("decide_table");
 	DecideTableColumns(return_types, names);
 	auto data = make_uniq<DecideTableData>();
+	if (auto named_local_only = duckdb_compat::FindNamedParameter(input.named_parameters, "local_only")) {
+		if (named_local_only->IsNull()) {
+			throw InvalidInputException(DecideMsg(
+			    "decide_table", "local_only cannot be NULL",
+			    "pass local_only := true to require a local model, or local_only := false (the default) to allow any "
+			    "registered model"));
+		}
+		data->local_only = BooleanValue::Get(*named_local_only);
+	}
 	if (input.inputs.empty()) {
 		// Per-row path: the binder wrapped the arguments in a subquery
 		// (in_out_function); values arrive per outer row at execution.
 		data->per_row = true;
-		if (input.input_table_types.size() != 2 && input.input_table_types.size() != 3) {
-			throw BinderException("decide_table takes 2 or 3 arguments "
-			                      "(state, questions_json[, model])");
+		const auto n = input.input_table_types.size();
+		if (n < 2 || n > 4) {
+			throw BinderException("decide_table takes 2 to 4 arguments "
+			                      "(state, questions_json[, model][, local_only])");
 		}
-		if (input.input_table_types.size() == 3 &&
-		    input.input_table_types[2].id() != LogicalTypeId::VARCHAR) {
-			throw BinderException("decide_table: the model argument must be VARCHAR "
-			                      "(e.g. decide_table(t.s, t.q, t.m) or model := 'stub')");
+		if (n == 3) {
+			if (input.input_table_types[2].id() == LogicalTypeId::VARCHAR) {
+				data->has_model_arg = true;
+			} else if (input.input_table_types[2].id() == LogicalTypeId::BOOLEAN) {
+				data->has_local_only_arg = true;
+				data->local_only_col = 2;
+			} else {
+				throw BinderException("decide_table: the 3rd argument must be VARCHAR (model) or BOOLEAN (local_only)");
+			}
+		} else if (n == 4) {
+			if (input.input_table_types[2].id() != LogicalTypeId::VARCHAR ||
+			    input.input_table_types[3].id() != LogicalTypeId::BOOLEAN) {
+				throw BinderException("decide_table: expected (state, questions_json, model VARCHAR, local_only BOOLEAN)");
+			}
+			data->has_model_arg = true;
+			data->has_local_only_arg = true;
+			data->local_only_col = 3;
 		}
-		data->has_model_arg = input.input_table_types.size() > 2;
 		return std::move(data);
+	}
+	// Positional local_only on the constant path (3rd arg when BOOLEAN, or 4th arg).
+	if (input.inputs.size() == 3 && input.inputs[2].type().id() == LogicalTypeId::BOOLEAN) {
+		if (input.inputs[2].IsNull()) {
+			throw InvalidInputException(DecideMsg(
+			    "decide_table", "local_only cannot be NULL",
+			    "pass local_only := true to require a local model, or local_only := false (the default) to allow any "
+			    "registered model"));
+		}
+		data->local_only = BooleanValue::Get(input.inputs[2]);
+	} else if (input.inputs.size() == 4) {
+		if (input.inputs[3].IsNull()) {
+			throw InvalidInputException(DecideMsg(
+			    "decide_table", "local_only cannot be NULL",
+			    "pass local_only := true to require a local model, or local_only := false (the default) to allow any "
+			    "registered model"));
+		}
+		data->local_only = BooleanValue::Get(input.inputs[3]);
 	}
 	auto state_v = input.inputs[0];
 	auto questions_v = input.inputs[1];
@@ -640,9 +703,9 @@ unique_ptr<GlobalTableFunctionState> DecideTableInitGlobal(ClientContext &contex
 	if (bind.empty || bind.per_row) {
 		return std::move(gstate);
 	}
-	auto entry = DecideResolveModel(context, "decide_table", bind.model, bind.model_from_setting);
+	auto entry = DecideResolveModel(context, "decide_table", bind.model, bind.model_from_setting, bind.local_only);
 	gstate->model = entry.id;
-	gstate->answers = DecideEvaluate(context, entry, bind.state, bind.questions, "decide_table");
+	gstate->answers = DecideEvaluate(context, entry, bind.state, bind.questions, "decide_table", bind.local_only);
 	return std::move(gstate);
 }
 
@@ -680,6 +743,7 @@ void DecideTableScan(ClientContext &context, TableFunctionInput &data, DataChunk
 OperatorResultType DecideTableInOut(ExecutionContext &context, TableFunctionInput &data, DataChunk &input,
                                     DataChunk &output) {
 	auto &bind = data.bind_data->Cast<DecideTableData>();
+	auto &gstate = data.global_state->Cast<DecideTableGlobalState>();
 	auto &lstate = data.local_state->Cast<DecideTableLocalState>();
 	auto &client = context.client;
 	idx_t max_questions = DecideMaxQuestions(client);
@@ -714,12 +778,24 @@ OperatorResultType DecideTableInOut(ExecutionContext &context, TableFunctionInpu
 					from_setting = false;
 				}
 			}
-			if (!lstate.have_entry || model != lstate.last_model) {
-				lstate.last_entry = DecideResolveModel(client, "decide_table", model, from_setting);
+			bool row_local_only = bind.local_only;
+			if (bind.has_local_only_arg) {
+				auto lo_v = input.GetValue(bind.local_only_col, lstate.input_row);
+				if (lo_v.IsNull()) {
+					throw InvalidInputException(DecideMsg(
+					    "decide_table", "local_only cannot be NULL",
+					    "pass local_only := true to require a local model, or local_only := false (the default) to "
+					    "allow any registered model"));
+				}
+				row_local_only = BooleanValue::Get(lo_v);
+			}
+			if (!lstate.have_entry || model != lstate.last_model || row_local_only) {
+				lstate.last_entry = gstate.ResolvePinned(client, model, from_setting, row_local_only);
 				lstate.last_model = model;
 				lstate.have_entry = true;
 			}
-			lstate.answers = DecideEvaluate(client, lstate.last_entry, state_v.ToString(), questions, "decide_table");
+			lstate.answers =
+			    DecideEvaluate(client, lstate.last_entry, state_v.ToString(), questions, "decide_table", row_local_only);
 			lstate.model_id = lstate.last_entry.id;
 			lstate.answer_idx = 0;
 			lstate.row_open = true;
@@ -837,19 +913,20 @@ void RegisterDecideTableFunctions(ExtensionLoader &loader) {
 		               "models", {{{}, {}, "SELECT * FROM decide_models();"}}));
 	}
 	{
+		const auto B = LogicalType::BOOLEAN;
 		TableFunctionSet set("anofox_decide_table");
-		TableFunction table_2({V, V}, DECIDE_GUARD(DecideTableScan),
-		                      DECIDE_GUARD(DecideTableBind), DecideTableInitGlobal,
-		                      DecideTableInitLocal);
-		table_2.in_out_function = DECIDE_GUARD(DecideTableInOut);
-		duckdb_compat::AddNamedParameter(table_2, "model", V);
-		set.AddFunction(table_2);
-		TableFunction table_3({V, V, V}, DECIDE_GUARD(DecideTableScan),
-		                      DECIDE_GUARD(DecideTableBind), DecideTableInitGlobal,
-		                      DecideTableInitLocal);
-		table_3.in_out_function = DECIDE_GUARD(DecideTableInOut);
-		duckdb_compat::AddNamedParameter(table_3, "model", V);
-		set.AddFunction(table_3);
+		auto add_table_overload = [&](vector<LogicalType> types) {
+			TableFunction tf(std::move(types), DECIDE_GUARD(DecideTableScan), DECIDE_GUARD(DecideTableBind),
+			                 DecideTableInitGlobal, DecideTableInitLocal);
+			tf.in_out_function = DECIDE_GUARD(DecideTableInOut);
+			duckdb_compat::AddNamedParameter(tf, "model", V);
+			duckdb_compat::AddNamedParameter(tf, "local_only", B);
+			set.AddFunction(std::move(tf));
+		};
+		add_table_overload({V, V});
+		add_table_overload({V, V, V});
+		add_table_overload({V, V, B});
+		add_table_overload({V, V, V, B});
 		RegisterTableFunctionSetWithAlias(
 		    loader, std::move(set), "decide_table",
 		    DecideDocs("Score several questions against one state and return one row per answer (question id, "
@@ -857,12 +934,17 @@ void RegisterDecideTableFunctions(ExtensionLoader &loader) {
 		               "{id, kind: 'binary'|'choice'|'score', instruction[, options | levels]} objects. With constant "
 		               "arguments it is one request for all questions; in LATERAL over a table of states it scores "
 		               "every row, one request per row and one row at a time (for many rows use the scalar functions, "
-		               "which run concurrently). Name the model with `model :=` or the third argument.",
+		               "which run concurrently). Name the model with `model :=` or the third argument; pass "
+		               "`local_only := true` to atomically enforce non-remote inference.",
 		               "evaluate",
 		               {{{"state", "questions"}, {V, V},
 		                 "SELECT * FROM decide_table('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'stub');"},
 		                {{"state", "questions", "model"}, {V, V, V},
-		                 "SELECT * FROM tickets, LATERAL (SELECT * FROM decide_table(tickets.body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest')) dt;"}}));
+		                 "SELECT * FROM tickets, LATERAL (SELECT * FROM decide_table(tickets.body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'jev-latest')) dt;"},
+		                {{"state", "questions", "local_only"}, {V, V, B},
+		                 "SELECT * FROM decide_table('The bill is wrong.', '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', local_only := true);"},
+		                {{"state", "questions", "model", "local_only"}, {V, V, V, B},
+		                 "SELECT * FROM tickets, LATERAL (SELECT * FROM decide_table(tickets.body, '[{\"id\":\"refund\",\"kind\":\"binary\",\"instruction\":\"A refund is requested.\"}]', model := 'stub', local_only := true)) dt;"}}));
 	}
 }
 

@@ -1,0 +1,121 @@
+# name: test/sql/decide_local_only.test
+# description: Atomic local_only := true policy across scalar and table scoring functions (issue #74).
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true
+
+query I
+SELECT decide_register_model('hosted-m', 'typesafe')
+----
+1
+
+query I
+SELECT decide_register_model('tiny-local', 'local', 'test/fixtures/julia1_tiny.onnx', 'test/fixtures/tiny_tokenizer.json')
+----
+1
+
+# --- local_only := true accepts stub and local models ------------------------------------
+
+query R
+SELECT decide_probability('Customer asks for refund.', 'A refund is requested.', model := 'stub', local_only := true)
+----
+0.5
+
+query T
+SELECT decide_choice('Invoice charged twice.', 'Primary issue?', ['billing', 'defect'], model := 'stub', local_only := true)
+----
+billing
+
+query I
+SELECT (map_extract(decide_choice_distribution('Invoice charged twice.', 'Primary issue?', ['billing', 'defect'], model := 'stub', local_only := true), 'billing')[1] = 1.0)::INTEGER
+----
+1
+
+query R
+SELECT decide_score('Payouts failed.', 'Urgency?', ['low', 'high'], model := 'stub', local_only := true)
+----
+0.5
+
+query I
+SELECT decide_decision('Refund requested.', 'A refund is requested.', 0.5, model := 'stub', local_only := true)::INTEGER
+----
+1
+
+query I
+SELECT (decide_many('Refund.', '[{"id":"q","kind":"binary","instruction":"y"}]', model := 'stub', local_only := true) LIKE '%"probability":0.5%')::INTEGER
+----
+1
+
+query I
+SELECT len(decide_answers('Refund.', '[{"id":"q","kind":"binary","instruction":"y"}]', model := 'stub', local_only := true))
+----
+1
+
+query I
+SELECT count(*) FROM decide_table('Refund.', '[{"id":"q","kind":"binary","instruction":"y"}]', model := 'stub', local_only := true)
+----
+1
+
+# Real local model works with local_only := true
+query I
+SELECT (decide_probability('Customer asks for refund.', 'A refund is requested.', model := 'tiny-local', local_only := true) BETWEEN 0.0 AND 1.0)::INTEGER
+----
+1
+
+# Session default model with local_only := true (without model :=)
+statement ok
+SET anofox_decide_model = 'stub'
+
+query R
+SELECT decide_probability('a', 'b', local_only := true)
+----
+0.5
+
+# --- local_only := true rejects remote models (even with allow_remote = true) ------------
+
+statement error
+SELECT decide_probability('a', 'b', model := 'hosted-m', local_only := true)
+----
+<REGEX>:.*decide_probability: model 'hosted-m' uses remote provider 'typesafe'.*local_only := true.*
+
+statement error
+SELECT decide_choice_distribution('a', 'b', ['x', 'y'], model := 'hosted-m', local_only := true)
+----
+<REGEX>:.*decide_choice_distribution: model 'hosted-m' uses remote provider 'typesafe'.*local_only := true.*
+
+statement error
+SELECT * FROM decide_table('a', '[{"id":"q","kind":"binary","instruction":"y"}]', model := 'hosted-m', local_only := true)
+----
+<REGEX>:.*decide_table: model 'hosted-m' uses remote provider 'typesafe'.*local_only := true.*
+
+statement ok
+SET anofox_decide_model = 'hosted-m'
+
+statement error
+SELECT decide_choice_distribution('a', 'b', ['x', 'y'], local_only := true)
+----
+<REGEX>:.*decide_choice_distribution: model 'hosted-m' uses remote provider 'typesafe'.*local_only := true.*
+
+# --- NULL local_only raises an actionable error on non-NULL rows -------------------------
+
+statement error
+SELECT decide_probability('a', 'b', model := 'stub', local_only := NULL)
+----
+<REGEX>:.*decide_probability: local_only cannot be NULL.*
+
+statement error
+SELECT * FROM decide_table('a', '[{"id":"q","kind":"binary","instruction":"y"}]', model := 'stub', local_only := NULL)
+----
+<REGEX>:.*decide_table: local_only cannot be NULL.*
+
+# Lazy NULL contract: NULL state still returns NULL.
+query I
+SELECT decide_probability(NULL, 'b', model := 'hosted-m', local_only := true) IS NULL
+----
+true
