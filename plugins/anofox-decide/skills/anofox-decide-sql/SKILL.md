@@ -101,10 +101,10 @@ SELECT decide_sql_template();
 -- Inspect & bind-verify without executing (uses stub here; pass a real model for real answers):
 SELECT sql, status, confidence, clarification, bind_ok
 FROM decide_sql(
-    'Count tickets by team',
+    'Count tickets by body',
     template       := $$
         FROM tickets t
-        SELECT t.team, ?agg[COUNT, SUM](t.id) AS total
+        SELECT t.body, ?agg[COUNT, SUM](t.id) AS total
         GROUP BY ALL
     $$,
     model          := 'stub',

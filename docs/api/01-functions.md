@@ -38,7 +38,7 @@ at query time, per row if you like.
 
 Every scoring function accepts an optional `local_only := true` argument (default `false`). When set, the extension atomically checks that the exact resolved registry entry is non-remote (`local` or `stub`) before any provider setup or network activity, even if `anofox_decide_allow_remote = true`. Every scoring query also pins the resolved model entry (provider, configuration and monotonic registration revision) on first resolution so concurrent `decide_unregister_model` / `decide_register_model` calls on another connection cannot silently mix revisions between batches or redirect an in-flight query to a remote provider. Prepared statements re-resolve fresh on each `EXECUTE`.
 
-### Natural language to SQL
+### Natural-language SQL functions
 
 | Function | Returns | Purpose |
 |---|---|---|
@@ -121,7 +121,7 @@ ORDER BY spend ?dir[DESC, ASC]                                 -- Sort direction
 LIMIT? ?top_n:NUMBER;                                          -- Optional LIMIT clause
 ```
 
-`WITH (...)` accepts the same options as `decide_sql` (such as `model`, `local_only`, `catalog`, `schema`, `tables`, `min_confidence`, `sample_values`, `sample_limit`, `reference_date`, `verify`).
+`WITH (...)` accepts the same options as `decide_sql` except `template` (such as `model`, `local_only`, `catalog`, `schema`, `tables`, `min_confidence`, `sample_values`, `sample_limit`, `reference_date`, `verify`).
 
 #### Inline PEG template holes and optional clauses
 
@@ -218,7 +218,9 @@ FROM decide_query(
 `decide_sql_template([catalog, schema, tables, sample_values, sample_limit])` (alias `anofox_decide_sql_template`) introspects DuckDB's live catalog (`Catalog::GetAllSchemas`, `COMMENT ON TABLE / COLUMN`, and 2-table `ForeignKeyConstraint` joins) and returns an editable `FROM ... JOIN? ... SELECT ... WHERE? ... AND? ... LIMIT? ...` PEG template string.
 
 ```sql
-SELECT decide_sql_template(catalog := NULL, schema := NULL, tables := ['orders', 'customers'], sample_values := false);
+SELECT decide_sql_template();
+SELECT decide_sql_template(catalog := NULL, schema := NULL, tables := ['orders', 'customers'],
+                           sample_values := false, sample_limit := 25);
 ```
 
 ## Several questions at once
