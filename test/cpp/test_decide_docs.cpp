@@ -5,6 +5,7 @@
 // (plugins/anofox-decide), whose offline SQL blocks also run, and whose versions follow the extension's.
 #include "catch.hpp"
 #include "anofox_decide_extension.hpp"
+#include "decide_peg_dialect.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
@@ -204,12 +205,19 @@ TEST_CASE("every documented function example binds", "[anofox_decide][docs]") {
 
 TEST_CASE("the example files run (offline ones) or parse (the rest)", "[anofox_decide][docs]") {
 	const char *files[] = {"01_quickstart", "02_support_triage", "03_scoring_many_rows", "04_compare_models",
-	                       "05_local_model"};
+	                       "05_local_model", "06_natural_language_sql"};
 	for (auto name : files) {
 		const std::string path = std::string("examples/") + name + ".sql";
 		const auto sql = ReadFile(path);
 		const bool offline = sql.find("-- offline: yes") != std::string::npos;
+		const bool uses_peg_dialect = sql.find("SET current_dialect = 'decide'") != std::string::npos;
+		if (uses_peg_dialect && !anofox::HasDecidePegDialectSupport()) {
+			continue; // DuckDB 2.0+ PEG dialect example; skipped on DuckDB 1.5.x
+		}
 		Docs docs;
+		if (uses_peg_dialect) {
+			docs.Run("SET current_dialect = 'decide';");
+		}
 		auto statements = docs.con.ExtractStatements(sql);
 		INFO("file: " << path);
 		REQUIRE(statements.size() >= 3);
@@ -278,11 +286,43 @@ TEST_CASE("every SQL block of the documentation parses", "[anofox_decide][docs]"
 	}
 }
 
+// Strip fenced code blocks (``` ... ```) and inline backtick code spans so syntax like
+// `?agg[SUM, AVG](expr)` inside code is not mistaken for a markdown link `[text](target)`.
+static std::string StripMarkdownCode(const std::string &text) {
+	std::string out;
+	out.reserve(text.size());
+	std::stringstream in(text);
+	std::string line;
+	bool in_fence = false;
+	while (std::getline(in, line)) {
+		const auto first = line.find_first_not_of(' ');
+		if (first != std::string::npos && line.compare(first, 3, "```") == 0) {
+			in_fence = !in_fence;
+			out += '\n';
+			continue;
+		}
+		if (in_fence) {
+			out += '\n';
+			continue;
+		}
+		bool in_inline = false;
+		for (char c : line) {
+			if (c == '`') {
+				in_inline = !in_inline;
+			} else if (!in_inline) {
+				out += c;
+			}
+		}
+		out += '\n';
+	}
+	return out;
+}
+
 TEST_CASE("every relative link and anchor of the documentation resolves", "[anofox_decide][docs]") {
 	Docs docs;
 	std::regex link(R"re(\]\(([^)\s]+)\)|href="([^"]+)")re");
 	for (auto &page : DocPages(docs.con)) {
-		const auto text = ReadFile(page);
+		const auto text = StripMarkdownCode(ReadFile(page));
 		for (std::sregex_iterator it(text.begin(), text.end(), link), end; it != end; ++it) {
 			const auto target = (*it)[1].matched ? (*it)[1].str() : (*it)[2].str();
 			if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0 || target.rfind("mailto:", 0) == 0) {
@@ -414,7 +454,8 @@ TEST_CASE("the Claude Code plugin is consistent", "[anofox_decide][docs]") {
 		}
 		// An installed plugin is copied out of the repository: links must be absolute (or in-page anchors).
 		std::regex link(R"re(\]\(([^)\s]+)\))re");
-		for (std::sregex_iterator it(text.begin(), text.end(), link), end; it != end; ++it) {
+		const auto prose = StripMarkdownCode(text);
+		for (std::sregex_iterator it(prose.begin(), prose.end(), link), end; it != end; ++it) {
 			const auto target = (*it)[1].str();
 			INFO("relative link " << target << ": use https://github.com/DataZooDE/anofox-decide/blob/main/<path>");
 			REQUIRE((target.rfind("https://", 0) == 0 || target.rfind("#", 0) == 0));

@@ -133,6 +133,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	anofox::RegisterDecideDevices(loader);
 	anofox::RegisterDecideAccelerate(loader);
 	anofox::RegisterDecideGpuPrecompile(loader);
+	anofox::RegisterDecidePegDialect(loader);
+	anofox::RegisterDecideSql(loader);
 	anofox::RegisterDecideContract(loader);
 	anofox::ApplyDecideContractTags(loader, preexisting);
 	anofox::RegisterDecideLocalDiagnostics(loader);

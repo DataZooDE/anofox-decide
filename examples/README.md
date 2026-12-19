@@ -1,6 +1,6 @@
 # Examples
 
-Runnable SQL for `anofox_decide`. Run one from the repository root (the data paths are relative to it):
+Runnable SQL for `anofox_decide` using real decision models (local in-process `laya-multilingual` by default — no API key required after the one-time download). Run any example from the repository root (the data paths are relative to it):
 
 ```bash
 duckdb -unsigned < examples/01_quickstart.sql
@@ -9,18 +9,16 @@ duckdb -unsigned < examples/01_quickstart.sql
 (`-unsigned` loads the extension from a local build; with the extension installed from the
 community repository, plain `duckdb` works.)
 
-| File | What it shows | Runs offline |
+| File | What it shows | Model |
 |---|---|---|
-| [`01_quickstart.sql`](01_quickstart.sql) | The whole SQL surface (binary, choice, score, decision, table, many) on the built-in test model | yes |
-| [`02_support_triage.sql`](02_support_triage.sql) | Refund, routing and frustration for tickets, then accuracy / Brier / calibration against labels | yes (stub) |
-| [`03_scoring_many_rows.sql`](03_scoring_many_rows.sql) | Scoring a table: concurrency, retries, timeouts, and which SQL shape is fast | yes (stub) |
-| [`04_compare_models.sql`](04_compare_models.sql) | Several hosted models on the same labelled tickets, side by side | no (keys) |
-| [`05_local_model.sql`](05_local_model.sql) | A local ONNX decision model, fully offline after setup | no (your graph) |
+| [`01_quickstart.sql`](01_quickstart.sql) | The whole SQL surface (binary, choice, score, decision, table, many) | local `laya-multilingual` |
+| [`02_support_triage.sql`](02_support_triage.sql) | Refund, routing and frustration for tickets, then accuracy / Brier / ECE against labels | local `laya-multilingual` |
+| [`03_scoring_many_rows.sql`](03_scoring_many_rows.sql) | Scoring a table: concurrency, retries, timeouts, and which SQL shape is fast | local `laya-multilingual` |
+| [`04_compare_models.sql`](04_compare_models.sql) | Several hosted models on the same labelled tickets, side by side | hosted (keys) |
+| [`05_local_model.sql`](05_local_model.sql) | Downloading and running local in-process models (`laya-*` / `julia-*` via built-in ggml) | local `laya-multilingual` |
+| [`06_natural_language_sql.sql`](06_natural_language_sql.sql) | DuckDB 2.0 `DECIDE` PEG dialect (`SET current_dialect = 'decide'`, `DECIDE`, `DECIDE SQL`, inline `?` holes, CTEs, `ATTACH`ed catalogs; pre-2.0 hint at bottom) | local `laya-multilingual` |
 
-The offline examples start on the built-in `stub` model, which returns constants: they check that your
-SQL is right, not that an answer is. Swap in a real model with the lines marked `REAL MODEL` at the top of
-each file. `test/cpp/test_decide_docs.cpp` runs the offline examples on every build and parses the others,
-so they cannot drift from the extension.
+Every example parses cleanly under `test/cpp/test_decide_docs.cpp` on every build so none can drift from the extension. Swap in any hosted provider (OpenRouter, Liquid AI, TypeSafe, Cloudflare, Google, OpenAI) using the commented lines at the top of each file.
 
 `data/support_tickets.csv` is a small hand-written set of eight labelled tickets (refund yes/no, owning
 team). For a real comparison use a few hundred of your own; the 200-ticket evaluation in

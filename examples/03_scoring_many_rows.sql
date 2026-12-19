@@ -1,11 +1,17 @@
 -- examples/03_scoring_many_rows.sql
--- Scoring a whole table with a hosted model: how many requests run at once, and what the shapes cost.
--- Written against the stub so the file runs offline; the settings are what matter.
+-- Scoring a whole table: concurrency, retries, timeouts, and which SQL shape is fast.
+-- Runs locally on 'laya-multilingual' (swap in a hosted model below to tune remote concurrency).
+--
+-- Optional hosted alternative:
+--   SET anofox_decide_allow_remote = true;
+--   SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
+--   SET anofox_decide_model = 'perplexity/pplx-decider-v1.3:free';
 -- Run from the repository root (the data path is relative to it).
--- offline: yes (with the stub)
+-- offline: no (the first CALL decide_download fetches ~0.7 GB once into ~/.cache/anofox-decide)
 
 LOAD anofox_decide;
-SET anofox_decide_model = 'stub';
+CALL decide_download('laya-multilingual');
+SET anofox_decide_model = 'laya-multilingual';
 
 CREATE OR REPLACE TABLE tickets AS SELECT * FROM read_csv('examples/data/support_tickets.csv');
 

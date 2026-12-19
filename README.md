@@ -10,7 +10,7 @@
   <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0%20%7C%201.5.6-brightgreen.svg" alt="DuckDB 2.0 | 1.5.6"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.19-0b5d5e.svg" alt="Release v2026.12.19"></a>
-  <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_4_skills-8A2BE2.svg" alt="Claude Code plugin · 4 skills"></a>
+  <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_5_skills-8A2BE2.svg" alt="Claude Code plugin · 5 skills"></a>
 </p>
 
 Ask a yes/no question, pick one of the options *you* define, or rate a text on an ordered scale — as a
@@ -19,7 +19,7 @@ probabilities**, not just labels, so you choose the threshold and measure how go
 training, no prompt engineering, no glue code: the questions and the answer sets are written in the query.
 
 > **Built for AI pair programming.** `anofox-decide` ships an installable [Claude Code plugin](#claude-code-skills) —
-> four skills with CI-verified knowledge of every function, provider, setting, and error. Describe the decision in
+> five skills with CI-verified knowledge of every function, provider, setting, and error. Describe the decision in
 > plain English, and Claude writes correct `decide_*` SQL.
 >
 > Install with `/plugin marketplace add DataZooDE/anofox-decide` → `/plugin install anofox-decide@anofox-decide`.
@@ -57,6 +57,11 @@ FROM tickets;
 - **Curves**: `decide_roc_curve_by`, `decide_calibration_curve_by`, and `decide_metrics_by` plot directly with [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) (`anofox_plot`)
 - **Calibration**: fit per-model Platt scaling with `decide_fit_calibration` and attach it at registration
 
+### Natural language to SQL (`DECIDE` & `decide_query`)
+- **Zero free-form SQL hallucination**: Ramp-style decomposed decision-model slots (`?agg[...]`, `?dim[...]`, `JOIN?`, `WHERE?`, `?d:DATE`, `?n:NUMBER`) specialize a DuckDB AST and bind-verify it against the live catalog before execution
+- **DuckDB 2.0 PEG dialect**: `SET current_dialect = 'decide';` enables `DECIDE '...'`, `DECIDE SQL '...'`, and inline `?` template holes natively in DuckDB's Packrat PEG grammar
+- **Works everywhere**: `decide_query`, `decide_sql`, and `decide_sql_template` run identically on DuckDB 1.5.6 and 2.0.1 across native tables and attached SQLite, Postgres, MySQL, Iceberg, or DuckLake catalogs
+
 ### Safe by default
 - **Zero hidden calls**: no weights shipped and nothing called until you register or download a model
 - **Explicit remote opt-in**: remote providers stay blocked until `SET anofox_decide_allow_remote = true`; keys live in DuckDB secrets (`CREATE SECRET (TYPE anofox_decide, ...)`) and are scoped per service/host
@@ -67,6 +72,7 @@ FROM tickets;
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Natural Language to SQL](#natural-language-to-sql)
 - [Model Benchmark Snapshot](#model-benchmark-snapshot)
 - [Models & Providers](#models--providers)
 - [Multi-Language Support](#multi-language-support)
@@ -148,6 +154,54 @@ Scalar functions score rows concurrently. To evaluate several questions per text
 For a full walk-through with metrics and calibration, see [Getting Started](docs/guides/01-getting-started.md)
 and runnable scripts in [`examples/`](examples/README.md).
 
+## Natural Language to SQL
+
+**`DECIDE` Dialect & `decide_query` — decomposed decision-model SQL generation with zero free-form SQL hallucination.** Instead of asking an LLM to invent arbitrary SQL strings, `anofox_decide` decomposes every query into bounded table, join, aggregate, filter, and literal decisions over DuckDB's live catalog — working seamlessly across native tables, views, and attached **SQLite**, **Postgres**, **MySQL**, **Iceberg**, or **DuckLake** catalogs.
+
+On **DuckDB 2.0**, activate the native Packrat PEG dialect:
+
+```text
+SET current_dialect = 'decide';
+
+-- Zero-template drop-in query (executes read-only):
+DECIDE 'Top 5 departments by total card spend from March to May 2025';
+
+-- Inspect compiled SQL, calibrated confidence, and decision trace without executing:
+DECIDE SQL 'Top 5 departments by total card spend from March to May 2025';
+
+-- Or constrain the AST with inline PEG decision holes:
+DECIDE 'Average card spend by vendor per quarter for Engineering over 500'
+FROM card_spend s
+JOIN? vendors v USING (vendor_id)
+JOIN? departments d USING (department_id)
+SELECT
+    date_trunc(?grain['day', 'week', 'month', 'quarter'], s.spend_date) AS period,
+    ?dim[v.name, d.name, s.category, NONE] AS breakdown,
+    ?agg[SUM, AVG, MAX, COUNT](s.amount) AS spend
+WHERE? d.name = ?dept(SELECT DISTINCT name FROM departments)
+  AND? s.spend_date BETWEEN ?from:DATE AND ?to:DATE
+  AND? s.amount >= ?min_amt:NUMBER
+GROUP BY ALL
+ORDER BY spend ?dir[DESC, ASC]
+LIMIT? ?top_n:NUMBER;
+```
+
+On **both DuckDB 1.5.6 and 2.0.1**, use `decide_query`, `decide_sql`, and `decide_sql_template`:
+
+```sql
+-- Execute read-only via bind_replace (zero-template or templated):
+SELECT * FROM decide_query('Top 5 departments by total card spend', local_only := true);
+
+-- Inspect compiled SQL, status, confidence, clarification, and bind verification:
+SELECT sql, status, confidence, clarification, bind_ok
+FROM decide_sql('Total card spend by department from March to May 2025 over 500');
+
+-- Scaffold an editable PEG template directly from DuckDB's live catalog:
+SELECT decide_sql_template();
+```
+
+Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthrough [`examples/06_natural_language_sql.sql`](examples/06_natural_language_sql.sql).
+
 ## Model Benchmark Snapshot
 
 200 labelled customer-support tickets (Bitext, seed `20260930`; two questions per ticket: refund yes/no at 0.5 and 4-way team routing). Full methodology, confidence intervals, and all models in [docs/EVALUATION.md](docs/EVALUATION.md).
@@ -214,7 +268,7 @@ df = con.execute("""
 
 | Topic | Description |
 |---|---|
-| [Functions](docs/api/01-functions.md) | Every function, question kinds, `local_only := true`, `decide_table` columns, NULLs, concurrency |
+| [Functions](docs/api/01-functions.md) | Every function, `DECIDE` PEG dialect & `decide_query` / `decide_sql`, question kinds, `local_only := true`, `decide_table` columns, NULLs, concurrency |
 | [Providers](docs/api/02-providers.md) | Registering models, per-model options, each hosted provider, API keys & secrets, local servers |
 | [Local models](docs/api/03-local-models.md) | Laya & Julia in-process, your own exported ONNX model, long text, batching |
 | [GPU acceleration](docs/api/04-gpu.md) | CUDA, ROCm, and Apple MLX plugins (`anofox-ggml-adapter`), devices, verification |
@@ -236,8 +290,8 @@ df = con.execute("""
 ## Claude Code Skills
 
 **Your AI assistant writes better decision SQL when it knows the exact API.** `anofox-decide` ships a
-[Claude Code](https://claude.com/claude-code) plugin with four skills covering every function, question format,
-provider option, `local_only` policy, setting, and error message.
+[Claude Code](https://claude.com/claude-code) plugin with five skills covering every function, the `DECIDE`
+PEG dialect, question format, provider option, `local_only` policy, setting, and error message.
 
 Install in any Claude Code session:
 
@@ -249,6 +303,7 @@ Install in any Claude Code session:
 | Skill | Covers |
 |---|---|
 | `anofox-decide-questions` | binary, choice, and score questions; `decide_probability`, `decide_choice`, `decide_choice_distribution`, `decide_score`, `decide_table`, `decide_answers`; `local_only := true`, NULLs, refusals, concurrency |
+| `anofox-decide-sql` | natural-language-to-SQL: DuckDB 2.0 `DECIDE` PEG dialect, `decide_query`, `decide_sql`, `decide_sql_template`, `local_only := true`, `sample_values := true`, `needs_clarification` |
 | `anofox-decide-models` | every provider (OpenRouter, Liquid, TypeSafe, Cloudflare, Google, OpenAI, Microsoft, strands, systemone), options MAP, remote opt-in, secrets, settings, errors & fixes |
 | `anofox-decide-local` | Laya & Julia (1 / 1.5 / 2) in-process, `decide_download`, `local_only := true`, custom ONNX exports, long text, batching, CUDA/ROCm/MLX GPU plugins |
 | `anofox-decide-evaluate` | metrics, ROC & calibration curves (`anofox_plot`), comparing models, Platt scaling, thresholds, abstaining |
