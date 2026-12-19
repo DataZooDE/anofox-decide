@@ -10,9 +10,10 @@ description: >
   with anofox_decide_batch_tokens, anofox_decide_cache_dir, and GPU acceleration through verified
   CUDA / ROCm / Apple MLX plugins (anofox-ggml-adapter's): decide_devices, decide_backends,
   decide_accelerate, decide_download_runtime, anofox_decide_device, anofox_decide_ep_path (old name
-  anofox_decide_plugin_dir, deprecated) and anofox_decide_gpu_precision. Use when the user wants no
-  API key, no data leaving the machine, an offline or air-gapped setup, a Julia-1 / Laya model, a
-  GPU, or hits "not downloaded", "tokens but the local model reads at most" or GPU plugin errors.
+  anofox_decide_plugin_dir, deprecated) and anofox_decide_gpu_precision, plus local_only := true for
+  atomic non-remote enforcement. Use when the user wants no API key, no data leaving the machine, an
+  offline or air-gapped setup, a Julia / Laya model, a GPU, or hits "not downloaded", "tokens but the
+  local model reads at most", "local_only", or GPU plugin errors.
 version: 2026.12.19
 user-invocable: false
 ---
@@ -48,6 +49,9 @@ hosted models (see `anofox-decide-questions`).
    by hand without a `.sha256` file beside it is trusted as-is.
 7. **No GPU needs a compile step.** The plugins build a shape's graph on first use. `decide_gpu_precompile`
    is deprecated: still accepted on ROCm, where it compiles nothing (it only loads the model onto the GPU), and refused on CUDA and MLX.
+8. **Guarantee no network egress with `local_only := true`.** Pass `local_only := true` on any `decide_*` call
+   to atomically reject remote/hosted models even if `anofox_decide_allow_remote = true` or another connection
+   re-registers the model id mid-query. Every query pins its resolved model revision across chunks.
 
 ## The catalog
 
@@ -62,7 +66,8 @@ hosted models (see `anofox-decide-questions`).
 ```sql
 -- needs: network (downloads about 0.7 GB from Hugging Face, once)
 CALL decide_download('laya-multilingual');
-SELECT decide_probability('I want my money back.', 'A refund is requested.', model := 'laya-multilingual');
+SELECT decide_probability('I want my money back.', 'A refund is requested.',
+                          model := 'laya-multilingual', local_only := true);
 SET anofox_decide_model = 'laya-multilingual';      -- or make it the default
 ```
 

@@ -10,9 +10,9 @@ Four skills that teach [Claude Code](https://claude.com/claude-code) the SQL API
 
 | Skill | Covers |
 |---|---|
-| [`anofox-decide-questions`](skills/anofox-decide-questions/SKILL.md) | binary, choice and score questions; one or several per text; NULLs, refusals, scoring many rows |
-| [`anofox-decide-models`](skills/anofox-decide-models/SKILL.md) | providers, registering models, the remote opt-in, API keys and secrets, settings, errors |
-| [`anofox-decide-local`](skills/anofox-decide-local/SKILL.md) | Julia-1 and Laya in-process, downloads, your own ONNX export, long text, batching, GPU |
+| [`anofox-decide-questions`](skills/anofox-decide-questions/SKILL.md) | binary, choice and score questions; one or several per text; `local_only := true`, NULLs, refusals, scoring many rows |
+| [`anofox-decide-models`](skills/anofox-decide-models/SKILL.md) | providers (OpenRouter, Liquid, TypeSafe, Cloudflare, Google, OpenAI, Microsoft, strands, systemone), options MAP, remote opt-in, secrets, settings, errors |
+| [`anofox-decide-local`](skills/anofox-decide-local/SKILL.md) | Laya & Julia (1 / 1.5 / 2) in-process, `decide_download`, `local_only := true`, custom ONNX export, long text, batching, GPU |
 | [`anofox-decide-evaluate`](skills/anofox-decide-evaluate/SKILL.md) | metrics, curves, comparing models, calibration, thresholds, abstaining |
 
 Claude loads a skill on its own when a request matches its description. The skills are not slash commands.

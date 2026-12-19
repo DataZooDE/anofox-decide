@@ -1,87 +1,92 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Anofox Logo" width="80" height="80">
+</p>
+
 <h1 align="center">Anofox Decide</h1>
 <p align="center"><strong>Natural-language decisions on your data, inside DuckDB</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-1.5.6%20%7C%202.0-green.svg" alt="DuckDB 1.5.6 | 2.0"></a>
+  <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0%20%7C%201.5.6-brightgreen.svg" alt="DuckDB 2.0 | 1.5.6"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
-  <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-AI_skills_plugin-8A2BE2.svg" alt="Claude Code AI skills plugin"></a>
+  <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.19-0b5d5e.svg" alt="Release v2026.12.19"></a>
+  <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_4_skills-8A2BE2.svg" alt="Claude Code plugin · 4 skills"></a>
 </p>
 
 Ask a yes/no question, pick one of the options *you* define, or rate a text on an ordered scale — as a
-SQL function, over any text or structured state. Purpose-built **decision models** answer with calibrated
-probabilities, not just labels, so you choose the threshold and can measure how good the answers are. No
+SQL function, over any text or structured row. Purpose-built **decision models** answer with **calibrated
+probabilities**, not just labels, so you choose the threshold and measure how good the answers are. No
 training, no prompt engineering, no glue code: the questions and the answer sets are written in the query.
 
-> **Built for AI pair programming.** anofox-decide ships an installable [Claude Code plugin](#claude-code-skills):
-> four skills that give your assistant tested knowledge of every function, provider, setting and error. Describe
-> the decision in plain English, and Claude writes correct `decide_*` SQL. Install it with
-> `/plugin marketplace add DataZooDE/anofox-decide`, then `/plugin install anofox-decide@anofox-decide`.
+> **Built for AI pair programming.** `anofox-decide` ships an installable [Claude Code plugin](#claude-code-skills) —
+> four skills with CI-verified knowledge of every function, provider, setting, and error. Describe the decision in
+> plain English, and Claude writes correct `decide_*` SQL.
+>
+> Install with `/plugin marketplace add DataZooDE/anofox-decide` → `/plugin install anofox-decide@anofox-decide`.
 
 ```sql
 SELECT id,
-       decide_probability(text, 'A refund is requested.')                            AS p_refund,
-       decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'])  AS team,
-       decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry']) AS frustration
+       round(decide_probability(text, 'A refund is requested.'), 3)                                   AS p_refund,
+       decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'])                   AS team,
+       round(decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry']), 2) AS frustration
 FROM tickets;
 ```
+
+| `id` | `p_refund` | `team` | `frustration` |
+|---:|---:|---|---:|
+| 1 | `0.992` | `billing` | `1.38` |
+| 2 | `0.008` | `defect` | `1.74` |
+| 3 | `0.981` | `billing` | `0.85` |
 
 ## Key Features
 
 ### Three kinds of question
-- **binary**: the probability that a statement holds (`decide_probability`, `decide_decision`)
-- **choice**: the best of a list of options, with the probability of each (`decide_choice`, `decide_choice_distribution`)
-- **score**: the expected level on an ordered rubric (`decide_score`)
-- **Many at once**: several questions about one text in one request (`decide_table`, `decide_answers`, `decide_many`)
+- **Binary**: the probability (0 to 1) that a statement holds (`decide_probability`, `decide_decision` with an explicit threshold)
+- **Choice**: the winning option from a runtime list, or the full probability distribution (`decide_choice`, `decide_choice_distribution`)
+- **Score**: the expected 0-based level on an ordered rubric of 2–10 levels (`decide_score`)
+- **Many at once**: evaluate several questions about one text in a single request (`decide_answers` + `unnest` for whole tables, `decide_table`, `decide_many`)
 
-### Hosted or on your machine
-- **Hosted**: TypeSafe **Jev**, Liquid AI **D1**, Cloudflare **Clef**, OpenAI **gpt-6-luna**, Google **gemini-decision-2** / **gemini-decision-1**, **Microsoft Decision**, **OpenRouter** (Perplexity Decider, Jev, D1, Clef 2, and more through one key)
-- **Local servers**: **strands-decider**, **Kev** (or any System One compatible server)
-- **In-process, fully offline**: **Julia-1**, **Julia-1.5**, **Julia-2** and **Laya** on a built-in engine (ggml), optional GPU (CUDA, ROCm, Apple MLX)
-- **One SQL surface**: swap the model without touching the query, compare models on your own data in one statement
+### Hosted, local server, or 100% offline
+- **Hosted APIs**: **OpenRouter** (Perplexity Decider v1.3 `:free`, Guardian 1, NVIDIA Nemotron 3.5, Liquid D1.3, Clef 2, Gemini Decision 2 through one key), **Liquid AI** (`d1.3`, `d1.3-ultra`, `d1.2`), **TypeSafe** (`jev-latest`), **Cloudflare** (`clef-2`, `clef`, `clef-flash`, `clef-omni`), **Google** (`gemini-decision-2`, `gemini-decision-1`), **OpenAI** (`gpt-6-luna`), and **Microsoft Foundry**
+- **Local servers**: **strands-decider** (`strands`, keyless on loopback), **Kev**, or any System One compatible server (`systemone`)
+- **In-process, fully offline**: **Laya** (`laya-multilingual`, `laya-typed-decisions`) and **Julia** (`julia-1`, `julia-1.5`, `julia-2`) on a built-in ggml engine, with optional GPU acceleration (CUDA, ROCm, Apple MLX)
+- **One SQL surface**: swap models without changing the query, or compare models side-by-side in one `SELECT`
 
-### Measure and calibrate
-- **Metrics**: accuracy, Brier score, calibration error, log loss, AUC as aggregates
-- **Curves**: ROC, calibration and metrics tables ready for [anofox-visualization](https://github.com/DataZooDE/anofox-visualization)
-- **Calibration**: per-model Platt scaling fitted in SQL
+### Measure and calibrate in SQL
+- **Metrics**: `decide_accuracy`, `decide_brier_score`, `decide_ece`, `decide_log_loss`, and `decide_auc` as native DuckDB aggregates
+- **Curves**: `decide_roc_curve_by`, `decide_calibration_curve_by`, and `decide_metrics_by` plot directly with [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) (`anofox_plot`)
+- **Calibration**: fit per-model Platt scaling with `decide_fit_calibration` and attach it at registration
 
 ### Safe by default
-- **No weights shipped, nothing called** until you register a model
-- **Explicit opt-in** before any text leaves your machine; keys as DuckDB secrets, never sent to another host
-- **Errors that say what to run**, and `decide_doctor()` for the whole setup
+- **Zero hidden calls**: no weights shipped and nothing called until you register or download a model
+- **Explicit remote opt-in**: remote providers stay blocked until `SET anofox_decide_allow_remote = true`; keys live in DuckDB secrets (`CREATE SECRET (TYPE anofox_decide, ...)`) and are scoped per service/host
+- **Atomic `local_only := true` & revision pinning**: enforce non-remote execution atomically against the resolved registry entry and pin one model revision across all batches of a query
+- **Actionable diagnostics**: every error names the fix, and `SELECT * FROM decide_doctor()` checks the full setup
 
 ## Table of Contents
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
-- [Models](#models)
+- [Model Benchmark Snapshot](#model-benchmark-snapshot)
+- [Models & Providers](#models--providers)
+- [Multi-Language Support](#multi-language-support)
 - [Documentation](#documentation)
 - [Claude Code Skills](#claude-code-skills)
 - [Status](#status)
 - [Development](#development)
 - [License](#license)
 - [Telemetry](#telemetry)
-- [Feedback](#feedback)
+- [Feedback & Citation](#feedback--citation)
 
 ## Installation
 
-```sql
-INSTALL anofox_decide FROM community;
-LOAD anofox_decide;
-```
+| You want | Run | Notes |
+|---|---|---|
+| **Standard install** (recommended) | `INSTALL anofox_decide FROM community; LOAD anofox_decide;` | Signed DuckDB community build; use `FORCE INSTALL` to upgrade |
+| **Latest release immediately** | `duckdb -unsigned` → `INSTALL httpfs; LOAD httpfs; SET custom_extension_repository = 'https://get.anofox.com'; INSTALL anofox_decide; LOAD anofox_decide;` | Unsigned DataZoo repository ([why `httpfs` first](docs/guides/01-getting-started.md#1-install-and-load)) |
+| **Build from source** | `GEN=ninja make release` | See [Development](#development) and [docs/BUILDING.md](docs/BUILDING.md) |
 
-**Latest builds:** the community build can trail a release by days. The DataZoo repository has it the
-moment it is out, but its builds are unsigned: start DuckDB with `duckdb -unsigned`, and install `httpfs`
-**first** ([why](docs/guides/01-getting-started.md#1-install-and-load)):
-
-```sql
-INSTALL httpfs; LOAD httpfs;
-SET custom_extension_repository = 'https://get.anofox.com';
-INSTALL anofox_decide;
-LOAD anofox_decide;
-```
-
-Check which build you got:
+Verify your installed version:
 
 ```sql
 SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'anofox_decide';
@@ -89,23 +94,42 @@ SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'anofox
 
 ## Quick Start
 
+Pick the path that fits your setup — the SQL query in Step 2 is identical for every path.
+
+### Step 1: Choose a model (30 seconds)
+
+**Path A — Free hosted model via OpenRouter** (`export OPENROUTER_API_KEY=...`, `$0/token`, 97% benchmark accuracy):
+
 ```sql
--- 1. What is ready, and the fix for what is not
-SELECT * FROM decide_doctor();
+LOAD anofox_decide;
+SET anofox_decide_allow_remote = true;
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
+SET anofox_decide_model = 'perplexity/pplx-decider-v1.3:free';
+```
 
--- 2. Try the SQL on the built-in stub (it returns constants, so it can never pass for a real answer)
-SELECT decide_probability('I want my money back.', 'A refund is requested.', model := 'stub');
+**Path B — 100% offline, no API key** (one-time ~0.7 GB download, runs inside DuckDB):
 
--- 3a. A hosted model: Liquid D1 (export LIQUID_API_KEY=... before starting DuckDB)
-SET anofox_decide_allow_remote = true;                 -- explicit opt-in: the text goes to the provider
-SELECT decide_register_model('d1.2', 'liquid');     -- registrations last for this process only
-SET anofox_decide_model = 'd1.2';                   -- the default for calls that name no model
+```sql
+LOAD anofox_decide;
+CALL decide_download('laya-multilingual');
+SET anofox_decide_model = 'laya-multilingual';
+-- Tip: pass local_only := true on any call to guarantee no text ever leaves the machine.
+```
 
--- 3b. Or, with no key: a model that runs inside DuckDB, offline after a 0.7 GB download
--- CALL decide_download('laya-multilingual');
--- SET anofox_decide_model = 'laya-multilingual';
+**Path C — Direct hosted provider** (e.g. Liquid AI with `export LIQUID_API_KEY=...`):
 
--- 4. Three questions over a small table, on whichever default you set
+```sql
+LOAD anofox_decide;
+SET anofox_decide_allow_remote = true;
+SELECT decide_register_model('d1.3', 'liquid');
+SET anofox_decide_model = 'd1.3';
+```
+
+> **Just want to test the SQL without a key or download?** Use `model := 'stub'` — it returns deterministic constants (`0.5` / first option / midpoint) so it can never pass for a real answer. Run `SELECT * FROM decide_doctor();` anytime to inspect keys, models, and fixes.
+
+### Step 2: Score a table
+
+```sql
 CREATE OR REPLACE TABLE tickets AS SELECT * FROM (VALUES
   (1, 'I was charged twice for my March invoice, please refund the extra 49 EUR.', true,  'billing'),
   (2, 'The app crashes every time I open the export dialog on version 3.2.',       false, 'defect'),
@@ -113,42 +137,68 @@ CREATE OR REPLACE TABLE tickets AS SELECT * FROM (VALUES
 ) t(id, text, refund, team);
 
 SELECT id,
-       round(decide_probability(text, 'A refund is requested.'), 3)                          AS p_refund,
-       decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'])          AS team,
+       round(decide_probability(text, 'A refund is requested.'), 3)                                   AS p_refund,
+       decide_choice(text, 'Which team owns this?', ['billing', 'defect', 'other'])                   AS team,
        round(decide_score(text, 'How frustrated is the writer?', ['calm', 'frustrated', 'angry']), 2) AS frustration
 FROM tickets ORDER BY id;
 ```
 
-> **Using an AI assistant?** Install the [Claude Code skills plugin](#claude-code-skills) so that it knows the full SQL API.
+Scalar functions score rows concurrently. To evaluate several questions per text in **one** request, use
+[`decide_answers`](docs/api/01-functions.md#several-questions-at-once) with `unnest(..., recursive := true)`.
+For a full walk-through with metrics and calibration, see [Getting Started](docs/guides/01-getting-started.md)
+and runnable scripts in [`examples/`](examples/README.md).
 
-The scalar functions score the rows concurrently. Several questions per text in one request, with one row
-per question: [`decide_answers`](docs/api/01-functions.md#several-questions-at-once). The full walk-through
-with real output and metrics: [Getting Started](docs/guides/01-getting-started.md); runnable files in
-[`examples/`](examples/README.md).
+## Model Benchmark Snapshot
 
-## Models
+200 labelled customer-support tickets (Bitext, seed `20260930`; two questions per ticket: refund yes/no at 0.5 and 4-way team routing). Full methodology, confidence intervals, and all models in [docs/EVALUATION.md](docs/EVALUATION.md).
+
+| Model | Provider | Runs | Refund Acc | Refund AUROC | Routing Acc | 200-ticket Time |
+|---|---|---|---:|---:|---:|---:|
+| **Perplexity Decider v1.3 (`:free`)** | `openrouter` | hosted ($0) | **97.0%** | **0.999** | 92.0% | 9 s |
+| **Perplexity Guardian 1 Decider** | `openrouter` | hosted | 96.5% | **0.999** | 87.5% | 11 s |
+| **TypeSafe Jev (`jev-1.14.0`)** | `typesafe` | hosted | 95.5% | 0.991 | 90.5% | 4 s |
+| **NVIDIA Nemotron 3.5 Decision 8B** | `openrouter` | hosted (open weights) | 95.5% | 0.991 | 85.0% | 33 s |
+| **Liquid D1.3 Ultra** | `liquid` | hosted | 94.5% | 0.990 | **92.5%** | 6 s |
+| **Google `gemini-decision-2`** | `gemini` / `openrouter` | hosted | 82.0%* | 0.961 | 91.0% | 5 s |
+| **Laya multilingual** | `local` | in-process, offline | 92.0% | 0.970 | 87.5%** | CPU / GPU |
+| **Julia-2** | `local` | in-process, offline | 84.5% | — | 90.0%** | CPU / GPU |
+
+<sub>*`gemini-decision-2` has 98% recall and 0.961 AUROC but over-predicts "yes" at 0.5 — fit Platt calibration with `decide_fit_calibration` before thresholding. **In-process routing accuracy with described options. Always compare models on your own labelled data.</sub>
+
+## Models & Providers
 
 | Model | Provider | Runs | Needs |
 |---|---|---|---|
-| TypeSafe Jev | `typesafe` | hosted API | `TYPESAFE_API_KEY` |
+| OpenRouter (Perplexity Decider & Guardian, Nemotron 3.5, Jev, D1.3, Clef 2, Gemini 2, ...) | `openrouter` | hosted aggregator (`openrouter.ai`) | `OPENROUTER_API_KEY` |
 | Liquid AI D1 (`d1.3`, `d1.3-ultra`, `d1.2`, `d1.2-ultra`) | `liquid` | hosted API | `LIQUID_API_KEY` |
+| TypeSafe Jev (`jev-latest`) | `typesafe` | hosted API | `TYPESAFE_API_KEY` |
 | Cloudflare Clef 2, Clef, Clef-flash, Clef-omni | `cloudflare` | hosted API (Workers AI) | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
-| OpenAI gpt-6-luna | `openai` | hosted API (OpenAI Decisions) | `OPENAI_API_KEY` |
-| Google gemini-decision-2, gemini-decision-1 | `gemini` | hosted API (Gemini Decisions) | `GEMINI_API_KEY` |
-| Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | the deployment's endpoint and key |
-| OpenRouter (Perplexity Decider & Guardian, Nemotron 3.5, Jev, D1, Clef 2, ...) | `openrouter` | hosted aggregator (`openrouter.ai`) | `OPENROUTER_API_KEY` |
-| strands-decider 2B | `strands` | local server | no key |
-| Kev, or any System One server | `systemone` | your server | a key: required (any value for keyless servers such as Kev; or use provider `strands`) |
-| Julia-1, Julia-1.5, Julia-2, Laya multilingual, Laya typed-decisions | `local` | in-process, offline | `decide_download` once |
-| built-in test model | `stub` | in-process | nothing |
+| Google `gemini-decision-2`, `gemini-decision-1` | `gemini` | hosted API (Gemini Decisions) | `GEMINI_API_KEY` |
+| OpenAI `gpt-6-luna` | `openai` | hosted API (OpenAI Decisions) | `OPENAI_API_KEY` |
+| Microsoft Decision | `microsoft` | your Foundry deployment (not verified live yet) | endpoint + secret with `SCOPE` |
+| strands-decider 2B | `strands` | local server (`127.0.0.1:8000`) | no key |
+| Kev, or any System One server | `systemone` | your server | endpoint + key (any value for keyless servers) |
+| Laya multilingual, Laya typed-decisions, Julia-2, Julia-1.5, Julia-1 | `local` | in-process, offline (CPU or GPU) | `CALL decide_download(...)` once |
+| built-in test model | `stub` | in-process (constants) | nothing |
 
-Which one to pick, and how they did on a 200-ticket evaluation: [Choosing a model](docs/guides/02-choosing-a-model.md).
+Guidance on picking a model: [Choosing a model](docs/guides/02-choosing-a-model.md).
 
-<a id="models-and-providers"></a>
-**Models and providers** moved to [docs/api/02-providers.md](docs/api/02-providers.md).
+## Multi-Language Support
 
-<a id="local-models"></a>
-**Local models** moved to [docs/api/03-local-models.md](docs/api/03-local-models.md).
+**Write SQL once, use everywhere.** Because `anofox_decide` is a native DuckDB extension, it runs identically from **Python**, **R**, **Julia**, **Node.js**, **Go**, **Rust**, **C++**, **Java (JDBC)**, and the DuckDB CLI.
+
+```python
+import duckdb
+
+con = duckdb.connect()
+con.execute("INSTALL anofox_decide FROM community; LOAD anofox_decide;")
+con.execute("CALL decide_download('laya-multilingual');")
+df = con.execute("""
+    SELECT id,
+           decide_probability(text, 'A refund is requested.', model := 'laya-multilingual', local_only := true) AS p_refund
+    FROM tickets
+""").df()
+```
 
 ## Documentation
 
@@ -156,42 +206,40 @@ Which one to pick, and how they did on a 200-ticket evaluation: [Choosing a mode
 
 | Guide | Description |
 |---|---|
-| [Getting Started](docs/guides/01-getting-started.md) | Install, `decide_doctor()`, a first real decision, thresholds and metrics |
-| [Choosing a model](docs/guides/02-choosing-a-model.md) | What you have and what to do; hosted vs local vs in-process; evaluation results; comparing models on your data |
-| [Evaluate and calibrate](docs/guides/03-evaluate-and-calibrate.md) | Metrics, ROC and calibration curves, plotting, Platt scaling, abstaining |
+| [Getting Started](docs/guides/01-getting-started.md) | Install, `decide_doctor()`, a first real decision, thresholds, and metrics |
+| [Choosing a model](docs/guides/02-choosing-a-model.md) | Hosted vs local server vs in-process, evaluation results, comparing models on your data |
+| [Evaluate and calibrate](docs/guides/03-evaluate-and-calibrate.md) | Metrics, ROC & calibration curves, plotting with `anofox_plot`, Platt scaling, abstaining |
 
-### API reference
+### API Reference
 
 | Topic | Description |
 |---|---|
-| [Functions](docs/api/01-functions.md) | Every function, question kinds, `decide_table` columns, NULLs, scoring many rows |
-| [Providers](docs/api/02-providers.md) | Registering models, per-model options, each hosted provider, API keys and secrets, local servers |
-| [Local models](docs/api/03-local-models.md) | Julia-1 and Laya in-process, your own exported ONNX model, long text, batching |
-| [GPU acceleration](docs/api/04-gpu.md) | CUDA, ROCm and MLX plugins (from anofox-ggml-adapter), devices, verification |
-| [Settings](docs/api/05-settings.md) | Every setting with its default |
-| [Troubleshooting](docs/api/06-troubleshooting.md) | Every error message, what it means, what to run |
+| [Functions](docs/api/01-functions.md) | Every function, question kinds, `local_only := true`, `decide_table` columns, NULLs, concurrency |
+| [Providers](docs/api/02-providers.md) | Registering models, per-model options, each hosted provider, API keys & secrets, local servers |
+| [Local models](docs/api/03-local-models.md) | Laya & Julia in-process, your own exported ONNX model, long text, batching |
+| [GPU acceleration](docs/api/04-gpu.md) | CUDA, ROCm, and Apple MLX plugins (`anofox-ggml-adapter`), devices, verification |
+| [Settings](docs/api/05-settings.md) | Every `anofox_decide_*` setting with its default |
+| [Troubleshooting](docs/api/06-troubleshooting.md) | Every error message, what it means, and what to run |
 
-### Background
+### Background & Reports
 
 | Document | What it is |
 |---|---|
-| [docs/EVALUATION.md](docs/EVALUATION.md) | Reference: the 200-ticket evaluation, method and how to reproduce it |
-| [docs/GPU_BACKENDS.md](docs/GPU_BACKENDS.md), [docs/GPU_ROCM.md](docs/GPU_ROCM.md) | Reference: GPU requirements, measurements, limits; the ROCm plugin |
-| [docs/BUILDING.md](docs/BUILDING.md) | Reference: building and testing from source |
-| [docs/CALIBRATION_PERF.md](docs/CALIBRATION_PERF.md) | Report: calibration and local performance measurements |
-| [docs/SPIKE_RESULTS.md](docs/SPIKE_RESULTS.md) | History: provider contract spikes |
-| [docs/REVIEW_FOLLOWUP.md](docs/REVIEW_FOLLOWUP.md) | History: design decisions and model investigations |
-| [CHANGELOG.md](CHANGELOG.md) | Every release |
+| [docs/EVALUATION.md](docs/EVALUATION.md) | 200-ticket benchmark results, methodology, and reproduction commands |
+| [docs/GPU_BACKENDS.md](docs/GPU_BACKENDS.md), [docs/GPU_ROCM.md](docs/GPU_ROCM.md) | GPU requirements, measurements, limits, and the ROCm plugin |
+| [docs/BUILDING.md](docs/BUILDING.md) | Building and testing from source |
+| [docs/CALIBRATION_PERF.md](docs/CALIBRATION_PERF.md) | Calibration and local performance measurements |
+| [docs/SPIKE_RESULTS.md](docs/SPIKE_RESULTS.md) | Provider wire-contract spikes |
+| [docs/REVIEW_FOLLOWUP.md](docs/REVIEW_FOLLOWUP.md) | Design decisions and model investigations |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ## Claude Code Skills
 
-**Your AI assistant writes better decision SQL when it knows the API.** anofox-decide ships a
-[Claude Code](https://claude.com/claude-code) plugin with four skills. They teach Claude every function,
-question format, provider option, setting and error message, so a request like *"route these tickets to
-billing, defect or other, flag refunds, and tell me how accurate Liquid D1 is on our labels"* becomes
-correct SQL.
+**Your AI assistant writes better decision SQL when it knows the exact API.** `anofox-decide` ships a
+[Claude Code](https://claude.com/claude-code) plugin with four skills covering every function, question format,
+provider option, `local_only` policy, setting, and error message.
 
-Install it in any Claude Code session:
+Install in any Claude Code session:
 
 ```
 /plugin marketplace add DataZooDE/anofox-decide
@@ -200,20 +248,20 @@ Install it in any Claude Code session:
 
 | Skill | Covers |
 |---|---|
-| `anofox-decide-questions` | binary, choice and score questions; `decide_probability`, `decide_choice`, `decide_score`, `decide_table`, `decide_answers`; NULLs, refusals, scoring many rows |
-| `anofox-decide-models` | every provider, registering models and their options, the remote opt-in, API keys and secrets, settings, errors and their fixes |
-| `anofox-decide-local` | Julia-1 and Laya in-process, `decide_download`, your own ONNX export, long text, batching, GPU plugins |
-| `anofox-decide-evaluate` | metrics, ROC and calibration curves, comparing models, Platt calibration, thresholds, abstaining |
+| `anofox-decide-questions` | binary, choice, and score questions; `decide_probability`, `decide_choice`, `decide_choice_distribution`, `decide_score`, `decide_table`, `decide_answers`; `local_only := true`, NULLs, refusals, concurrency |
+| `anofox-decide-models` | every provider (OpenRouter, Liquid, TypeSafe, Cloudflare, Google, OpenAI, Microsoft, strands, systemone), options MAP, remote opt-in, secrets, settings, errors & fixes |
+| `anofox-decide-local` | Laya & Julia (1 / 1.5 / 2) in-process, `decide_download`, `local_only := true`, custom ONNX exports, long text, batching, CUDA/ROCm/MLX GPU plugins |
+| `anofox-decide-evaluate` | metrics, ROC & calibration curves (`anofox_plot`), comparing models, Platt scaling, thresholds, abstaining |
 
-The skills live in [`plugins/anofox-decide/`](plugins/anofox-decide/README.md). The test suite checks them on every
-build: every SQL block parses, the offline ones run, every function named exists, and every function has a
-skill. For in-repo development, load them with `claude --plugin-dir ./plugins/anofox-decide`.
+The skills live in [`plugins/anofox-decide/`](plugins/anofox-decide/README.md) and are verified by the test suite
+on every build (every SQL block parses, offline blocks execute, every function name exists, and every public
+function is covered). For local plugin development: `claude --plugin-dir ./plugins/anofox-decide`.
 
 ## Status
 
-The extension is calendar-versioned (this is `2026.12.19`) and is built and
-tested on Linux (amd64, arm64), macOS (arm64) and Windows (amd64) against DuckDB 1.5.6 and DuckDB 2.0.1.
-What works today and what does not yet: [Providers](docs/api/02-providers.md#overview).
+Calendar-versioned (this is `2026.12.19`), built and tested in CI on Linux (`amd64`, `arm64`), macOS (`arm64`),
+and Windows (`amd64`) against **DuckDB 2.0.1** and **DuckDB 1.5.6**. Provider status:
+[Providers](docs/api/02-providers.md#overview).
 
 ## Development
 
@@ -224,54 +272,57 @@ GEN=ninja make release      # needs vcpkg: see docs/BUILDING.md
 make test_release           # offline suite: SQL tests + Catch2 (no network, no weights)
 ```
 
-Prerequisites, faster local builds, live tests and tests that need weights: [docs/BUILDING.md](docs/BUILDING.md).
+Prerequisites, faster local builds, live tests, and weight-backed tests: [docs/BUILDING.md](docs/BUILDING.md).
 
 ## License
 
-- **This extension's code:** MIT, see [LICENSE](LICENSE).
+- **Extension code:** MIT, see [LICENSE](LICENSE).
 - **Models:** the extension binary contains only weight-free graphs. On request, `decide_download` fetches
   Julia-1 and both Laya variants from the pinned [DataZoo mirror](https://huggingface.co/datazoo/anofox-decide-models),
-  with pinned upstream fallback on 404 or connection failure. Their Apache-2.0 weights, tokenizers and configs
+  with pinned upstream fallback on 404 or connection failure. Their Apache-2.0 weights, tokenizers, and configs
   are unchanged. Julia 1.5 and Julia 2 keep their upstream sources. Existing caches are reused; a SHA-256
   mismatch is terminal. See [download configuration](docs/api/03-local-models.md#mirror-downloads) and the
-  [reproducible staging tool](tools/mirror_models/README.md). Check a model's license before you build on it,
-  especially one you export or serve yourself:
+  [reproducible staging tool](tools/mirror_models/README.md). Check each model's license before building on it:
 
 | Model | Provider | License / terms | Where it runs |
 |---|---|---|---|
-| Jev | TypeSafe | the provider's API terms | hosted; receives the text you score |
-| D1 | Liquid AI | the provider's API terms | hosted; receives the text you score |
-| Clef 2, Clef, Clef-flash, Clef-omni | Cloudflare | Apache 2.0 weights; the hosted service under Cloudflare's terms | hosted on Workers AI; receives the text you score |
-| gpt-6-luna | OpenAI | the provider's API terms | hosted; receives the text you score |
-| gemini-decision-2, gemini-decision-1 | Google | the provider's API terms | hosted; receives the text you score |
-| Microsoft Decision | Microsoft | the provider's terms | your Foundry deployment; receives the text you score |
 | OpenRouter decision models | OpenRouter | OpenRouter's and each upstream provider's terms | hosted aggregator (`openrouter.ai`); receives the text you score |
+| D1 (`d1.3`, `d1.3-ultra`, `d1.2`) | Liquid AI | the provider's API terms | hosted; receives the text you score |
+| Jev | TypeSafe | the provider's API terms | hosted; receives the text you score |
+| Clef 2, Clef, Clef-flash, Clef-omni | Cloudflare | Apache 2.0 weights; hosted service under Cloudflare's terms | hosted on Workers AI; receives the text you score |
+| `gemini-decision-2`, `gemini-decision-1` | Google | the provider's API terms | hosted; receives the text you score |
+| `gpt-6-luna` | OpenAI | the provider's API terms | hosted; receives the text you score |
+| Microsoft Decision | Microsoft | the provider's terms | your Foundry deployment; receives the text you score |
 | strands-decider | Strands Labs | Apache 2.0 | your machine, as a local server |
 | Kev | Jared Palmer | Apache 2.0 | your machine, as a local server |
-| Julia-1, Julia-1.5, Julia-2 | SupersonicLabs ([Julia-1](https://huggingface.co/SupersonicLabs/Julia-1), [Julia-1.5](https://huggingface.co/SupersonicLabs/Julia-1.5), [Julia-2](https://huggingface.co/SupersonicLabs/Julia-2)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |
-| Laya multilingual, Laya typed-decisions | ConvAI Innovations ([convaiinnovations/laya](https://huggingface.co/convaiinnovations/laya)) | Apache 2.0 | your machine, in-process; weights downloaded from Hugging Face on request |
+| Julia-1, Julia-1.5, Julia-2 | SupersonicLabs ([Julia-1](https://huggingface.co/SupersonicLabs/Julia-1), [Julia-1.5](https://huggingface.co/SupersonicLabs/Julia-1.5), [Julia-2](https://huggingface.co/SupersonicLabs/Julia-2)) | Apache 2.0 | your machine, in-process; downloaded on request |
+| Laya multilingual, Laya typed-decisions | ConvAI Innovations ([convaiinnovations/laya](https://huggingface.co/convaiinnovations/laya)) | Apache 2.0 | your machine, in-process; downloaded on request |
 
 Licenses are as published by each project at the time of writing.
 
 ## Telemetry
 
 Sends **anonymous** usage telemetry (extension load and per-function call counts: no state, questions,
-answers, model ids, endpoints, keys or SQL) to PostHog EU, through the shared
+answers, model ids, endpoints, keys, or SQL) to PostHog EU through the shared
 [`posthog-telemetry`](https://github.com/DataZooDE/posthog-telemetry) library, matching the other anofox
 extensions. CI environments are auto-detected and telemetry is disabled there. Opt out any time with
-`export DATAZOO_DISABLE_TELEMETRY=1` or `SET anofox_telemetry_enabled = false;`. The full list of what is
-collected is in [TELEMETRY.md](TELEMETRY.md).
+`export DATAZOO_DISABLE_TELEMETRY=1` or `SET anofox_telemetry_enabled = false;`. Details in [TELEMETRY.md](TELEMETRY.md).
 
-## Feedback
+## Feedback & Citation
 
-If `anofox_decide` misbehaves — a model that will not answer, a probability that looks wrong, an error
-that does not tell you what to do — please
-[open an issue](https://github.com/DataZooDE/anofox-decide/issues). Providers, keys and networks differ in
-ways we cannot reproduce here, so a report with the output of `SELECT * FROM decide_doctor();` and the
-failing call (without your key) is the fastest path to a fix. Unexpected errors end with that link.
+If `anofox_decide` misbehaves — a model that will not answer, a probability that looks wrong, or an error
+that does not tell you what to do — please [open an issue](https://github.com/DataZooDE/anofox-decide/issues)
+with the output of `SELECT * FROM decide_doctor();` and the failing call (without your key).
 
-If it saved you time, a star on the repo helps other people find it.
-
-The first time you load the extension in an interactive terminal each day, a small banner says the same.
-It never prints when output is piped, in notebooks, or in CI. Silence it with `SET datazoo_banner = false;`
+If it saved you time, a star on the repo helps others find it. A small daily banner in interactive terminals
+says the same (never printed when piped, in notebooks, or in CI); silence it with `SET datazoo_banner = false;`
 or `DATAZOO_NO_BANNER=1`.
+
+```bibtex
+@software{anofox_decide,
+  title  = {Anofox Decide: Natural-Language Decisions for DuckDB from SQL},
+  author = {DataZoo GmbH},
+  year   = {2026},
+  url    = {https://github.com/DataZooDE/anofox-decide}
+}
+```

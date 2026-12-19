@@ -8,8 +8,9 @@ description: >
   the probability of each), decide_score (the expected 0-based level on an ordered rubric), and
   several questions per text with decide_table (one row per question), decide_answers (the same
   rows as a LIST(STRUCT), unnested for whole tables) and decide_many (JSON). Also covers the
-  questions JSON format, the decide_table output columns, NULLs and refusals, the model := argument
-  and the anofox_decide_model default, structured state via to_json, installing and loading the
+  questions JSON format, the decide_table output columns, NULLs and refusals, the model := argument,
+  the local_only := true policy (atomic non-remote enforcement and per-query model revision pinning),
+  the anofox_decide_model default, structured state via to_json, installing and loading the
   extension, and the cheapest way to score a whole table (one decide_answers request per distinct
   text, joined back). Use when writing decide_probability / decide_decision /
   decide_choice / decide_choice_distribution / decide_score / decide_table / decide_answers /
@@ -48,8 +49,8 @@ LOAD anofox_decide;   -- in every new session
 4. **`decide_score` returns an expected level, not a label.** The result is a 0-based `DOUBLE`. `1.4` means
    between level 1 and level 2. Levels are ordered **lowest first**, 2 to 10 of them. Round or bucket the
    value yourself, or read the `distribution` from `decide_table`.
-5. **The model argument is named:** `model := 'd1.2'`, as the last argument. A NULL `model` falls back to
-   the session default.
+5. **The model argument is named:** `model := 'd1.3'`, followed optionally by `local_only := true`. A NULL
+   `model` falls back to the session default; a NULL `local_only` is an error.
 6. **The question kinds differ in their arguments:** `binary` takes a statement (phrase it as a claim:
    `'A refund is requested.'`). `choice` takes a question plus `['a', 'b', ...]` (a `VARCHAR[]` list
    literal). `score` takes a question plus ordered levels. **Describe the options** when a local model answers
@@ -65,6 +66,11 @@ LOAD anofox_decide;   -- in every new session
    (or `decide_many`). Identical rows are sent once only **within one chunk** (2048 rows), and nothing is
    cached across queries: when texts repeat, score `SELECT DISTINCT text` and join the answers back (see
    the recipe at the end). Store paid answers in a table instead of re-running the query. `EXPLAIN` sends nothing.
+10. **Enforce strictly local inference with `local_only := true`.** Every scoring function accepts
+   `local_only := true` (default `false`), which atomically rejects any remote/hosted registry entry before
+   provider setup or network activity — even when `anofox_decide_allow_remote = true`. Every query also pins
+   each resolved model entry (including its monotonic revision) across chunks and threads so concurrent
+   re-registration on another connection cannot mix models mid-query; prepared statements re-resolve on each `EXECUTE`.
 
 ## The three kinds
 
@@ -77,15 +83,15 @@ LOAD anofox_decide;   -- in every new session
 ## Signatures
 
 ```text
-decide_probability(state VARCHAR, question VARCHAR[, model := VARCHAR]) -> DOUBLE
-decide_decision(state, question, threshold DOUBLE[, model := ...])     -> BOOLEAN   -- p >= threshold
-decide_choice(state, question, options VARCHAR[][, model := ...])      -> VARCHAR
-decide_choice_distribution(state, question, options[, model := ...])   -> MAP(VARCHAR, DOUBLE)  -- sums to 1
-decide_score(state, question, levels VARCHAR[][, model := ...])        -> DOUBLE    -- 0-based expected level
-decide_table(state, questions_json VARCHAR[, model := ...])            -> TABLE(question_id, kind, probability,
-                                                                          choice, confidence, model, score, distribution)
-decide_answers(state, questions_json[, model := ...])                  -> LIST(STRUCT(<the decide_table columns>))
-decide_many(state, questions_json[, model := ...])                     -> VARCHAR (JSON {"model", "results": [...]})
+decide_probability(state VARCHAR, question VARCHAR[, model := VARCHAR][, local_only := BOOLEAN]) -> DOUBLE
+decide_decision(state, question, threshold DOUBLE[, model := ...][, local_only := ...])          -> BOOLEAN   -- p >= threshold
+decide_choice(state, question, options VARCHAR[][, model := ...][, local_only := ...])           -> VARCHAR
+decide_choice_distribution(state, question, options[, model := ...][, local_only := ...])        -> MAP(VARCHAR, DOUBLE)  -- sums to 1
+decide_score(state, question, levels VARCHAR[][, model := ...][, local_only := ...])             -> DOUBLE    -- 0-based expected level
+decide_table(state, questions_json VARCHAR[, model := ...][, local_only := ...])                 -> TABLE(question_id, kind, probability,
+                                                                                                      choice, confidence, model, score, distribution)
+decide_answers(state, questions_json[, model := ...][, local_only := ...])                       -> LIST(STRUCT(<the decide_table columns>))
+decide_many(state, questions_json[, model := ...][, local_only := ...])                          -> VARCHAR (JSON {"model", "results": [...]})
 ```
 
 ## One question per call
@@ -113,6 +119,10 @@ FROM tickets;
 
 -- name the model per call instead of a default (several models side by side in one query)
 SELECT decide_probability('I want my money back.', 'A refund is requested.', model := 'stub') AS p;
+
+-- guarantee non-remote execution atomically against the resolved registry entry
+SELECT decide_choice_distribution('Invoice charged twice', 'Primary issue?', ['billing', 'defect'],
+                                  model := 'stub', local_only := true) AS dist;
 ```
 
 Questions can be built per row, for example `decide_choice(text, 'Which team owns this?', allowed_teams)`
