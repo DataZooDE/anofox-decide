@@ -1,31 +1,35 @@
 -- examples/06_natural_language_sql.sql
--- Natural language to SQL with anofox_decide: catalog-driven PEG template scaffolding,
--- zero-template inspection & execution, inline '?' decision holes, subquery-backed options,
--- ATTACHed catalogs, and DuckDB 2.0's native DECIDE PEG dialect.
+-- Natural language to SQL with anofox_decide using a real local in-process decision model
+-- (laya-multilingual on the built-in ggml engine — no API key, 100% local after the one-time
+-- model download, enforced with local_only := true).
 --
--- Runs offline out-of-the-box using the built-in 'stub' model (constants: 0.5 / first option)
--- so you can verify every SQL shape without a key or download. Swap in a real model using
--- the REAL MODEL lines below for live natural-language compilation.
+-- Covers:
+--   1. Catalog-driven PEG template scaffolding (decide_sql_template)
+--   2. Zero-template SQL compilation & bind verification (decide_sql)
+--   3. Templated SQL with inline '?' decision holes, date spans & multi-number disambiguation
+--   4. Read-only execution via decide_query + live subquery-backed options (?country(SELECT ...))
+--   5. Querying an ATTACHed secondary catalog
+--   6. DuckDB 2.0 native DECIDE PEG dialect (commented so this file also parses on DuckDB 1.5.6)
 --
 --   run it:  duckdb -unsigned < examples/06_natural_language_sql.sql
 -- (use `duckdb < ...` once the extension is installed from the community repository)
--- offline: yes
+-- offline: no (the first CALL decide_download fetches ~0.7 GB once into ~/.cache/anofox-decide)
 
 LOAD anofox_decide;
 
--- REAL MODEL: pick any hosted or local in-process decision model instead of 'stub':
---   -- Path A: Free hosted via OpenRouter (export OPENROUTER_API_KEY=...):
+-- Download once (cached in ~/.cache/anofox-decide) and select the local in-process model:
+CALL decide_download('laya-multilingual');
+SET anofox_decide_model = 'laya-multilingual';
+
+-- Optional hosted alternatives instead of the local model above:
+--   -- Free hosted via OpenRouter (export OPENROUTER_API_KEY=...):
 --   --   SET anofox_decide_allow_remote = true;
 --   --   SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
 --   --   SET anofox_decide_model = 'perplexity/pplx-decider-v1.3:free';
---   -- Path B: Liquid AI D1 (export LIQUID_API_KEY=...):
+--   -- Liquid AI D1 (export LIQUID_API_KEY=...):
 --   --   SET anofox_decide_allow_remote = true;
 --   --   SELECT decide_register_model('d1.2', 'liquid');
 --   --   SET anofox_decide_model = 'd1.2';
---   -- Path C: 100% offline in-process (one-time download):
---   --   CALL decide_download('laya-multilingual');
---   --   SET anofox_decide_model = 'laya-multilingual';
-SET anofox_decide_model = 'stub';
 
 -- ---------------------------------------------------------------------------
 -- Setup: a small Northwind-style relational schema with FKs, comments,
@@ -80,15 +84,12 @@ SELECT decide_sql_template(NULL, NULL, ['orders', 'customers'], true, 25) AS sam
 
 -- ---------------------------------------------------------------------------
 -- 2. Zero-template inspection: compile & bind-verify without executing
---    (On a real model, keep the default verify := true and min_confidence := 0.65.)
 -- ---------------------------------------------------------------------------
-SELECT sql, status, confidence, bind_ok, tables, slots
+SELECT sql, status, round(confidence, 3) AS confidence, bind_ok, tables, slots
 FROM decide_sql(
     'Total freight by ship_country in 1997',
-    tables         := ['orders'],
-    local_only     := true,
-    min_confidence := 0.0,
-    verify         := false
+    tables     := ['orders'],
+    local_only := true
 );
 
 -- ---------------------------------------------------------------------------
@@ -96,7 +97,7 @@ FROM decide_sql(
 --    date-span extraction ('March to May 1997'), and multi-number
 --    disambiguation ('top 2 ... over 50').
 -- ---------------------------------------------------------------------------
-SELECT sql, status, bind_ok, slots
+SELECT sql, status, round(confidence, 3) AS confidence, bind_ok, slots
 FROM decide_sql(
     'Top 2 customers by total freight from March to May 1997 over 50',
     template := $$
@@ -111,9 +112,7 @@ FROM decide_sql(
         ORDER BY total_freight ?dir[DESC, ASC]
         LIMIT? ?top_n:NUMBER
     $$,
-    local_only     := true,
-    min_confidence := 0.0,
-    verify         := false
+    local_only := true
 );
 
 -- ---------------------------------------------------------------------------
@@ -124,15 +123,13 @@ SELECT *
 FROM decide_query(
     'Total freight by ship_country for Austria in 1997',
     template := $$
-        SELECT o.ship_country, ?agg[SUM, AVG, COUNT](o.freight) AS total_freight
+        SELECT o.ship_country, round(?agg[SUM, AVG, COUNT](o.freight), 2) AS total_freight
         FROM orders o
         WHERE o.ship_country = ?country(SELECT DISTINCT country FROM customers ORDER BY country)
           AND? o.order_date BETWEEN ?from:DATE AND ?to:DATE
         GROUP BY ALL
     $$,
-    local_only     := true,
-    min_confidence := 0.0,
-    verify         := false
+    local_only := true
 );
 
 -- ---------------------------------------------------------------------------
@@ -140,9 +137,9 @@ FROM decide_query(
 -- ---------------------------------------------------------------------------
 SELECT *
 FROM decide_query(
-    'Total archived freight in 1996',
-    catalog        := 'nw_archive',
-    tables         := ['legacy_orders'],
+    'Total archived freight by ship_country in 1996',
+    catalog  := 'nw_archive',
+    tables   := ['legacy_orders'],
     template := $$
         SELECT ship_country, ?agg[SUM, COUNT](freight) AS archived_freight
         FROM nw_archive.main.legacy_orders
@@ -150,25 +147,23 @@ FROM decide_query(
         GROUP BY ALL
         ORDER BY archived_freight ?dir[DESC, ASC]
     $$,
-    local_only     := true,
-    min_confidence := 0.0,
-    verify         := false
+    local_only := true
 );
 
 -- ---------------------------------------------------------------------------
--- 6. DuckDB 2.0 native PEG dialect (uncomment on DuckDB 2.0+ with a real model):
+-- 6. DuckDB 2.0 native PEG dialect (uncomment on DuckDB 2.0+):
 --
 --   SET current_dialect = 'decide';
 --
 --   -- Zero-template drop-in execution:
---   DECIDE 'Top 2 ship countries by total freight in 1997';
+--   DECIDE 'Top 2 ship countries by total freight in 1997' WITH (local_only = true);
 --
 --   -- Inspect compiled SQL & decision trace without executing:
---   DECIDE SQL 'Top 2 ship countries by total freight in 1997';
+--   DECIDE SQL 'Top 2 ship countries by total freight in 1997' WITH (local_only = true);
 --
 --   -- Inline PEG template inside a CTE:
 --   WITH q AS (
---       DECIDE 'Order count by ship_country in 1997'
+--       DECIDE 'Order count by ship_country in 1997' WITH (local_only = true)
 --       SELECT o.ship_country, ?agg[COUNT, SUM](o.order_id) AS total_orders
 --       FROM orders o
 --       WHERE? o.order_date BETWEEN ?from:DATE AND ?to:DATE
