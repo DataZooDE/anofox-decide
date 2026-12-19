@@ -558,3 +558,131 @@ TEST_CASE("DECIDE PEG dialect E2E with DECIDE and DECIDE SQL", "[decide_sql]") {
 	REQUIRE_FALSE(r_exec->HasError());
 	REQUIRE(r_exec->RowCount() >= 1);
 }
+
+TEST_CASE("ExecuteDecideSql rewrites synthesized COUNT to COUNT(*), deduplicates shared literal filters, and flags unmatched grouping",
+          "[decide_sql]") {
+	DecideSqlFixture fx;
+	fx.Exec(R"(
+		CREATE TABLE tickets (
+			ticket_id INTEGER PRIMARY KEY,
+			created_at DATE,
+			language VARCHAR,
+			team VARCHAR,
+			team_pred VARCHAR,
+			refund BOOLEAN,
+			frustration DOUBLE,
+			p_refund DOUBLE
+		);
+		INSERT INTO tickets VALUES
+			(1, DATE '2025-03-01', 'English', 'billing', 'billing', true,  0.88, 0.91),
+			(2, DATE '2025-03-10', 'German',  'billing', 'billing', false, 0.64, 0.20),
+			(3, DATE '2025-04-05', 'English', 'defect',  'other',   true,  0.72, 0.80);
+	)");
+
+	// Loopback server returning clean uniform-ish choices (lets Bayesian schema-linking + verify_dim_match run)
+	DecideSqlLoopback srv([](const std::string &body) {
+		auto *doc = duckdb_yyjson::yyjson_read(body.c_str(), body.size(), 0);
+		auto *root = duckdb_yyjson::yyjson_doc_get_root(doc);
+		auto *qs = duckdb_yyjson::yyjson_obj_get(root, "questions");
+
+		auto *odoc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+		auto *oroot = duckdb_yyjson::yyjson_mut_obj(odoc);
+		duckdb_yyjson::yyjson_mut_doc_set_root(odoc, oroot);
+		auto *ans_obj = duckdb_yyjson::yyjson_mut_obj(odoc);
+
+		duckdb_yyjson::yyjson_obj_iter iter;
+		duckdb_yyjson::yyjson_obj_iter_init(qs, &iter);
+		duckdb_yyjson::yyjson_val *k = nullptr;
+		while ((k = duckdb_yyjson::yyjson_obj_iter_next(&iter)) != nullptr) {
+			auto *v = duckdb_yyjson::yyjson_obj_iter_get_val(k);
+			const char *id = duckdb_yyjson::yyjson_get_str(k);
+			const char *kind = duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_obj_get(v, "type"));
+			auto *ao = duckdb_yyjson::yyjson_mut_obj(odoc);
+			if (kind && std::string(kind) == "choice") {
+				std::vector<std::string> all_opts;
+				auto *opts = duckdb_yyjson::yyjson_obj_get(v, "criteria");
+				duckdb_yyjson::yyjson_obj_iter oiter;
+				duckdb_yyjson::yyjson_obj_iter_init(opts, &oiter);
+				duckdb_yyjson::yyjson_val *ok = nullptr;
+				while ((ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) != nullptr) {
+					const char *s = duckdb_yyjson::yyjson_get_str(ok);
+					if (s) {
+						all_opts.emplace_back(s);
+					}
+				}
+				std::string chosen = all_opts.empty() ? "" : all_opts[0];
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "type", "choice");
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "choice", chosen.c_str());
+				auto *dist = duckdb_yyjson::yyjson_mut_obj(odoc);
+				double p = all_opts.empty() ? 1.0 : (1.0 / static_cast<double>(all_opts.size()));
+				for (const auto &o : all_opts) {
+					duckdb_yyjson::yyjson_mut_obj_add(dist, duckdb_yyjson::yyjson_mut_strcpy(odoc, o.c_str()),
+					                                  duckdb_yyjson::yyjson_mut_real(odoc, p));
+				}
+				duckdb_yyjson::yyjson_mut_obj_add_val(odoc, ao, "probabilities", dist);
+			} else {
+				double p = (id && std::string(id) == "verify_dim_match") ? 0.20 : 0.90;
+				duckdb_yyjson::yyjson_mut_obj_add_strcpy(odoc, ao, "type", "noul");
+				duckdb_yyjson::yyjson_mut_obj_add_real(odoc, ao, "noul", p);
+			}
+			duckdb_yyjson::yyjson_mut_obj_add_val(odoc, ans_obj, id, ao);
+		}
+		duckdb_yyjson::yyjson_mut_obj_add_val(odoc, oroot, "answers", ans_obj);
+		char *raw = duckdb_yyjson::yyjson_mut_write(odoc, 0, nullptr);
+		std::string out = raw ? std::string(raw) : "{}";
+		if (raw) {
+			free(raw);
+		}
+		duckdb_yyjson::yyjson_mut_doc_free(odoc);
+		duckdb_yyjson::yyjson_doc_free(doc);
+		return out;
+	});
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
+	fx.RegisterMockRemote("mock_ent", srv);
+
+	// 1. "How many tickets by refund flag": COUNT(*) rewrite + boolean dim suppresses contradictory WHERE refund = true
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "How many tickets by refund flag";
+		opts.model = "mock_ent";
+		opts.verify = true;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql << "\nClar: " << res.clarification);
+		REQUIRE(res.status == "ok");
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("count(*)") != std::string::npos);
+		REQUIRE(res.sql.find("WHERE") == std::string::npos);
+		// Pruned filter_refund must NOT leak into result.slots
+		for (const auto &kv : res.slots) {
+			REQUIRE(kv.first != "filter_refund");
+		}
+	}
+
+	// 2. "Average frustration by language for billing": deduplicates team vs team_pred to single WHERE team = 'billing'
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "Average frustration by language for billing";
+		opts.model = "mock_ent";
+		opts.verify = true;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql << "\nClar: " << res.clarification);
+		REQUIRE(res.status == "ok");
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("t0.team = 'billing'") != std::string::npos);
+		REQUIRE(res.sql.find("team_pred") == std::string::npos);
+	}
+
+	// 3. Unknown grouping column "Show frustration by sales rep" -> needs_clarification (never hallucinates column)
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "Average frustration by sales rep";
+		opts.model = "mock_ent";
+		opts.verify = true;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("Status: " << res.status << "\nSQL: " << res.sql);
+		REQUIRE(res.status == "needs_clarification");
+		REQUIRE_FALSE(res.has_sql);
+		REQUIRE(res.has_clarification);
+		REQUIRE(res.clarification.find("sales rep") != std::string::npos);
+	}
+}

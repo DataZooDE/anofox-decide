@@ -72,6 +72,7 @@ test_release_internal:
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_anofox_contract.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql_northwind.test"
+	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql_enterprise.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "[anofox_decide]"
 
 test_debug_internal:
@@ -100,13 +101,14 @@ test_debug_internal:
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_anofox_contract.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql_northwind.test"
+	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_sql_enterprise.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "[anofox_decide]"
 
 # Live TypeSafe E2E (DoD gate). Explicit SKIP without a key — never
 # fake-green. Requires TYPESAFE_API_KEY + HTTPS egress to api.typesafe.ai.
 test-live:
 	if [ -z "$$TYPESAFE_API_KEY" ]; then echo "SKIP: TYPESAFE_API_KEY not set — TypeSafe live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live.test"; fi
-	if [ -z "$$LIQUID_API_KEY" ]; then echo "SKIP: LIQUID_API_KEY not set — Liquid D1 live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_liquid.test"; $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_sql_live_northwind.test"; fi
+	if [ -z "$$LIQUID_API_KEY" ]; then echo "SKIP: LIQUID_API_KEY not set — Liquid D1 live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_liquid.test"; $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_sql_live_northwind.test"; $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_sql_live_enterprise.test"; fi
 	if [ -z "$$CLOUDFLARE_API_TOKEN" ] || [ -z "$$CLOUDFLARE_ACCOUNT_ID" ]; then echo "SKIP: CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set — Cloudflare Clef live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_cloudflare.test"; fi
 	if [ -z "$$OPENAI_API_KEY" ]; then echo "SKIP: OPENAI_API_KEY not set — OpenAI Decisions live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_openai.test"; fi
 	if [ -z "$$GEMINI_API_KEY" ]; then echo "SKIP: GEMINI_API_KEY not set — Gemini Decisions live E2E not run"; else $(DECIDE_TEST_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" --test-config test/configs/live.json "test/sql/decide_remote_live_gemini.test"; fi

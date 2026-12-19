@@ -483,3 +483,58 @@ TEST_CASE("DecideIntrospectCatalog handles schema filtering, broken views, odd i
 	REQUIRE(main_rels.empty());
 	REQUIRE(!main_notes.empty());
 }
+
+TEST_CASE("SynthesizeTablePegTemplate emits non-PK FK neighbor dims, multi-column string & bool filters, and skips prose",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE suppliers (
+			supplier_id VARCHAR PRIMARY KEY,
+			supplier_name VARCHAR NOT NULL,
+			region VARCHAR NOT NULL,
+			promised_days INTEGER
+		);
+		CREATE TABLE purchase_orders (
+			po_id VARCHAR PRIMARY KEY,
+			supplier_id VARCHAR REFERENCES suppliers(supplier_id),
+			ordered_at DATE,
+			status VARCHAR,
+			priority VARCHAR,
+			lead_time_days DOUBLE,
+			is_late BOOLEAN,
+			ticket_text VARCHAR
+		);
+		INSERT INTO suppliers VALUES ('SUP-1', 'Nordic Steel', 'eu', 7), ('SUP-2', 'Pacific Parts', 'asia', 14);
+		INSERT INTO purchase_orders VALUES
+			('PO-1', 'SUP-1', DATE '2025-02-01', 'closed', 'high', 9.0, true,
+			 'Long customer narrative describing delivery issues across multiple warehouses in detail'),
+			('PO-2', 'SUP-2', DATE '2025-03-01', 'open', 'low', 17.0, false,
+			 'Another extended free-text note explaining supplier rescheduling and customs clearance');
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.sample_values = true;
+	scope.sample_limit = 10;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	auto *po = FindRel(rels, "purchase_orders");
+	auto *sup = FindRel(rels, "suppliers");
+	REQUIRE(po != nullptr);
+	REQUIRE(sup != nullptr);
+
+	auto tpl = SynthesizeTablePegTemplate(*po, {*sup}, scope);
+	// Joined FK neighbor must expose non-PK categorical columns (NOT stop at VARCHAR PK supplier_id)
+	REQUIRE_THAT(tpl, Contains("t1.\"supplier_name\""));
+	REQUIRE_THAT(tpl, Contains("t1.\"region\""));
+	// Multi-column string filters + boolean filter on primary table
+	REQUIRE_THAT(tpl, Contains("t0.\"status\" = ?filter_status["));
+	REQUIRE_THAT(tpl, Contains("t0.\"priority\" = ?filter_priority["));
+	REQUIRE_THAT(tpl, Contains("t0.\"is_late\" = ?filter_is_late:BOOL"));
+	// Free-text prose column and VARCHAR PK must not pollute ?dim or filter predicates
+	REQUIRE(tpl.find("ticket_text") == string::npos);
+	REQUIRE(tpl.find("po_id") == string::npos);
+}

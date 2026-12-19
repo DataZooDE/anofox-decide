@@ -35,9 +35,11 @@
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -621,6 +623,7 @@ unique_ptr<ParsedExpression> MakeNumberConstant(const DecideNumberCandidate &num
 struct SpecializerState {
 	ClientContext &context;
 	const unordered_map<string, ResolvedSlotValue> &resolved;
+	bool rewrite_synthesized_count_to_star = false;
 	unordered_set<string> pruned_aliases;
 	idx_t slot_counter = 0;
 	bool drop_current_item = false;
@@ -716,6 +719,11 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 				if (arg) {
 					new_args.push_back(std::move(arg));
 				}
+			}
+			if (st.rewrite_synthesized_count_to_star && StringUtil::CIEquals(chosen_fn, "COUNT") &&
+			    orig_alias == "metric_value" && !IsFnDistinct(fn)) {
+				new_args.clear();
+				new_args.push_back(make_uniq<StarExpression>());
 			}
 			auto res = make_uniq<FunctionExpression>(duckdb_compat::FunctionName(chosen_fn), std::move(new_args), nullptr,
 			                                         nullptr, IsFnDistinct(fn));
@@ -1121,22 +1129,10 @@ bool IsNoneLiteral(const string &opt) {
 	return u == "NONE";
 }
 
-// Convert "t0.\"VendorID\"" or "t0.\"passenger_count\"" into a clean human-readable label
-// like "VendorID (vendor id)" or "passenger_count (passenger count)" so NLI / decision models
-// match natural language words ("passengers", "vendor", "fare") reliably.
-string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, string> &col_comments) {
-	if (IsNoneLiteral(raw_opt)) {
-		return "NONE (none / omit)";
-	}
-	string col = raw_opt;
-	auto dot = col.rfind('.');
-	if (dot != string::npos) {
-		col = col.substr(dot + 1);
-	}
-	col = StripOuterQuotes(col);
+string SplitIdentifierToWords(const string &ident) {
 	string words;
-	for (size_t i = 0; i < col.size(); ++i) {
-		char c = col[i];
+	for (size_t i = 0; i < ident.size(); ++i) {
+		char c = ident[i];
 		if (c == '_' || c == '-' || c == ' ') {
 			if (!words.empty() && words.back() != ' ') {
 				words.push_back(' ');
@@ -1144,9 +1140,9 @@ string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, s
 			continue;
 		}
 		if (i > 0 && std::isupper(static_cast<unsigned char>(c))) {
-			char prev = col[i - 1];
+			char prev = ident[i - 1];
 			bool prev_lower = std::islower(static_cast<unsigned char>(prev)) != 0;
-			bool next_lower = (i + 1 < col.size() && std::islower(static_cast<unsigned char>(col[i + 1])) != 0);
+			bool next_lower = (i + 1 < ident.size() && std::islower(static_cast<unsigned char>(ident[i + 1])) != 0);
 			if ((prev_lower || (std::isupper(static_cast<unsigned char>(prev)) && next_lower)) && !words.empty() &&
 			    words.back() != ' ') {
 				words.push_back(' ');
@@ -1154,9 +1150,207 @@ string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, s
 		}
 		words.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
 	}
+	return words;
+}
+
+string SingularizeWord(const string &w) {
+	if (w.size() >= 5 && StringUtil::EndsWith(w, "ies")) {
+		return w.substr(0, w.size() - 3) + "y";
+	}
+	if (w.size() >= 4 && w.back() == 's' && !StringUtil::EndsWith(w, "ss") && !StringUtil::EndsWith(w, "us")) {
+		return w.substr(0, w.size() - 1);
+	}
+	return w;
+}
+
+vector<string> TokenizePromptWords(const string &text) {
+	vector<string> out;
+	string cur;
+	for (char c : text) {
+		unsigned char uc = static_cast<unsigned char>(c);
+		if (std::isalnum(uc)) {
+			cur.push_back(static_cast<char>(std::tolower(uc)));
+		} else if (!cur.empty()) {
+			out.push_back(std::move(cur));
+			cur.clear();
+		}
+	}
+	if (!cur.empty()) {
+		out.push_back(std::move(cur));
+	}
+	return out;
+}
+
+bool IsSingleQuotedSqlLiteral(const string &s) {
+	return s.size() >= 2 && s.front() == '\'' && s.back() == '\'';
+}
+
+string UnquoteSqlStringLiteral(const string &s) {
+	if (!IsSingleQuotedSqlLiteral(s)) {
+		return s;
+	}
+	return StringUtil::Replace(s.substr(1, s.size() - 2), "''", "'");
+}
+
+bool PromptContainsLiteralValue(const string &prompt, const string &raw_sql_literal) {
+	const string val = StringUtil::Lower(UnquoteSqlStringLiteral(raw_sql_literal));
+	if (val.empty()) {
+		return false;
+	}
+	const string lp = StringUtil::Lower(prompt);
+	auto is_word = [](char c) {
+		unsigned char uc = static_cast<unsigned char>(c);
+		return std::isalnum(uc) != 0;
+	};
+	size_t pos = 0;
+	while ((pos = lp.find(val, pos)) != string::npos) {
+		bool left_ok = (pos == 0) || !is_word(lp[pos - 1]);
+		bool right_ok = (pos + val.size() >= lp.size()) || !is_word(lp[pos + val.size()]);
+		if (left_ok && right_ok) {
+			return true;
+		}
+		pos += 1;
+	}
+	return false;
+}
+
+bool PromptMentionsBoolColumn(const string &prompt, const string &slot_name) {
+	string base = StringUtil::Lower(slot_name);
+	if (StringUtil::StartsWith(base, "filter_")) {
+		base = base.substr(7);
+	}
+	static const char *const kBoolPrefixes[] = {"is_", "has_", "was_", "can_"};
+	for (const char *pfx : kBoolPrefixes) {
+		if (StringUtil::StartsWith(base, pfx)) {
+			base = base.substr(std::char_traits<char>::length(pfx));
+			break;
+		}
+	}
+	auto col_toks = TokenizePromptWords(SplitIdentifierToWords(base));
+	auto prompt_toks = TokenizePromptWords(prompt);
+	for (const auto &ct : col_toks) {
+		if (ct.size() < 2) {
+			continue;
+		}
+		const string ct_sing = SingularizeWord(ct);
+		for (const auto &pt : prompt_toks) {
+			const string pt_sing = SingularizeWord(pt);
+			if (pt == ct || pt_sing == ct_sing) {
+				return true;
+			}
+			// Match morphological derivatives like fraud/fraudulent, prod/production, refund/refunded.
+			if (ct.size() >= 4 && pt.size() >= 4 && (StringUtil::StartsWith(pt, ct) || StringUtil::StartsWith(ct, pt))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool PromptHasNegatedBoolCue(const string &prompt, const string &slot_name) {
+	string base = StringUtil::Lower(slot_name);
+	if (StringUtil::StartsWith(base, "filter_")) {
+		base = base.substr(7);
+	}
+	static const char *const kBoolPrefixes[] = {"is_", "has_", "was_", "can_"};
+	for (const char *pfx : kBoolPrefixes) {
+		if (StringUtil::StartsWith(base, pfx)) {
+			base = base.substr(std::char_traits<char>::length(pfx));
+			break;
+		}
+	}
+	auto col_toks = TokenizePromptWords(SplitIdentifierToWords(base));
+	auto prompt_toks = TokenizePromptWords(prompt);
+	for (size_t i = 0; i < prompt_toks.size(); ++i) {
+		const auto &pt = prompt_toks[i];
+		bool hit = false;
+		for (const auto &ct : col_toks) {
+			if (ct.size() >= 2 && (pt == ct || (ct.size() >= 4 && StringUtil::StartsWith(pt, ct)))) {
+				hit = true;
+				break;
+			}
+		}
+		if (hit && i > 0) {
+			const auto &prev = prompt_toks[i - 1];
+			if (prev == "not" || prev == "non" || prev == "no" || prev == "without" || prev == "never") {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool PromptHasTemporalGroupingCue(const string &prompt, const DecidePromptLiterals &literals) {
+	string masked = prompt;
+	for (const auto &sp : literals.date_spans) {
+		if (!sp.raw_match.empty()) {
+			masked = StringUtil::Replace(masked, sp.raw_match, " ");
+		}
+	}
+	auto toks = TokenizePromptWords(masked);
+	static const unordered_set<string> kTimeGroupWords = {
+	    "day",      "days",      "daily",    "week",   "weeks",    "weekly",  "month",     "months",
+	    "monthly",  "quarter",   "quarters", "quarterly", "year",  "years",   "yearly",    "annual",
+	    "annually", "date",      "dates",    "time",   "trend",    "trends",  "timeline",  "series",
+	    "history",  "historical", "period",  "periods", "overtime"};
+	for (const auto &t : toks) {
+		if (kTimeGroupWords.count(t)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool NumberHasThresholdCue(const DecideNumberCandidate &n) {
+	auto toks = TokenizePromptWords(n.context_hint);
+	static const unordered_set<string> kThresh = {"over", "above", "greater", "more", "least", "min", "minimum", "exceeding", "beyond"};
+	for (const auto &t : toks) {
+		if (kThresh.count(t)) {
+			return true;
+		}
+	}
+	return n.context_hint.find(">=") != string::npos || n.context_hint.find('>') != string::npos;
+}
+
+string ExtractTableAliasPrefix(const string &raw_opt) {
+	auto dot = raw_opt.find('.');
+	if (dot == string::npos) {
+		return "";
+	}
+	return StringUtil::Lower(StripOuterQuotes(raw_opt.substr(0, dot)));
+}
+
+// Convert "t0.\"VendorID\"" or "t1.\"region\"" into a clean human-readable label
+// like "VendorID (vendor id)" or "suppliers.region (supplier region)" so NLI / decision models
+// match natural language words ("passengers", "vendor", "supplier region") reliably.
+string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, string> &col_comments,
+                            const unordered_map<string, string> &alias_to_table) {
+	if (IsNoneLiteral(raw_opt)) {
+		return "NONE (none / omit)";
+	}
+	string alias = ExtractTableAliasPrefix(raw_opt);
+	string col = raw_opt;
+	auto dot = col.rfind('.');
+	if (dot != string::npos) {
+		col = col.substr(dot + 1);
+	}
+	col = StripOuterQuotes(col);
+	string words = SplitIdentifierToWords(col);
+	string table_prefix;
+	if (!alias.empty() && alias != "t0") {
+		auto ait = alias_to_table.find(alias);
+		if (ait != alias_to_table.end() && !ait->second.empty()) {
+			string twords = SplitIdentifierToWords(ait->second);
+			string tsing = SingularizeWord(twords);
+			if (!tsing.empty() && words.find(tsing) == string::npos) {
+				table_prefix = tsing + " ";
+			}
+		}
+	}
+	string full_words = table_prefix + words;
 	string label = col;
-	if (!words.empty() && !StringUtil::CIEquals(words, col)) {
-		label += " (" + words + ")";
+	if (!full_words.empty() && !StringUtil::CIEquals(full_words, col)) {
+		label += " (" + full_words + ")";
 	}
 	auto cit = col_comments.find(StringUtil::Lower(col));
 	if (cit != col_comments.end() && !cit->second.empty()) {
@@ -1165,33 +1359,530 @@ string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, s
 	return label;
 }
 
-string HumanizeClauseSql(const string &clause_sql, const vector<SlotMeta> &metas,
-                         const unordered_map<string, ResolvedSlotValue> &resolved) {
-	string out = clause_sql;
-	for (const auto &m : metas) {
-		if (m.slot.kind != DecideSlotKind::TYPED_LITERAL) {
-			continue;
+string ReplaceSentinelCallsInClause(const string &sql, const string &fn_name, const vector<SlotMeta> &metas,
+                                    const unordered_map<string, ResolvedSlotValue> &resolved) {
+	string out = sql;
+	size_t search_pos = 0;
+	const string needle = fn_name + "(";
+	while ((search_pos = out.find(needle, search_pos)) != string::npos) {
+		size_t open_paren = search_pos + fn_name.size();
+		int depth = 0;
+		bool in_sq = false;
+		size_t end_pos = open_paren;
+		for (; end_pos < out.size(); ++end_pos) {
+			char c = out[end_pos];
+			if (c == '\'') {
+				if (in_sq && end_pos + 1 < out.size() && out[end_pos + 1] == '\'') {
+					++end_pos;
+					continue;
+				}
+				in_sq = !in_sq;
+			} else if (!in_sq) {
+				if (c == '(') {
+					++depth;
+				} else if (c == ')') {
+					--depth;
+					if (depth == 0) {
+						++end_pos;
+						break;
+					}
+				}
+			}
 		}
-		string pat = "__anofox_slot_typed('" + m.slot.slot_name + "', '" + m.slot.typed_kind + "')";
-		string repl = m.slot.slot_name.empty() ? m.slot.typed_kind : m.slot.slot_name;
-		auto rit = resolved.find(m.slot.sentinel_id);
-		if (rit != resolved.end() && !rit->second.chosen_str.empty()) {
-			repl = rit->second.chosen_str;
+		if (depth != 0) {
+			break;
 		}
-		out = StringUtil::Replace(out, pat, repl);
+		string inner = out.substr(open_paren + 1, end_pos - open_paren - 2);
+		string slot_name;
+		if (!inner.empty() && inner[0] == '\'') {
+			auto q2 = inner.find('\'', 1);
+			if (q2 != string::npos) {
+				slot_name = inner.substr(1, q2 - 1);
+			}
+		}
+		string repl;
+		for (const auto &m : metas) {
+			if (!slot_name.empty() && StringUtil::CIEquals(m.slot.slot_name, slot_name)) {
+				auto rit = resolved.find(m.slot.sentinel_id);
+				if (rit != resolved.end() && !rit->second.chosen_str.empty()) {
+					repl = rit->second.chosen_str;
+					break;
+				}
+			}
+		}
+		if (repl.empty()) {
+			if (StringUtil::CIEquals(slot_name, "filter_metric") || StringUtil::CIEquals(slot_name, "metric")) {
+				repl = "a numeric metric";
+			} else if (!slot_name.empty()) {
+				string clean = slot_name;
+				if (StringUtil::StartsWith(StringUtil::Lower(clean), "filter_")) {
+					clean = clean.substr(7);
+				}
+				repl = SplitIdentifierToWords(clean);
+			} else {
+				repl = "value";
+			}
+		}
+		out.replace(search_pos, end_pos - search_pos, repl);
+		search_pos += repl.size();
 	}
 	return out;
 }
 
+string HumanizeClauseSql(const string &clause_sql, const vector<SlotMeta> &metas,
+                         const unordered_map<string, ResolvedSlotValue> &resolved) {
+	string out = ReplaceSentinelCallsInClause(clause_sql, SENTINEL_SLOT_TYPED, metas, resolved);
+	out = ReplaceSentinelCallsInClause(out, SENTINEL_SLOT_EXPR, metas, resolved);
+	out = ReplaceSentinelCallsInClause(out, SENTINEL_SLOT_SUBQUERY, metas, resolved);
+	// Strip synthetic t0./t1./t2. table aliases and double quotes for cleaner NLI comprehension
+	for (int i = 0; i < 6; ++i) {
+		out = StringUtil::Replace(out, "t" + std::to_string(i) + ".", "");
+	}
+	out = StringUtil::Replace(out, "\"", "");
+	StringUtil::Trim(out);
+	if (out.size() >= 2 && out.front() == '(' && out.back() == ')') {
+		out = out.substr(1, out.size() - 2);
+	}
+	return out;
+}
+
+bool EditDistanceAtMostOne(const string &a, const string &b) {
+	if (a.size() < 5 || b.size() < 5) {
+		return false;
+	}
+	if (a.size() > b.size() + 1 || b.size() > a.size() + 1) {
+		return false;
+	}
+	size_t i = 0, j = 0;
+	int diffs = 0;
+	while (i < a.size() && j < b.size()) {
+		if (a[i] == b[j]) {
+			++i;
+			++j;
+		} else {
+			if (++diffs > 1) {
+				return false;
+			}
+			if (a.size() > b.size()) {
+				++i;
+			} else if (b.size() > a.size()) {
+				++j;
+			} else {
+				++i;
+				++j;
+			}
+		}
+	}
+	if (i < a.size() || j < b.size()) {
+		++diffs;
+	}
+	return diffs <= 1;
+}
+
+struct PromptClauseCues {
+	string grouping_phrase;
+	string metric_phrase;
+};
+
+bool IsClauseStopWord(const string &w) {
+	static const unordered_set<string> kStop = {"in",    "for",     "from",   "over",  "above",  "under",  "below",
+	                                            "where", "with",    "during", "since", "between", "on",    "to",
+	                                            "and",   "brings",  "has",    "have",  "is",     "are",    "that",
+	                                            "who",   "by",      "per",    "each",  "than",   "at",     "last",
+	                                            "past",  "this",    "next"};
+	return kStop.count(w) > 0;
+}
+
+bool IsGenericQueryWord(const string &w) {
+	static const unordered_set<string> kGen = {
+	    "the",       "a",        "an",       "of",       "show",    "get",       "list",     "find",     "give",
+	    "what",      "which",    "total",    "sum",      "average", "avg",       "mean",     "count",    "how",
+	    "many",      "number",   "min",      "minimum",  "max",     "maximum",   "highest",  "lowest",   "top",
+	    "bottom",    "first",    "best",     "worst",    "monthly", "quarterly", "daily",    "weekly",   "yearly",
+	    "annual",    "annually", "flag",     "data",     "results", "values",    "visualise", "visualize", "plot",
+	    "chart",     "graph",    "me",       "all",      "rows",    "records"};
+	return kGen.count(w) > 0;
+}
+
+bool IsAllDigits(const string &w) {
+	if (w.empty()) {
+		return false;
+	}
+	for (char c : w) {
+		if (!std::isdigit(static_cast<unsigned char>(c))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+PromptClauseCues ExtractPromptClauseCues(const string &prompt) {
+	PromptClauseCues cues;
+	auto toks = TokenizePromptWords(prompt);
+	auto join_slice = [&](size_t s, size_t e) {
+		string out;
+		for (size_t k = s; k < e && k < toks.size(); ++k) {
+			if (toks[k] == "the" || toks[k] == "a" || toks[k] == "an") {
+				continue;
+			}
+			if (!out.empty()) {
+				out.push_back(' ');
+			}
+			out += toks[k];
+		}
+		return out;
+	};
+
+	// Pattern 1: "top/bottom/first N <dim phrase> by <metric phrase>"
+	for (size_t i = 0; i + 3 < toks.size(); ++i) {
+		if ((toks[i] == "top" || toks[i] == "bottom" || toks[i] == "first") && IsAllDigits(toks[i + 1])) {
+			size_t by_pos = i + 2;
+			while (by_pos < toks.size() && toks[by_pos] != "by" && !IsClauseStopWord(toks[by_pos])) {
+				++by_pos;
+			}
+			if (by_pos > i + 2 && by_pos < toks.size() && toks[by_pos] == "by") {
+				cues.grouping_phrase = join_slice(i + 2, by_pos);
+				size_t mend = by_pos + 1;
+				while (mend < toks.size() && !IsClauseStopWord(toks[mend])) {
+					++mend;
+				}
+				cues.metric_phrase = join_slice(by_pos + 1, mend);
+				return cues;
+			}
+		}
+	}
+
+	// Pattern 2: "which <dim phrase> <verb...> <metric phrase>"
+	if (toks.size() >= 3 && toks[0] == "which") {
+		size_t dend = 1;
+		while (dend < toks.size() && !IsClauseStopWord(toks[dend])) {
+			++dend;
+		}
+		if (dend > 1) {
+			cues.grouping_phrase = join_slice(1, dend);
+			size_t mstart = dend;
+			while (mstart < toks.size() &&
+			       (IsClauseStopWord(toks[mstart]) || toks[mstart] == "the" || toks[mstart] == "a")) {
+				++mstart;
+			}
+			size_t mend = mstart;
+			while (mend < toks.size() && !IsClauseStopWord(toks[mend])) {
+				++mend;
+			}
+			cues.metric_phrase = join_slice(mstart, mend);
+			return cues;
+		}
+	}
+
+	// Pattern 3: "<metric phrase> by/per/each <dim phrase>"
+	for (size_t i = 0; i + 1 < toks.size(); ++i) {
+		if (toks[i] == "by" || toks[i] == "per" || toks[i] == "each") {
+			// Skip time-grain phrases like "by month" / "per day"
+			const string &nxt = toks[i + 1];
+			if (nxt == "day" || nxt == "week" || nxt == "month" || nxt == "quarter" || nxt == "year") {
+				continue;
+			}
+			size_t dend = i + 1;
+			while (dend < toks.size() && !IsClauseStopWord(toks[dend])) {
+				++dend;
+			}
+			if (dend > i + 1) {
+				cues.grouping_phrase = join_slice(i + 1, dend);
+				cues.metric_phrase = join_slice(0, i);
+				return cues;
+			}
+		}
+	}
+
+	cues.metric_phrase = join_slice(0, toks.size());
+	return cues;
+}
+
+double ScoreColumnLexicalMatch(const string &phrase, const string &raw_opt,
+                               const unordered_map<string, string> &alias_to_table,
+                               const unordered_map<string, string> &col_comments) {
+	if (phrase.empty() || IsNoneLiteral(raw_opt)) {
+		return 0.0;
+	}
+	auto ptoks_all = TokenizePromptWords(phrase);
+	vector<string> ptoks;
+	for (const auto &t : ptoks_all) {
+		if (!IsGenericQueryWord(t) && !IsAllDigits(t) && t.size() >= 2) {
+			ptoks.push_back(t);
+		}
+	}
+	if (ptoks.empty()) {
+		return 0.0;
+	}
+
+	string alias = ExtractTableAliasPrefix(raw_opt);
+	string col = raw_opt;
+	auto dot = col.rfind('.');
+	if (dot != string::npos) {
+		col = col.substr(dot + 1);
+	}
+	col = StripOuterQuotes(col);
+	auto col_toks = TokenizePromptWords(SplitIdentifierToWords(col));
+	vector<string> tbl_toks;
+	if (!alias.empty() && alias != "t0") {
+		auto ait = alias_to_table.find(alias);
+		if (ait != alias_to_table.end() && !ait->second.empty()) {
+			tbl_toks = TokenizePromptWords(SplitIdentifierToWords(ait->second));
+		}
+	}
+
+	vector<string> target_toks = col_toks;
+	for (const auto &tt : tbl_toks) {
+		target_toks.push_back(tt);
+	}
+
+	double score = 0.0;
+	size_t matched_target = 0;
+	unordered_set<size_t> used_target;
+	for (const auto &pt : ptoks) {
+		const string pt_s = SingularizeWord(pt);
+		double best_w = 0.0;
+		size_t best_idx = target_toks.size();
+		for (size_t k = 0; k < target_toks.size(); ++k) {
+			const string &ct = target_toks[k];
+			if (ct.size() < 2) {
+				continue;
+			}
+			const string ct_s = SingularizeWord(ct);
+			double w = 0.0;
+			if (pt == ct || pt_s == ct_s) {
+				w = 3.0;
+			} else if (ct.size() >= 4 && pt.size() >= 4 &&
+			           (StringUtil::StartsWith(pt, ct) || StringUtil::StartsWith(ct, pt))) {
+				w = 2.0;
+			} else if (EditDistanceAtMostOne(pt_s, ct_s)) {
+				w = 2.0;
+			}
+			if (w > best_w) {
+				best_w = w;
+				best_idx = k;
+			}
+		}
+		if (best_w > 0.0) {
+			score += best_w;
+			if (best_idx < col_toks.size() && used_target.insert(best_idx).second) {
+				matched_target++;
+			}
+		}
+	}
+
+	// Bonus for exact normalized identifier match (e.g. "ship_country" or "team" == col)
+	if (StringUtil::CIEquals(col, phrase) || StringUtil::CIEquals(SplitIdentifierToWords(col), phrase)) {
+		score += 2.0;
+	}
+	// Slight specificity penalty for extra unmatched tokens inside the column name (prefers "team" over "team_pred")
+	if (score > 0.0 && col_toks.size() > matched_target) {
+		score -= 0.35 * static_cast<double>(col_toks.size() - matched_target);
+	}
+	// Weak bonus for column comment matches if name didn't match strongly
+	auto cit = col_comments.find(StringUtil::Lower(col));
+	if (cit != col_comments.end() && !cit->second.empty()) {
+		auto cmt_toks = TokenizePromptWords(cit->second);
+		for (const auto &pt : ptoks) {
+			const string pt_s = SingularizeWord(pt);
+			for (const auto &ct : cmt_toks) {
+				if (ct.size() >= 3 && (pt == ct || pt_s == SingularizeWord(ct))) {
+					score += 0.6;
+					break;
+				}
+			}
+		}
+	}
+	return std::max(0.0, score);
+}
+
+double ScoreAggLexicalPrior(const string &prompt, const string &raw_agg_opt, bool has_grouping) {
+	const string u = StringUtil::Upper(raw_agg_opt);
+	const string lp = StringUtil::Lower(prompt);
+	auto toks = TokenizePromptWords(prompt);
+	auto has_word = [&](const string &w) {
+		for (const auto &t : toks) {
+			if (t == w) {
+				return true;
+			}
+		}
+		return false;
+	};
+	bool explicit_avg = has_word("average") || has_word("avg") || has_word("mean");
+	bool explicit_sum = has_word("total") || has_word("sum");
+	bool explicit_count = has_word("count") || lp.find("how many") != string::npos ||
+	                      (lp.find("number of") != string::npos && !explicit_avg && !explicit_sum);
+	bool explicit_max = has_word("maximum") || has_word("max");
+	bool explicit_min = has_word("minimum") || has_word("min");
+
+	if (explicit_avg) {
+		return (u == "AVG") ? 3.5 : 0.0;
+	}
+	if (explicit_count) {
+		return (u == "COUNT") ? 3.5 : 0.0;
+	}
+	if (explicit_sum) {
+		return (u == "SUM") ? 3.5 : 0.0;
+	}
+	if (explicit_max) {
+		return (u == "MAX") ? 3.5 : 0.0;
+	}
+	if (explicit_min) {
+		return (u == "MIN") ? 3.5 : 0.0;
+	}
+	// Unqualified additive BI phrasing ("Monthly revenue by channel", "Which channel brings in the highest revenue")
+	if (has_grouping && u == "SUM") {
+		return 2.2;
+	}
+	return 0.0;
+}
+
+double ScoreOrderDirectionPrior(const string &prompt, const string &raw_dir_opt) {
+	const string u = StringUtil::Upper(raw_dir_opt);
+	auto toks = TokenizePromptWords(prompt);
+	bool want_asc = false;
+	bool want_desc = false;
+	for (const auto &t : toks) {
+		if (t == "lowest" || t == "smallest" || t == "bottom" || t == "cheapest" || t == "fewest" || t == "asc" ||
+		    t == "ascending" || t == "least" || t == "minimum" || t == "min") {
+			want_asc = true;
+		} else if (t == "highest" || t == "largest" || t == "top" || t == "most" || t == "best" || t == "biggest" ||
+		           t == "desc" || t == "descending" || t == "maximum" || t == "max") {
+			want_desc = true;
+		}
+	}
+	if (want_asc && !want_desc) {
+		return (u == "ASC") ? 3.0 : 0.0;
+	}
+	if (want_desc && !want_asc) {
+		return (u == "DESC") ? 3.0 : 0.0;
+	}
+	// Standard BI default: sort metric descending when no ascending cue is present
+	if (!want_asc && u == "DESC") {
+		return 0.8;
+	}
+	return 0.0;
+}
+
+double ScoreRelationLexicalMatch(const string &prompt, const PromptClauseCues &cues, const DecideSqlRelation &rel,
+                                 const vector<DecideSqlRelation> &all_rels) {
+	auto ptoks_all = TokenizePromptWords(prompt);
+	vector<string> ptoks;
+	for (const auto &t : ptoks_all) {
+		if (!IsGenericQueryWord(t) && !IsAllDigits(t) && t.size() >= 3) {
+			ptoks.push_back(t);
+		}
+	}
+	if (ptoks.empty()) {
+		return 0.0;
+	}
+	double score = 0.0;
+	auto mtoks = TokenizePromptWords(cues.metric_phrase);
+	// Match relation name tokens
+	auto rtoks = TokenizePromptWords(SplitIdentifierToWords(rel.name));
+	for (const auto &rt : rtoks) {
+		const string rt_s = SingularizeWord(rt);
+		for (const auto &pt : ptoks) {
+			if (pt == rt || SingularizeWord(pt) == rt_s) {
+				score += 1.5;
+				break;
+			}
+		}
+	}
+	// Match numeric & boolean columns strongly against metric_phrase (identifies fact tables holding the measure!)
+	for (const auto &col : rel.columns) {
+		if (col.is_pk) {
+			continue;
+		}
+		auto ctoks = TokenizePromptWords(SplitIdentifierToWords(col.name));
+		double weight = (col.category == "numeric" || col.category == "boolean") ? 2.0 : 0.8;
+		for (const auto &ct : ctoks) {
+			if (ct.size() < 3) {
+				continue;
+			}
+			const string ct_s = SingularizeWord(ct);
+			for (const auto &mt : mtoks) {
+				if (IsGenericQueryWord(mt) || mt.size() < 3) {
+					continue;
+				}
+				if (mt == ct || SingularizeWord(mt) == ct_s) {
+					score += weight;
+					break;
+				}
+			}
+		}
+	}
+	// Outgoing FK fact-table bonus when the relation already matched at least one content token
+	if (score > 0.0) {
+		for (const auto &fk : rel.foreign_keys) {
+			if (StringUtil::CIEquals(fk.from_relation, rel.qualified_sql)) {
+				for (const auto &other : all_rels) {
+					if (!StringUtil::CIEquals(other.qualified_sql, rel.qualified_sql) &&
+					    StringUtil::CIEquals(other.qualified_sql, fk.to_relation)) {
+						score += 1.5;
+						break;
+					}
+				}
+			}
+		}
+	}
+	return score;
+}
+
+void FuseChoiceDistributionWithPrior(DecideAnswer &ans, const vector<string> &disp_opts, const vector<double> &priors,
+                                     double lambda) {
+	if (disp_opts.size() != priors.size() || disp_opts.size() < 2) {
+		return;
+	}
+	double max_prior = 0.0;
+	for (double p : priors) {
+		max_prior = std::max(max_prior, p);
+	}
+	if (max_prior <= 0.0) {
+		return;
+	}
+	unordered_map<string, double> model_p;
+	for (const auto &kv : ans.distribution) {
+		model_p[StringUtil::Lower(kv.first)] = kv.second;
+	}
+	vector<double> logits(disp_opts.size(), 0.0);
+	double max_logit = -1e30;
+	for (size_t k = 0; k < disp_opts.size(); ++k) {
+		auto it = model_p.find(StringUtil::Lower(disp_opts[k]));
+		double p = (it != model_p.end()) ? it->second : (1.0 / static_cast<double>(disp_opts.size()));
+		p = std::max(p, 1e-4);
+		logits[k] = std::log(p) + lambda * priors[k];
+		max_logit = std::max(max_logit, logits[k]);
+	}
+	double sum_exp = 0.0;
+	vector<double> probs(disp_opts.size(), 0.0);
+	for (size_t k = 0; k < disp_opts.size(); ++k) {
+		probs[k] = std::exp(logits[k] - max_logit);
+		sum_exp += probs[k];
+	}
+	ans.distribution.clear();
+	size_t best_k = 0;
+	for (size_t k = 0; k < disp_opts.size(); ++k) {
+		probs[k] /= sum_exp;
+		ans.distribution.emplace_back(disp_opts[k], probs[k]);
+		if (probs[k] > probs[best_k]) {
+			best_k = k;
+		}
+	}
+	ans.choice = disp_opts[best_k];
+	ans.probability = probs[best_k];
+}
+
 void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_map<string, string> &col_comments,
-                                 DecideQuestion &q, vector<string> &raw_opts_out) {
+                                 const unordered_map<string, string> &alias_to_table, DecideQuestion &q,
+                                 vector<string> &raw_opts_out) {
 	raw_opts_out = s.options;
 	q.kind = "choice";
 	q.options.clear();
 	const string sname = StringUtil::Lower(s.slot_name);
 
 	if (s.kind == DecideSlotKind::CALL_CHOICE) {
-		q.instruction = "Which aggregation does the user ask for?";
+		q.instruction = "Which SQL aggregation function should compute the metric?";
 		for (const auto &opt : s.options) {
 			const string u = StringUtil::Upper(opt);
 			if (u == "SUM") {
@@ -1199,11 +1890,11 @@ void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_ma
 			} else if (u == "AVG") {
 				q.options.push_back("average / mean");
 			} else if (u == "MIN") {
-				q.options.push_back("minimum / lowest");
+				q.options.push_back("minimum");
 			} else if (u == "MAX") {
-				q.options.push_back("maximum / highest");
+				q.options.push_back("maximum");
 			} else if (u == "COUNT") {
-				q.options.push_back("count of rows");
+				q.options.push_back("count / how many");
 			} else if (u == "MEDIAN") {
 				q.options.push_back("median");
 			} else {
@@ -1272,7 +1963,7 @@ void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_ma
 		q.instruction = "Which grouping dimension ('by X' or 'per X') does the user ask for?";
 		for (const auto &opt : s.options) {
 			q.options.push_back(IsNoneLiteral(opt) ? "NONE (no grouping dimension)"
-			                                       : HumanizeColumnOption(opt, col_comments));
+			                                       : HumanizeColumnOption(opt, col_comments, alias_to_table));
 		}
 		return;
 	}
@@ -1281,7 +1972,7 @@ void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_ma
 		q.instruction = (sname == "metric") ? "Which numeric column does the user want to measure?"
 		                                    : "Which numeric column does the user filter on?";
 		for (const auto &opt : s.options) {
-			q.options.push_back(HumanizeColumnOption(opt, col_comments));
+			q.options.push_back(HumanizeColumnOption(opt, col_comments, alias_to_table));
 		}
 		return;
 	}
@@ -1337,7 +2028,10 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	string template_sql;
 	string schema_context;
 	unordered_map<string, string> col_comments;
+	unordered_map<string, string> alias_to_table;
 	double stage1_conf = 1.0;
+	const bool is_stub_model = StringUtil::CIEquals(entry.provider, "stub");
+	const PromptClauseCues clause_cues = ExtractPromptClauseCues(options.prompt);
 
 	if (options.template_sql.has_value() && !options.template_sql->empty()) {
 		template_sql = *options.template_sql;
@@ -1393,7 +2087,16 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					q.instruction = "Which table best answers the question?";
 					q.options = opt_names;
 					auto answers = DecideEvaluate(context, entry, state_os.str(), {q}, "decide_sql", options.local_only);
-					const auto &ans = answers[0];
+					DecideAnswer ans = answers[0];
+					if (!is_stub_model) {
+						vector<double> rel_priors;
+						rel_priors.reserve(end - start);
+						for (idx_t j = start; j < end; j++) {
+							rel_priors.push_back(
+							    ScoreRelationLexicalMatch(options.prompt, clause_cues, relations[candidates[j]], relations));
+						}
+						FuseChoiceDistributionWithPrior(ans, opt_names, rel_priors, 0.8);
+					}
 					if (is_final_round) {
 						final_ans = ans;
 					}
@@ -1461,7 +2164,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			}
 		}
 
-		if (options.scope.sample_values) {
+		const bool do_sample = options.sample_values_explicit ? options.scope.sample_values : true;
+		if (do_sample) {
 			DecidePopulateSampleValues(context, winner, options.scope.sample_limit);
 			for (auto &nb : fk_neighbors) {
 				DecidePopulateSampleValues(context, nb, options.scope.sample_limit);
@@ -1469,13 +2173,18 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		}
 
 		template_sql = SynthesizeTablePegTemplate(winner, fk_neighbors, options.scope);
+		alias_to_table["t0"] = winner.name;
 		schema_context = winner.OptionDescription();
 		for (const auto &col : winner.columns) {
 			if (!col.comment.empty()) {
 				col_comments[StringUtil::Lower(col.name)] = col.comment;
 			}
 		}
+		idx_t nb_alias_idx = 1;
 		for (const auto &nb : fk_neighbors) {
+			if (!StringUtil::CIEquals(nb.qualified_sql, winner.qualified_sql)) {
+				alias_to_table["t" + std::to_string(nb_alias_idx++)] = nb.name;
+			}
 			schema_context += "\nRelated table: " + nb.OptionDescription();
 			for (const auto &col : nb.columns) {
 				if (!col.comment.empty()) {
@@ -1539,8 +2248,118 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		const auto &s = m.slot;
 		if (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.subquery_options.empty()) {
 			mark_parent_false(m);
+		} else if (s.kind == DecideSlotKind::CHOICE_EXPR) {
+			const string sname = StringUtil::Lower(s.slot_name);
+			// Synthesized categorical string filter (?filter_<col>['v1', 'v2', ...]):
+			// prune optional predicate when zero sample literals appear in the prompt;
+			// pre-resolve child literal when a unique sample literal appears in the prompt.
+			if (!m.parent_optional_id.empty() && StringUtil::StartsWith(sname, "filter_") && !s.options.empty()) {
+				bool all_quoted = true;
+				for (const auto &opt : s.options) {
+					if (!IsSingleQuotedSqlLiteral(opt)) {
+						all_quoted = false;
+						break;
+					}
+				}
+				if (all_quoted) {
+					vector<string> matched_opts;
+					for (const auto &opt : s.options) {
+						if (PromptContainsLiteralValue(options.prompt, opt)) {
+							matched_opts.push_back(opt);
+						}
+					}
+					if (matched_opts.empty()) {
+						mark_parent_false(m);
+					} else if (matched_opts.size() == 1) {
+						ResolvedSlotValue rv;
+						rv.chosen_str = matched_opts[0];
+						resolved[s.sentinel_id] = std::move(rv);
+						// Unique categorical sample value explicitly appears in prompt -> activate parent filter.
+						if (!is_stub_model && !resolved.count(m.parent_optional_id)) {
+							ResolvedSlotValue prv;
+							prv.active = true;
+							prv.bool_val = true;
+							prv.chosen_str = "true";
+							resolved[m.parent_optional_id] = std::move(prv);
+						}
+					}
+				}
+			}
+			// Time-period slot (?period[NONE, date_trunc(...)]): honor explicit suggested_grain or omit when no
+			// temporal-grouping cue exists outside consumed date-filter spans.
+			bool looks_like_period = (sname == "period");
+			if (!looks_like_period) {
+				for (const auto &opt : s.options) {
+					if (StringUtil::Lower(opt).find("date_trunc(") != string::npos) {
+						looks_like_period = true;
+						break;
+					}
+				}
+			}
+			if (looks_like_period && s.allow_none && !resolved.count(s.sentinel_id)) {
+				if (!literals.suggested_grain.empty()) {
+					const string grain_needle = "'" + StringUtil::Lower(literals.suggested_grain) + "'";
+					string grain_match;
+					for (const auto &opt : s.options) {
+						if (StringUtil::Lower(opt).find(grain_needle) != string::npos) {
+							grain_match = opt;
+							break;
+						}
+					}
+					if (!grain_match.empty()) {
+						ResolvedSlotValue rv;
+						rv.chosen_str = grain_match;
+						resolved[s.sentinel_id] = std::move(rv);
+					}
+				} else if (!PromptHasTemporalGroupingCue(options.prompt, literals)) {
+					for (const auto &opt : s.options) {
+						if (IsNoneLiteral(opt)) {
+							ResolvedSlotValue rv;
+							rv.chosen_str = opt;
+							resolved[s.sentinel_id] = std::move(rv);
+							break;
+						}
+					}
+				}
+			}
 		} else if (s.kind == DecideSlotKind::TYPED_LITERAL) {
-			if (s.typed_kind == "DATE") {
+			if (s.typed_kind == "BOOL") {
+				const string sname = StringUtil::Lower(s.slot_name);
+				if (!m.parent_optional_id.empty() && StringUtil::StartsWith(sname, "filter_")) {
+					if (!PromptMentionsBoolColumn(options.prompt, sname)) {
+						mark_parent_false(m);
+					} else {
+						bool bval = !PromptHasNegatedBoolCue(options.prompt, sname);
+						ResolvedSlotValue rv;
+						rv.bool_val = bval;
+						rv.chosen_str = bval ? "true" : "false";
+						rv.expr_override = duckdb_compat::ParsedConstant(Value::BOOLEAN(bval));
+						resolved[s.sentinel_id] = std::move(rv);
+						if (!is_stub_model && !resolved.count(m.parent_optional_id)) {
+							ResolvedSlotValue prv;
+							prv.active = true;
+							prv.bool_val = true;
+							prv.chosen_str = "true";
+							resolved[m.parent_optional_id] = std::move(prv);
+						}
+					}
+				} else if (!is_stub_model && !m.parent_optional_id.empty() &&
+				           PromptMentionsBoolColumn(options.prompt, sname)) {
+					bool bval = !PromptHasNegatedBoolCue(options.prompt, sname);
+					ResolvedSlotValue rv;
+					rv.bool_val = bval;
+					rv.chosen_str = bval ? "true" : "false";
+					rv.expr_override = duckdb_compat::ParsedConstant(Value::BOOLEAN(bval));
+					resolved[s.sentinel_id] = std::move(rv);
+					if (!resolved.count(m.parent_optional_id)) {
+						ResolvedSlotValue prv;
+						prv.active = true;
+						prv.bool_val = true;
+						prv.chosen_str = "true";
+						resolved[m.parent_optional_id] = std::move(prv);
+					}
+				}
+			} else if (s.typed_kind == "DATE") {
 				if (literals.date_spans.empty()) {
 					mark_parent_false(m);
 				} else if (literals.date_spans.size() == 1) {
@@ -1608,6 +2427,127 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		}
 	}
 
+	// Deduplicate synthesized string filters when the exact same literal value matched multiple columns
+	// on the same table (e.g. 'billing' present in both `team` and `team_pred`): prefer the cleaner/shorter
+	// primary column unless the prompt explicitly mentions the secondary column name.
+	if (!is_stub_model) {
+		unordered_map<string, vector<idx_t>> lit_to_filter_metas;
+		for (idx_t i = 0; i < metas.size(); ++i) {
+			const auto &m = metas[i];
+			const string sname = StringUtil::Lower(m.slot.slot_name);
+			if (m.slot.kind == DecideSlotKind::CHOICE_EXPR && !m.parent_optional_id.empty() &&
+			    StringUtil::StartsWith(sname, "filter_")) {
+				auto it = resolved.find(m.slot.sentinel_id);
+				if (it != resolved.end() && IsSingleQuotedSqlLiteral(it->second.chosen_str)) {
+					lit_to_filter_metas[StringUtil::Lower(it->second.chosen_str)].push_back(i);
+				}
+			}
+		}
+		for (const auto &kv : lit_to_filter_metas) {
+			if (kv.second.size() < 2) {
+				continue;
+			}
+			// Score each competing filter column: prefer explicitly mentioned column name, then shorter/fewer-token name
+			idx_t best_idx = kv.second[0];
+			auto col_rank = [&](idx_t midx) {
+				string cname = StringUtil::Lower(metas[midx].slot.slot_name);
+				if (StringUtil::StartsWith(cname, "filter_")) {
+					cname = cname.substr(7);
+				}
+				auto ctoks = TokenizePromptWords(SplitIdentifierToWords(cname));
+				auto ptoks = TokenizePromptWords(options.prompt);
+				int mentioned = 0;
+				for (const auto &ct : ctoks) {
+					for (const auto &pt : ptoks) {
+						if (ct.size() >= 3 && (pt == ct || SingularizeWord(pt) == SingularizeWord(ct))) {
+							mentioned++;
+							break;
+						}
+					}
+				}
+				// Higher is better: explicit mention, then fewer tokens (e.g. `team` over `team_pred`), then shorter name
+				return std::make_tuple(mentioned, -static_cast<int>(ctoks.size()), -static_cast<int>(cname.size()));
+			};
+			auto best_rank = col_rank(best_idx);
+			for (size_t k = 1; k < kv.second.size(); ++k) {
+				auto r = col_rank(kv.second[k]);
+				if (r > best_rank) {
+					best_rank = r;
+					best_idx = kv.second[k];
+				}
+			}
+			for (idx_t midx : kv.second) {
+				if (midx != best_idx) {
+					mark_parent_false(metas[midx]);
+					resolved.erase(metas[midx].parent_optional_id);
+				}
+			}
+		}
+	}
+
+	// Deterministic activation for unambiguous single optional clauses backed by explicit prompt literals:
+	// - single date-range optional clause when exactly 1 date span was extracted (e.g. "in 2025", "from March to May 2025")
+	// - single LIMIT? ?top_n:NUMBER optional clause when an explicit limit cue ("top 3", "limit 5") matched
+	// - single numeric threshold optional clause when a threshold cue ("over 500", ">= 5") matched
+	{
+		vector<string> active_date_opts;
+		vector<string> active_limit_opts;
+		vector<string> active_thresh_opts;
+		unordered_set<string> seen_date_opt, seen_limit_opt, seen_thresh_opt;
+		for (const auto &m : metas) {
+			if (m.parent_optional_id.empty()) {
+				continue;
+			}
+			auto pit = id_to_meta.find(m.parent_optional_id);
+			if (pit == id_to_meta.end() || metas[pit->second].force_false) {
+				continue;
+			}
+			const auto &ps = metas[pit->second].slot;
+			if (m.slot.kind == DecideSlotKind::TYPED_LITERAL && m.slot.typed_kind == "DATE" &&
+			    literals.date_spans.size() == 1 && resolved.count(m.slot.sentinel_id)) {
+				if (seen_date_opt.insert(ps.sentinel_id).second) {
+					active_date_opts.push_back(ps.sentinel_id);
+				}
+			} else if (m.slot.kind == DecideSlotKind::TYPED_LITERAL && m.slot.typed_kind == "NUMBER" &&
+			           ps.kind == DecideSlotKind::OPTIONAL_LIMIT && has_limit_num) {
+				if (seen_limit_opt.insert(ps.sentinel_id).second) {
+					active_limit_opts.push_back(ps.sentinel_id);
+				}
+			} else if (m.slot.kind == DecideSlotKind::TYPED_LITERAL && m.slot.typed_kind == "NUMBER" &&
+			           (ps.kind == DecideSlotKind::OPTIONAL_WHERE || ps.kind == DecideSlotKind::OPTIONAL_AND) &&
+			           has_filter_num) {
+				bool has_thresh_cue = false;
+				for (const auto &n : literals.numbers) {
+					if (!n.looks_like_limit && NumberHasThresholdCue(n)) {
+						has_thresh_cue = true;
+						break;
+					}
+				}
+				if (has_thresh_cue && seen_thresh_opt.insert(ps.sentinel_id).second) {
+					active_thresh_opts.push_back(ps.sentinel_id);
+				}
+			}
+		}
+		auto activate_opt = [&](const string &opt_id) {
+			if (!resolved.count(opt_id)) {
+				ResolvedSlotValue rv;
+				rv.active = true;
+				rv.bool_val = true;
+				rv.chosen_str = "true";
+				resolved[opt_id] = std::move(rv);
+			}
+		};
+		if (active_date_opts.size() == 1) {
+			activate_opt(active_date_opts[0]);
+		}
+		if (active_limit_opts.size() == 1) {
+			activate_opt(active_limit_opts[0]);
+		}
+		if (active_thresh_opts.size() == 1) {
+			activate_opt(active_thresh_opts[0]);
+		}
+	}
+
 	// Build batched DecideEvaluate questions for all active unresolved slots
 	vector<DecideQuestion> batch;
 	vector<idx_t> batch_meta_idx;
@@ -1665,7 +2605,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				rv.chosen_str = s.options[0];
 				resolved[s.sentinel_id] = std::move(rv);
 			} else if (s.options.size() >= 2) {
-				BuildSemanticChoiceQuestion(s, col_comments, q, raw_opts);
+				BuildSemanticChoiceQuestion(s, col_comments, alias_to_table, q, raw_opts);
 				add = true;
 			}
 			break;
@@ -1764,10 +2704,11 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		(void)schema_context;
 
 		batch_answers = DecideEvaluate(context, entry, state_os.str(), batch, "decide_sql", options.local_only);
+		bool agg_resolved_to_count = false;
 		for (idx_t i = 0; i < batch.size() && i < batch_answers.size(); i++) {
 			const auto &m = metas[batch_meta_idx[i]];
 			const auto &s = m.slot;
-			const auto &ans = batch_answers[i];
+			DecideAnswer ans = batch_answers[i];
 			ResolvedSlotValue rv;
 			rv.probability = ans.probability;
 			if (batch[i].kind == "noul") {
@@ -1780,10 +2721,60 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					rv.expr_override = duckdb_compat::ParsedConstant(Value::BOOLEAN(rv.bool_val));
 				}
 			} else {
-				// Strictly map model choice back to declared raw SQL option (security: never trust arbitrary strings)
-				string validated_choice;
 				const auto &disp_opts = batch[i].options;
 				const auto &raw_opts = batch_raw_options[i];
+				const string sname = StringUtil::Lower(s.slot_name);
+
+				// Generalizable Bayesian schema-linking fusion for non-stub decision models
+				double max_col_lex = 0.0;
+				if (!is_stub_model && disp_opts.size() == raw_opts.size() && disp_opts.size() >= 2) {
+					vector<double> priors(raw_opts.size(), 0.0);
+					double lambda = 0.0;
+					if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
+					    !clause_cues.grouping_phrase.empty()) {
+						for (size_t k = 0; k < raw_opts.size(); ++k) {
+							priors[k] = ScoreColumnLexicalMatch(clause_cues.grouping_phrase, raw_opts[k],
+							                                    alias_to_table, col_comments);
+							max_col_lex = std::max(max_col_lex, priors[k]);
+						}
+						if (max_col_lex >= 2.0) {
+							for (size_t k = 0; k < raw_opts.size(); ++k) {
+								if (IsNoneLiteral(raw_opts[k])) {
+									priors[k] = -2.5;
+								}
+							}
+						}
+						lambda = 1.25;
+					} else if (s.kind == DecideSlotKind::CHOICE_EXPR &&
+					           (sname == "metric" || sname == "filter_metric") &&
+					           !clause_cues.metric_phrase.empty()) {
+						for (size_t k = 0; k < raw_opts.size(); ++k) {
+							priors[k] = ScoreColumnLexicalMatch(clause_cues.metric_phrase, raw_opts[k], alias_to_table,
+							                                    col_comments);
+							max_col_lex = std::max(max_col_lex, priors[k]);
+						}
+						lambda = 1.15;
+					} else if (s.kind == DecideSlotKind::CALL_CHOICE) {
+						for (size_t k = 0; k < raw_opts.size(); ++k) {
+							priors[k] = ScoreAggLexicalPrior(options.prompt, raw_opts[k],
+							                                 !clause_cues.grouping_phrase.empty());
+						}
+						lambda = 1.0;
+					} else if (s.kind == DecideSlotKind::ORDER_DIRECTION) {
+						for (size_t k = 0; k < raw_opts.size(); ++k) {
+							priors[k] = ScoreOrderDirectionPrior(options.prompt, raw_opts[k]);
+						}
+						lambda = 1.0;
+					}
+					if (lambda > 0.0) {
+						FuseChoiceDistributionWithPrior(ans, disp_opts, priors, lambda);
+						batch_answers[i] = ans;
+						rv.probability = ans.probability;
+					}
+				}
+
+				// Strictly map model choice back to declared raw SQL option (security: never trust arbitrary strings)
+				string validated_choice;
 				for (idx_t k = 0; k < disp_opts.size() && k < raw_opts.size(); k++) {
 					if (disp_opts[k] == ans.choice || StringUtil::CIEquals(disp_opts[k], ans.choice) ||
 					    raw_opts[k] == ans.choice || StringUtil::CIEquals(raw_opts[k], ans.choice)) {
@@ -1797,8 +2788,58 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					    ans.choice, s.slot_name.empty() ? s.sentinel_id : s.slot_name);
 				}
 
+				// Safety check: if the prompt explicitly asked to group "by <X>" and ZERO schema columns matched <X>,
+				// verify via a focused synonym check that the chosen column genuinely corresponds to <X> rather than
+				// silently dropping or hallucinating an unrelated column.
+				if (!is_stub_model && s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
+				    !clause_cues.grouping_phrase.empty() && max_col_lex <= 0.0 && options.min_confidence > 0.0) {
+					bool has_content_tok = false;
+					for (const auto &t : TokenizePromptWords(clause_cues.grouping_phrase)) {
+						if (!IsGenericQueryWord(t) && !IsAllDigits(t) && t.size() >= 2) {
+							has_content_tok = true;
+							break;
+						}
+					}
+					if (has_content_tok) {
+						bool reject_unmatched = IsNoneLiteral(validated_choice);
+						double reject_conf = ans.probability;
+						if (!reject_unmatched) {
+							DecideQuestion syn_q;
+							syn_q.id = "verify_dim_match";
+							syn_q.kind = "noul";
+							const string hcol = HumanizeColumnOption(validated_choice, col_comments, alias_to_table);
+							syn_q.instruction = "This refers to " + hcol + ".";
+							auto syn_ans = DecideEvaluate(context, entry, clause_cues.grouping_phrase, {syn_q},
+							                              "decide_sql", options.local_only);
+							if (syn_ans[0].probability < 0.55) {
+								reject_unmatched = true;
+								reject_conf = syn_ans[0].probability;
+							}
+						}
+						if (reject_unmatched) {
+							result.status = "needs_clarification";
+							result.has_sql = false;
+							result.has_clarification = true;
+							result.confidence = reject_conf;
+							result.clarification = "Requested grouping '" + clause_cues.grouping_phrase +
+							                       "' did not match any column in the selected table. Please clarify.";
+							result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers);
+							return result;
+						}
+					}
+				}
+
+				if (s.kind == DecideSlotKind::CALL_CHOICE && StringUtil::CIEquals(validated_choice, "COUNT")) {
+					agg_resolved_to_count = true;
+				}
+
 				// Stage 2 near-tie detection on active required multi-option slots
+				// (skip ?metric when its enclosing ?agg already chose COUNT -> rewritten to COUNT(*))
+				const bool skip_metric_under_count =
+				    agg_resolved_to_count && s.kind == DecideSlotKind::CHOICE_EXPR &&
+				    StringUtil::CIEquals(s.slot_name, "metric");
 				bool is_required_choice =
+				    !skip_metric_under_count &&
 				    (s.kind == DecideSlotKind::TABLE_CHOICE || s.kind == DecideSlotKind::CALL_CHOICE ||
 				     (s.kind == DecideSlotKind::CHOICE_EXPR && !s.allow_none) ||
 				     (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.parent_optional_id.empty()));
@@ -1829,7 +2870,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				}
 
 				rv.chosen_str = validated_choice;
-				prob_sum += ans.probability;
+				if (!skip_metric_under_count) {
+					prob_sum += ans.probability;
+				}
 				if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "NUMBER") {
 					for (const auto &n : literals.numbers) {
 						string label = n.context_hint.empty() ? n.raw : n.context_hint;
@@ -1858,24 +2901,119 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					rv.expr_override = duckdb_compat::ParsedConstant(Value(validated_choice));
 				}
 			}
-			prob_count++;
+			if (!(agg_resolved_to_count && s.kind == DecideSlotKind::CHOICE_EXPR &&
+			      StringUtil::CIEquals(s.slot_name, "metric"))) {
+				prob_count++;
+			}
 			resolved[s.sentinel_id] = std::move(rv);
+		}
+	}
+
+	// Relational consistency hygiene on synthesized queries:
+	// 1. If ?dim chose a boolean column C, deactivate any synthesized boolean equality filter on C (avoid GROUP BY C + WHERE C = true).
+	// 2. If ?dim or an active filter references a joined alias (t1, t2, ...), ensure that OPTIONAL_JOIN is kept.
+	if (!options.template_sql.has_value()) {
+		string chosen_dim_col;
+		unordered_set<string> referenced_join_aliases;
+		for (const auto &m : metas) {
+			auto it = resolved.find(m.slot.sentinel_id);
+			if (it == resolved.end()) {
+				continue;
+			}
+			if (m.slot.kind == DecideSlotKind::CHOICE_EXPR && StringUtil::CIEquals(m.slot.slot_name, "dim") &&
+			    !IsNoneLiteral(it->second.chosen_str)) {
+				auto dot = it->second.chosen_str.rfind('.');
+				string col = (dot != string::npos) ? it->second.chosen_str.substr(dot + 1) : it->second.chosen_str;
+				chosen_dim_col = StringUtil::Lower(StripOuterQuotes(col));
+				string al = ExtractTableAliasPrefix(it->second.chosen_str);
+				if (!al.empty() && al != "t0") {
+					referenced_join_aliases.insert(al);
+				}
+			}
+			if ((m.slot.kind == DecideSlotKind::OPTIONAL_WHERE || m.slot.kind == DecideSlotKind::OPTIONAL_AND) &&
+			    it->second.bool_val) {
+				for (const auto &kv : alias_to_table) {
+					if (kv.first != "t0" &&
+					    StringUtil::Lower(m.slot.clause_sql).find(kv.first + ".") != string::npos) {
+						referenced_join_aliases.insert(kv.first);
+					}
+				}
+			}
+		}
+		if (!chosen_dim_col.empty()) {
+			for (const auto &m : metas) {
+				if (m.slot.kind == DecideSlotKind::TYPED_LITERAL && m.slot.typed_kind == "BOOL" &&
+				    !m.parent_optional_id.empty()) {
+					string sname = StringUtil::Lower(m.slot.slot_name);
+					if (StringUtil::StartsWith(sname, "filter_")) {
+						sname = sname.substr(7);
+					}
+					if (sname == chosen_dim_col) {
+						auto pit = resolved.find(m.parent_optional_id);
+						if (pit != resolved.end()) {
+							pit->second.bool_val = false;
+							pit->second.active = false;
+							pit->second.chosen_str = "false";
+						}
+					}
+				}
+			}
+		}
+		if (!referenced_join_aliases.empty()) {
+			for (const auto &m : metas) {
+				if (m.slot.kind != DecideSlotKind::OPTIONAL_JOIN) {
+					continue;
+				}
+				auto it = resolved.find(m.slot.sentinel_id);
+				if (it != resolved.end() && !it->second.bool_val) {
+					string lclause = StringUtil::Lower(m.slot.clause_sql);
+					for (const auto &al : referenced_join_aliases) {
+						if (lclause.find("as " + al) != string::npos || lclause.find(al + ".") != string::npos) {
+							it->second.bool_val = true;
+							it->second.active = true;
+							it->second.chosen_str = "true";
+							break;
+						}
+					}
+				}
+			}
 		}
 	}
 
 	result.confidence = prob_count > 0 ? (prob_sum / static_cast<double>(prob_count)) : 1.0;
 
 	// Record slot bindings for inspection
+	bool is_synthesized_count = false;
+	if (!options.template_sql.has_value()) {
+		for (const auto &m : metas) {
+			if (m.slot.kind == DecideSlotKind::CALL_CHOICE) {
+				auto it = resolved.find(m.slot.sentinel_id);
+				if (it != resolved.end() && StringUtil::CIEquals(it->second.chosen_str, "COUNT")) {
+					is_synthesized_count = true;
+				}
+			}
+		}
+	}
 	for (const auto &m : metas) {
+		if (!m.parent_optional_id.empty()) {
+			auto pit = resolved.find(m.parent_optional_id);
+			if (pit != resolved.end() && !pit->second.bool_val) {
+				continue;
+			}
+		}
 		auto it = resolved.find(m.slot.sentinel_id);
 		if (it != resolved.end()) {
+			if (is_synthesized_count && m.slot.kind == DecideSlotKind::CHOICE_EXPR &&
+			    StringUtil::CIEquals(m.slot.slot_name, "metric")) {
+				continue;
+			}
 			string key = m.slot.slot_name.empty() ? m.slot.sentinel_id : m.slot.slot_name;
 			result.slots.emplace_back(key, it->second.chosen_str);
 		}
 	}
 
 	// Specialize the SelectStatement AST
-	SpecializerState st {context, resolved};
+	SpecializerState st {context, resolved, !options.template_sql.has_value()};
 	if (parsed.statement->node) {
 		SpecializeQueryNode(*parsed.statement->node, st);
 		if (parsed.statement->node->type == QueryNodeType::SELECT_NODE &&

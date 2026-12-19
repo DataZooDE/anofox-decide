@@ -127,6 +127,32 @@ WITH archived AS (
 SELECT * FROM archived;
 
 -- ---------------------------------------------------------------------------
+-- 6. Zero-template Support Inbox Triage analytics (multi-column & boolean filters)
+--    Inspired by anofox-visualization's 'can-a-model-triage-the-support-inbox'
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE TABLE support_tickets (
+    ticket_id         INTEGER PRIMARY KEY,
+    created_at        DATE NOT NULL,
+    language          VARCHAR NOT NULL,
+    team              VARCHAR NOT NULL,
+    refund            BOOLEAN NOT NULL,
+    frustration_score DOUBLE NOT NULL
+);
+
+INSERT INTO support_tickets VALUES
+    (1, DATE '2025-03-05', 'English', 'billing', true,  0.88),
+    (2, DATE '2025-03-18', 'German',  'billing', true,  0.64),
+    (3, DATE '2025-04-02', 'French',  'billing', false, 0.45),
+    (4, DATE '2025-04-15', 'German',  'defect',  true,  0.90),
+    (5, DATE '2025-05-12', 'French',  'defect',  true,  0.76);
+
+DECIDE 'Average frustration score by language for billing'
+WITH (tables = ['support_tickets'], local_only = true);
+
+DECIDE 'Count of tickets by refund flag'
+WITH (tables = ['support_tickets'], local_only = true);
+
+-- ---------------------------------------------------------------------------
 -- Using DuckDB prior to 2.0 (e.g. DuckDB 1.5.6)?
 -- The PEG dialect requires DuckDB 2.0+, so use the portable table functions
 -- decide_sql(...) and decide_query(...) with template := $$...$$ instead —

@@ -22,6 +22,7 @@ struct DecideSqlOptions {
 	string model;
 	bool local_only = false;
 	DecideSqlScope scope;
+	bool sample_values_explicit = false;
 	double min_confidence = 0.65;
 	string reference_date_iso;
 	bool verify = true;

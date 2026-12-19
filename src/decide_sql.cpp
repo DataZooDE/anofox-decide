@@ -78,6 +78,7 @@ DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char
 			opts.min_confidence = RequireThresholdDouble(DoubleValue::Get(val), func_name);
 		} else if (key == "sample_values") {
 			opts.scope.sample_values = BooleanValue::Get(val);
+			opts.sample_values_explicit = true;
 		} else if (key == "sample_limit") {
 			auto lim = BigIntValue::Get(val);
 			if (lim > 0) {

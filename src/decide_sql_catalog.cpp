@@ -192,6 +192,45 @@ bool IsCategoricalNumericColumn(const DecideSqlRelation &rel, const DecideSqlCol
 	return false;
 }
 
+bool IsProseStringColumn(const DecideSqlColumn &col) {
+	if (col.category != "string") {
+		return false;
+	}
+	const string lower = StringUtil::Lower(col.name);
+	static const char *const kProseExact[] = {"text", "description", "body", "message", "notes", "comment", "content",
+	                                          "summary"};
+	for (const char *w : kProseExact) {
+		if (lower == w) {
+			return true;
+		}
+	}
+	static const char *const kProseSuffix[] = {"_text",  "_description", "_body",    "_message",
+	                                           "_notes", "_comment",     "_content", "_summary"};
+	for (const char *suf : kProseSuffix) {
+		if (StringUtil::EndsWith(lower, suf)) {
+			return true;
+		}
+	}
+	if (!col.sample_values.empty()) {
+		size_t total_len = 0;
+		for (const auto &sv : col.sample_values) {
+			total_len += sv.size();
+			if (sv.size() > 64 && sv.find(' ') != string::npos) {
+				return true;
+			}
+		}
+		if (total_len / col.sample_values.size() > 40) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool IsCategoricalStringColumn(const DecideSqlRelation &rel, const DecideSqlColumn &col) {
+	return col.category == "string" && !col.is_pk && !IsForeignKeyColumn(rel, col.name) && !IsIdLikeColumn(col.name) &&
+	       !IsProseStringColumn(col);
+}
+
 string MakeUniqueSlotName(const string &base_name, std::unordered_set<string> &used_names) {
 	string candidate = SanitizeSlotIdentifier(base_name);
 	if (used_names.insert(candidate).second) {
@@ -328,8 +367,9 @@ void DecidePopulateSampleValues(ClientContext &context, DecideSqlRelation &rel, 
 				continue;
 			}
 			const string qcol = QuoteIdent(col.name);
-			const string sql = "SELECT DISTINCT CAST(" + qcol + " AS VARCHAR) FROM " + rel.qualified_sql + " WHERE " +
-			                   qcol + " IS NOT NULL ORDER BY 1 LIMIT " + std::to_string(limit);
+			const string sql = "SELECT DISTINCT CAST(" + qcol + " AS VARCHAR) FROM (SELECT " + qcol + " FROM " +
+			                   rel.qualified_sql + " LIMIT 4096) AS __anofox_sample WHERE " + qcol +
+			                   " IS NOT NULL ORDER BY 1 LIMIT " + std::to_string(limit);
 			try {
 				auto res = sample_conn.Query(sql);
 				if (!res || res->HasError()) {
@@ -600,7 +640,12 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		if (!first_string && col.category == "string") {
 			first_string = &col;
 		}
-		if (col.category == "string" || col.category == "boolean") {
+		if (IsCategoricalStringColumn(primary, col)) {
+			add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
+		}
+	}
+	for (const auto &col : primary.columns) {
+		if (col.category == "boolean") {
 			add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
 		}
 	}
@@ -608,6 +653,13 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	for (const auto &col : primary.columns) {
 		if (IsCategoricalNumericColumn(primary, col)) {
 			add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
+		}
+	}
+	if (dim_candidates.empty()) {
+		for (const auto &col : primary.columns) {
+			if (col.category == "string") {
+				add_dim(primary_alias + "." + QuoteIdent(col.name), 14);
+			}
 		}
 	}
 
@@ -653,10 +705,21 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		if (dim_candidates.size() >= 18) {
 			break;
 		}
+		size_t added_for_neighbor = 0;
 		for (const auto &col : jn.rel->columns) {
-			if (col.category == "string") {
+			if (IsCategoricalStringColumn(*jn.rel, col) || col.category == "boolean") {
 				add_dim(jn.alias + "." + QuoteIdent(col.name), 18);
-				break;
+				if (++added_for_neighbor >= 4) {
+					break;
+				}
+			}
+		}
+		if (added_for_neighbor == 0) {
+			for (const auto &col : jn.rel->columns) {
+				if (col.category == "string") {
+					add_dim(jn.alias + "." + QuoteIdent(col.name), 18);
+					break;
+				}
 			}
 		}
 	}
@@ -720,14 +783,44 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 		fp << "] >= ?min_val:NUMBER";
 		predicates.push_back(fp.str());
 	}
-	if (first_string) {
+	size_t primary_str_filters = 0;
+	for (const auto &col : primary.columns) {
+		if (IsCategoricalStringColumn(primary, col)) {
+			predicates.push_back(BuildStringFilterPredicate(primary_alias, col, used_slot_names));
+			if (++primary_str_filters >= 5) {
+				break;
+			}
+		}
+	}
+	if (primary_str_filters == 0 && first_string) {
 		predicates.push_back(BuildStringFilterPredicate(primary_alias, *first_string, used_slot_names));
 	}
-	for (const auto &jn : joined_neighbors) {
-		for (const auto &col : jn.rel->columns) {
-			if (col.category == "string") {
-				predicates.push_back(BuildStringFilterPredicate(jn.alias, col, used_slot_names));
+	size_t primary_bool_filters = 0;
+	for (const auto &col : primary.columns) {
+		if (col.category == "boolean") {
+			const string slot_name = MakeUniqueSlotName(col.name, used_slot_names);
+			predicates.push_back(primary_alias + "." + QuoteIdent(col.name) + " = ?filter_" + slot_name + ":BOOL");
+			if (++primary_bool_filters >= 3) {
 				break;
+			}
+		}
+	}
+	for (const auto &jn : joined_neighbors) {
+		size_t nb_str_filters = 0;
+		for (const auto &col : jn.rel->columns) {
+			if (IsCategoricalStringColumn(*jn.rel, col)) {
+				predicates.push_back(BuildStringFilterPredicate(jn.alias, col, used_slot_names));
+				if (++nb_str_filters >= 2) {
+					break;
+				}
+			}
+		}
+		if (nb_str_filters == 0) {
+			for (const auto &col : jn.rel->columns) {
+				if (col.category == "string") {
+					predicates.push_back(BuildStringFilterPredicate(jn.alias, col, used_slot_names));
+					break;
+				}
 			}
 		}
 	}
