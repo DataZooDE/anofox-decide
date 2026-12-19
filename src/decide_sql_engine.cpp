@@ -1168,8 +1168,8 @@ vector<string> TokenizePromptWords(const string &text) {
 	string cur;
 	for (char c : text) {
 		unsigned char uc = static_cast<unsigned char>(c);
-		if (std::isalnum(uc)) {
-			cur.push_back(static_cast<char>(std::tolower(uc)));
+		if (std::isalnum(uc) || uc >= 0x80) {
+			cur.push_back(uc < 0x80 ? static_cast<char>(std::tolower(uc)) : c);
 		} else if (!cur.empty()) {
 			out.push_back(std::move(cur));
 			cur.clear();
@@ -1192,29 +1192,67 @@ string UnquoteSqlStringLiteral(const string &s) {
 	return StringUtil::Replace(s.substr(1, s.size() - 2), "''", "'");
 }
 
-bool PromptContainsLiteralValue(const string &prompt, const string &raw_sql_literal) {
+enum class LiteralMatchKind { NONE, POSITIVE, NEGATED };
+
+LiteralMatchKind MatchPromptLiteralValue(const string &prompt, const string &raw_sql_literal) {
 	const string val = StringUtil::Lower(UnquoteSqlStringLiteral(raw_sql_literal));
 	if (val.empty()) {
-		return false;
+		return LiteralMatchKind::NONE;
 	}
 	const string lp = StringUtil::Lower(prompt);
 	auto is_word = [](char c) {
 		unsigned char uc = static_cast<unsigned char>(c);
-		return std::isalnum(uc) != 0;
+		return std::isalnum(uc) != 0 || uc >= 0x80;
 	};
+	static const unordered_set<string> kNegWords = {"excluding", "exclude", "except",  "without", "not",
+	                                                "non",       "no",      "besides", "outside", "never"};
+	bool saw_positive = false;
+	bool saw_negated = false;
 	size_t pos = 0;
 	while ((pos = lp.find(val, pos)) != string::npos) {
 		bool left_ok = (pos == 0) || !is_word(lp[pos - 1]);
 		bool right_ok = (pos + val.size() >= lp.size()) || !is_word(lp[pos + val.size()]);
 		if (left_ok && right_ok) {
-			return true;
+			string prefix = lp.substr(0, pos);
+			bool neg = false;
+			if (prefix.find("!=") != string::npos || prefix.find("<>") != string::npos) {
+				// Only count != / <> if immediately preceding
+				string trimmed = prefix;
+				StringUtil::Trim(trimmed);
+				if (StringUtil::EndsWith(trimmed, "!=") || StringUtil::EndsWith(trimmed, "<>")) {
+					neg = true;
+				}
+			}
+			if (!neg) {
+				auto prev_toks = TokenizePromptWords(prefix);
+				size_t check_n = std::min<size_t>(prev_toks.size(), 3);
+				for (size_t k = 0; k < check_n; ++k) {
+					const string &pw = prev_toks[prev_toks.size() - 1 - k];
+					if (kNegWords.count(pw)) {
+						neg = true;
+						break;
+					}
+					if (pw == "than" && prev_toks.size() >= k + 2 && prev_toks[prev_toks.size() - 2 - k] == "other") {
+						neg = true;
+						break;
+					}
+				}
+			}
+			if (neg) {
+				saw_negated = true;
+			} else {
+				saw_positive = true;
+			}
 		}
 		pos += 1;
 	}
-	return false;
+	if (saw_negated) {
+		return LiteralMatchKind::NEGATED;
+	}
+	return saw_positive ? LiteralMatchKind::POSITIVE : LiteralMatchKind::NONE;
 }
 
-bool PromptMentionsBoolColumn(const string &prompt, const string &slot_name) {
+vector<string> ExtractBoolColumnRootTokens(const string &slot_name) {
 	string base = StringUtil::Lower(slot_name);
 	if (StringUtil::StartsWith(base, "filter_")) {
 		base = base.substr(7);
@@ -1226,20 +1264,51 @@ bool PromptMentionsBoolColumn(const string &prompt, const string &slot_name) {
 			break;
 		}
 	}
-	auto col_toks = TokenizePromptWords(SplitIdentifierToWords(base));
-	auto prompt_toks = TokenizePromptWords(prompt);
-	for (const auto &ct : col_toks) {
-		if (ct.size() < 2) {
-			continue;
+	return TokenizePromptWords(SplitIdentifierToWords(base));
+}
+
+// Match a boolean column root token `ct` against a prompt token `pt` using exact/singular
+// match plus forward-only English derivational morphology (e.g. fraud->fraudulent, prod->production,
+// refund->refunded). Never matches superlatives/comparatives (late->latest/later) or reverse prefixes
+// (overdue->over, production->product).
+bool BoolTokenMatchesPromptToken(const string &ct, const string &pt) {
+	if (ct.size() < 2 || pt.size() < 2) {
+		return false;
+	}
+	if (pt == ct || SingularizeWord(pt) == SingularizeWord(ct)) {
+		return true;
+	}
+	if (ct.size() < 4 || pt.size() <= ct.size()) {
+		return false;
+	}
+	static const unordered_set<string> kDerivSuffixes = {
+	    "s",   "es",   "ed",   "ing",  "ion",  "tion", "ation", "uction", "ulent",
+	    "al",  "ive",  "ly",   "able", "ible", "ity",  "ment",  "ness"};
+	if (StringUtil::StartsWith(pt, ct)) {
+		string suf = pt.substr(ct.size());
+		if (kDerivSuffixes.count(suf)) {
+			return true;
 		}
-		const string ct_sing = SingularizeWord(ct);
-		for (const auto &pt : prompt_toks) {
-			const string pt_sing = SingularizeWord(pt);
-			if (pt == ct || pt_sing == ct_sing) {
+	}
+	// Handle silent-'e' stem (e.g. active -> activated, escalate -> escalation)
+	if (ct.back() == 'e' && ct.size() >= 5) {
+		string stem = ct.substr(0, ct.size() - 1);
+		if (StringUtil::StartsWith(pt, stem)) {
+			string suf = pt.substr(stem.size());
+			if (kDerivSuffixes.count(suf)) {
 				return true;
 			}
-			// Match morphological derivatives like fraud/fraudulent, prod/production, refund/refunded.
-			if (ct.size() >= 4 && pt.size() >= 4 && (StringUtil::StartsWith(pt, ct) || StringUtil::StartsWith(ct, pt))) {
+		}
+	}
+	return false;
+}
+
+bool PromptMentionsBoolColumn(const string &prompt, const string &slot_name) {
+	auto col_toks = ExtractBoolColumnRootTokens(slot_name);
+	auto prompt_toks = TokenizePromptWords(prompt);
+	for (const auto &ct : col_toks) {
+		for (const auto &pt : prompt_toks) {
+			if (BoolTokenMatchesPromptToken(ct, pt)) {
 				return true;
 			}
 		}
@@ -1248,36 +1317,73 @@ bool PromptMentionsBoolColumn(const string &prompt, const string &slot_name) {
 }
 
 bool PromptHasNegatedBoolCue(const string &prompt, const string &slot_name) {
-	string base = StringUtil::Lower(slot_name);
-	if (StringUtil::StartsWith(base, "filter_")) {
-		base = base.substr(7);
-	}
-	static const char *const kBoolPrefixes[] = {"is_", "has_", "was_", "can_"};
-	for (const char *pfx : kBoolPrefixes) {
-		if (StringUtil::StartsWith(base, pfx)) {
-			base = base.substr(std::char_traits<char>::length(pfx));
-			break;
-		}
-	}
-	auto col_toks = TokenizePromptWords(SplitIdentifierToWords(base));
+	auto col_toks = ExtractBoolColumnRootTokens(slot_name);
 	auto prompt_toks = TokenizePromptWords(prompt);
 	for (size_t i = 0; i < prompt_toks.size(); ++i) {
 		const auto &pt = prompt_toks[i];
 		bool hit = false;
 		for (const auto &ct : col_toks) {
-			if (ct.size() >= 2 && (pt == ct || (ct.size() >= 4 && StringUtil::StartsWith(pt, ct)))) {
+			if (BoolTokenMatchesPromptToken(ct, pt)) {
 				hit = true;
 				break;
 			}
 		}
 		if (hit && i > 0) {
 			const auto &prev = prompt_toks[i - 1];
-			if (prev == "not" || prev == "non" || prev == "no" || prev == "without" || prev == "never") {
+			if (prev == "not" || prev == "non" || prev == "no" || prev == "without" || prev == "never" ||
+			    prev == "excluding" || prev == "except") {
 				return true;
 			}
 		}
 	}
 	return false;
+}
+
+string PromptOutsideMetricPhrase(const string &prompt, const string &metric_phrase) {
+	if (metric_phrase.empty()) {
+		return prompt;
+	}
+	auto ptoks = TokenizePromptWords(prompt);
+	auto mtoks = TokenizePromptWords(metric_phrase);
+	if (mtoks.empty() || mtoks.size() >= ptoks.size()) {
+		return "";
+	}
+	// Find first contiguous (modulo articles) occurrence of mtoks in ptoks and drop it
+	size_t match_start = ptoks.size();
+	size_t match_end = ptoks.size();
+	for (size_t i = 0; i < ptoks.size(); ++i) {
+		size_t pi = i;
+		size_t mi = 0;
+		while (pi < ptoks.size() && mi < mtoks.size()) {
+			if (ptoks[pi] == mtoks[mi]) {
+				++pi;
+				++mi;
+			} else if (ptoks[pi] == "the" || ptoks[pi] == "a" || ptoks[pi] == "an") {
+				++pi;
+			} else {
+				break;
+			}
+		}
+		if (mi == mtoks.size()) {
+			match_start = i;
+			match_end = pi;
+			break;
+		}
+	}
+	if (match_start == ptoks.size()) {
+		return prompt;
+	}
+	string out;
+	for (size_t i = 0; i < ptoks.size(); ++i) {
+		if (i >= match_start && i < match_end) {
+			continue;
+		}
+		if (!out.empty()) {
+			out.push_back(' ');
+		}
+		out += ptoks[i];
+	}
+	return out;
 }
 
 bool PromptHasTemporalGroupingCue(const string &prompt, const DecidePromptLiterals &literals) {
@@ -1292,7 +1398,7 @@ bool PromptHasTemporalGroupingCue(const string &prompt, const DecidePromptLitera
 	    "day",      "days",      "daily",    "week",   "weeks",    "weekly",  "month",     "months",
 	    "monthly",  "quarter",   "quarters", "quarterly", "year",  "years",   "yearly",    "annual",
 	    "annually", "date",      "dates",    "time",   "trend",    "trends",  "timeline",  "series",
-	    "history",  "historical", "period",  "periods", "overtime"};
+	    "history",  "historical", "period",  "periods"};
 	for (const auto &t : toks) {
 		if (kTimeGroupWords.count(t)) {
 			return true;
@@ -1359,6 +1465,26 @@ string HumanizeColumnOption(const string &raw_opt, const unordered_map<string, s
 	return label;
 }
 
+string SanitizeForNliPrompt(const string &raw, size_t max_len = 40) {
+	string out;
+	out.reserve(std::min(raw.size(), max_len));
+	for (char c : raw) {
+		unsigned char uc = static_cast<unsigned char>(c);
+		if (uc < 0x20 || uc == 0x7f) {
+			if (!out.empty() && out.back() != ' ') {
+				out.push_back(' ');
+			}
+		} else {
+			out.push_back(c);
+		}
+		if (out.size() >= max_len) {
+			break;
+		}
+	}
+	StringUtil::Trim(out);
+	return out;
+}
+
 string ReplaceSentinelCallsInClause(const string &sql, const string &fn_name, const vector<SlotMeta> &metas,
                                     const unordered_map<string, ResolvedSlotValue> &resolved) {
 	string out = sql;
@@ -1405,7 +1531,7 @@ string ReplaceSentinelCallsInClause(const string &sql, const string &fn_name, co
 			if (!slot_name.empty() && StringUtil::CIEquals(m.slot.slot_name, slot_name)) {
 				auto rit = resolved.find(m.slot.sentinel_id);
 				if (rit != resolved.end() && !rit->second.chosen_str.empty()) {
-					repl = rit->second.chosen_str;
+					repl = SanitizeForNliPrompt(rit->second.chosen_str, 40);
 					break;
 				}
 			}
@@ -1487,9 +1613,9 @@ struct PromptClauseCues {
 bool IsClauseStopWord(const string &w) {
 	static const unordered_set<string> kStop = {"in",    "for",     "from",   "over",  "above",  "under",  "below",
 	                                            "where", "with",    "during", "since", "between", "on",    "to",
-	                                            "and",   "brings",  "has",    "have",  "is",     "are",    "that",
-	                                            "who",   "by",      "per",    "each",  "than",   "at",     "last",
-	                                            "past",  "this",    "next"};
+	                                            "and",   "has",     "have",   "is",    "are",    "that",   "who",
+	                                            "by",    "per",     "each",   "than",  "at",     "last",   "past",
+	                                            "this",  "next"};
 	return kStop.count(w) > 0;
 }
 
@@ -2026,7 +2152,6 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	auto entry = DecideResolveModel(context, "decide_sql", model_id, from_setting, options.local_only);
 
 	string template_sql;
-	string schema_context;
 	unordered_map<string, string> col_comments;
 	unordered_map<string, string> alias_to_table;
 	double stage1_conf = 1.0;
@@ -2068,6 +2193,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				candidates[i] = i;
 			}
 			DecideAnswer final_ans;
+			double final_max_rel_prior = 0.0;
 			while (candidates.size() > 1) {
 				vector<idx_t> next_round;
 				bool is_final_round = (candidates.size() <= STAGE1_CHUNK_SIZE);
@@ -2088,17 +2214,21 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					q.options = opt_names;
 					auto answers = DecideEvaluate(context, entry, state_os.str(), {q}, "decide_sql", options.local_only);
 					DecideAnswer ans = answers[0];
+					double round_max_prior = 0.0;
 					if (!is_stub_model) {
 						vector<double> rel_priors;
 						rel_priors.reserve(end - start);
 						for (idx_t j = start; j < end; j++) {
-							rel_priors.push_back(
-							    ScoreRelationLexicalMatch(options.prompt, clause_cues, relations[candidates[j]], relations));
+							double rp =
+							    ScoreRelationLexicalMatch(options.prompt, clause_cues, relations[candidates[j]], relations);
+							round_max_prior = std::max(round_max_prior, rp);
+							rel_priors.push_back(rp);
 						}
 						FuseChoiceDistributionWithPrior(ans, opt_names, rel_priors, 0.8);
 					}
 					if (is_final_round) {
 						final_ans = ans;
+						final_max_rel_prior = round_max_prior;
 					}
 					idx_t picked = candidates[start];
 					for (idx_t j = start; j < end; j++) {
@@ -2113,13 +2243,16 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			}
 			winner_idx = candidates[0];
 
-			// Near-tie detection on Stage 1
+			// Near-tie & vague-prompt detection on Stage 1:
+			// when zero table/column tokens match the prompt, require higher model confidence (>= 0.65)
+			// rather than guessing an arbitrary table out of a multi-table catalog.
 			vector<pair<string, double>> dist = final_ans.distribution;
 			std::sort(dist.begin(), dist.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
 			double top1 = dist.empty() ? final_ans.probability : dist[0].second;
 			double top2 = dist.size() >= 2 ? dist[1].second : 0.0;
 			stage1_conf = top1;
-			if (top1 - top2 < 0.08 || top1 < 0.40) {
+			const double stage1_min_top1 = (!is_stub_model && final_max_rel_prior <= 0.0) ? 0.65 : 0.40;
+			if (top1 - top2 < 0.08 || top1 < stage1_min_top1) {
 				result.status = "needs_clarification";
 				result.has_sql = false;
 				result.has_clarification = true;
@@ -2174,18 +2307,31 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 		template_sql = SynthesizeTablePegTemplate(winner, fk_neighbors, options.scope);
 		alias_to_table["t0"] = winner.name;
-		schema_context = winner.OptionDescription();
 		for (const auto &col : winner.columns) {
 			if (!col.comment.empty()) {
 				col_comments[StringUtil::Lower(col.name)] = col.comment;
 			}
 		}
+		auto has_fk_edge = [](const DecideSqlRelation &a, const DecideSqlRelation &b) {
+			auto check = [&](const vector<DecideSqlForeignKey> &edges) {
+				for (const auto &fk : edges) {
+					bool fwd = StringUtil::CIEquals(fk.from_relation, a.qualified_sql) &&
+					           StringUtil::CIEquals(fk.to_relation, b.qualified_sql);
+					bool rev = StringUtil::CIEquals(fk.from_relation, b.qualified_sql) &&
+					           StringUtil::CIEquals(fk.to_relation, a.qualified_sql);
+					if ((fwd || rev) && !fk.from_columns.empty() && !fk.to_columns.empty()) {
+						return true;
+					}
+				}
+				return false;
+			};
+			return check(a.foreign_keys) || check(b.foreign_keys);
+		};
 		idx_t nb_alias_idx = 1;
 		for (const auto &nb : fk_neighbors) {
-			if (!StringUtil::CIEquals(nb.qualified_sql, winner.qualified_sql)) {
+			if (!StringUtil::CIEquals(nb.qualified_sql, winner.qualified_sql) && has_fk_edge(winner, nb)) {
 				alias_to_table["t" + std::to_string(nb_alias_idx++)] = nb.name;
 			}
-			schema_context += "\nRelated table: " + nb.OptionDescription();
 			for (const auto &col : nb.columns) {
 				if (!col.comment.empty()) {
 					col_comments[StringUtil::Lower(col.name)] = col.comment;
@@ -2244,6 +2390,25 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		}
 	};
 
+	// Collect root tokens of numeric measure columns in ?metric[...] so a boolean filter whose name
+	// overlaps a measure column (e.g. `refund` vs `p_refund` in "Average refund probability by team")
+	// only matches outside the metric phrase rather than spuriously injecting WHERE refund = true.
+	unordered_set<string> metric_col_tokens;
+	for (const auto &m : metas) {
+		if (m.slot.kind == DecideSlotKind::CHOICE_EXPR && StringUtil::CIEquals(m.slot.slot_name, "metric")) {
+			for (const auto &opt : m.slot.options) {
+				auto dot = opt.rfind('.');
+				string col = StripOuterQuotes((dot != string::npos) ? opt.substr(dot + 1) : opt);
+				for (const auto &ct : TokenizePromptWords(SplitIdentifierToWords(col))) {
+					if (ct.size() >= 3) {
+						metric_col_tokens.insert(SingularizeWord(ct));
+					}
+				}
+			}
+		}
+	}
+	const string prompt_outside_metric = PromptOutsideMetricPhrase(options.prompt, clause_cues.metric_phrase);
+
 	for (auto &m : metas) {
 		const auto &s = m.slot;
 		if (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.subquery_options.empty()) {
@@ -2251,8 +2416,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		} else if (s.kind == DecideSlotKind::CHOICE_EXPR) {
 			const string sname = StringUtil::Lower(s.slot_name);
 			// Synthesized categorical string filter (?filter_<col>['v1', 'v2', ...]):
-			// prune optional predicate when zero sample literals appear in the prompt;
-			// pre-resolve child literal when a unique sample literal appears in the prompt.
+			// prune optional predicate when zero positive sample literals appear in the prompt (or negated);
+			// pre-resolve child literal when a unique positive sample literal appears in the prompt;
+			// only auto-activate parent optional when the literal is >= 3 chars and not a generic query word.
 			if (!m.parent_optional_id.empty() && StringUtil::StartsWith(sname, "filter_") && !s.options.empty()) {
 				bool all_quoted = true;
 				for (const auto &opt : s.options) {
@@ -2264,7 +2430,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				if (all_quoted) {
 					vector<string> matched_opts;
 					for (const auto &opt : s.options) {
-						if (PromptContainsLiteralValue(options.prompt, opt)) {
+						if (MatchPromptLiteralValue(options.prompt, opt) == LiteralMatchKind::POSITIVE) {
 							matched_opts.push_back(opt);
 						}
 					}
@@ -2274,8 +2440,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						ResolvedSlotValue rv;
 						rv.chosen_str = matched_opts[0];
 						resolved[s.sentinel_id] = std::move(rv);
-						// Unique categorical sample value explicitly appears in prompt -> activate parent filter.
-						if (!is_stub_model && !resolved.count(m.parent_optional_id)) {
+						const string unq = StringUtil::Lower(UnquoteSqlStringLiteral(matched_opts[0]));
+						if (!is_stub_model && unq.size() >= 3 && !IsGenericQueryWord(unq) &&
+						    !resolved.count(m.parent_optional_id)) {
 							ResolvedSlotValue prv;
 							prv.active = true;
 							prv.bool_val = true;
@@ -2325,11 +2492,21 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		} else if (s.kind == DecideSlotKind::TYPED_LITERAL) {
 			if (s.typed_kind == "BOOL") {
 				const string sname = StringUtil::Lower(s.slot_name);
+				// If the boolean root token overlaps a numeric measure column (e.g. `refund` vs `p_refund`),
+				// only treat mentions outside the metric phrase as boolean filter intent.
+				bool overlaps_metric = false;
+				for (const auto &bt : ExtractBoolColumnRootTokens(sname)) {
+					if (bt.size() >= 3 && metric_col_tokens.count(SingularizeWord(bt))) {
+						overlaps_metric = true;
+						break;
+					}
+				}
+				const string &bool_search_text = overlaps_metric ? prompt_outside_metric : options.prompt;
 				if (!m.parent_optional_id.empty() && StringUtil::StartsWith(sname, "filter_")) {
-					if (!PromptMentionsBoolColumn(options.prompt, sname)) {
+					if (!PromptMentionsBoolColumn(bool_search_text, sname)) {
 						mark_parent_false(m);
 					} else {
-						bool bval = !PromptHasNegatedBoolCue(options.prompt, sname);
+						bool bval = !PromptHasNegatedBoolCue(bool_search_text, sname);
 						ResolvedSlotValue rv;
 						rv.bool_val = bval;
 						rv.chosen_str = bval ? "true" : "false";
@@ -2344,8 +2521,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 						}
 					}
 				} else if (!is_stub_model && !m.parent_optional_id.empty() &&
-				           PromptMentionsBoolColumn(options.prompt, sname)) {
-					bool bval = !PromptHasNegatedBoolCue(options.prompt, sname);
+				           PromptMentionsBoolColumn(bool_search_text, sname)) {
+					bool bval = !PromptHasNegatedBoolCue(bool_search_text, sname);
 					ResolvedSlotValue rv;
 					rv.bool_val = bval;
 					rv.chosen_str = bval ? "true" : "false";
@@ -2478,8 +2655,18 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			}
 			for (idx_t midx : kv.second) {
 				if (midx != best_idx) {
-					mark_parent_false(metas[midx]);
-					resolved.erase(metas[midx].parent_optional_id);
+					const string &par_id = metas[midx].parent_optional_id;
+					bool shared_with_active_sibling = false;
+					for (idx_t j = 0; j < metas.size(); ++j) {
+						if (j != midx && metas[j].parent_optional_id == par_id && !metas[j].force_false) {
+							shared_with_active_sibling = true;
+							break;
+						}
+					}
+					if (!shared_with_active_sibling) {
+						mark_parent_false(metas[midx]);
+						resolved.erase(par_id);
+					}
 				}
 			}
 		}
@@ -2701,7 +2888,6 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		if (!literals.suggested_grain.empty()) {
 			state_os << " (time grain: " << literals.suggested_grain << ")";
 		}
-		(void)schema_context;
 
 		batch_answers = DecideEvaluate(context, entry, state_os.str(), batch, "decide_sql", options.local_only);
 		bool agg_resolved_to_count = false;
@@ -2811,7 +2997,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 							syn_q.instruction = "This refers to " + hcol + ".";
 							auto syn_ans = DecideEvaluate(context, entry, clause_cues.grouping_phrase, {syn_q},
 							                              "decide_sql", options.local_only);
-							if (syn_ans[0].probability < 0.55) {
+							if (!syn_ans.empty() && syn_ans[0].probability < 0.55) {
 								reject_unmatched = true;
 								reject_conf = syn_ans[0].probability;
 							}
@@ -2834,10 +3020,10 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				}
 
 				// Stage 2 near-tie detection on active required multi-option slots
-				// (skip ?metric when its enclosing ?agg already chose COUNT -> rewritten to COUNT(*))
+				// (skip ?metric only on zero-template synthesized queries where COUNT(?metric) -> COUNT(*))
 				const bool skip_metric_under_count =
-				    agg_resolved_to_count && s.kind == DecideSlotKind::CHOICE_EXPR &&
-				    StringUtil::CIEquals(s.slot_name, "metric");
+				    !options.template_sql.has_value() && agg_resolved_to_count &&
+				    s.kind == DecideSlotKind::CHOICE_EXPR && StringUtil::CIEquals(s.slot_name, "metric");
 				bool is_required_choice =
 				    !skip_metric_under_count &&
 				    (s.kind == DecideSlotKind::TABLE_CHOICE || s.kind == DecideSlotKind::CALL_CHOICE ||
@@ -2901,8 +3087,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					rv.expr_override = duckdb_compat::ParsedConstant(Value(validated_choice));
 				}
 			}
-			if (!(agg_resolved_to_count && s.kind == DecideSlotKind::CHOICE_EXPR &&
-			      StringUtil::CIEquals(s.slot_name, "metric"))) {
+			if (!(!options.template_sql.has_value() && agg_resolved_to_count &&
+			      s.kind == DecideSlotKind::CHOICE_EXPR && StringUtil::CIEquals(s.slot_name, "metric"))) {
 				prob_count++;
 			}
 			resolved[s.sentinel_id] = std::move(rv);

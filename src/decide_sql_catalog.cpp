@@ -154,15 +154,48 @@ bool IsForeignKeyColumn(const DecideSqlRelation &rel, const string &col_name) {
 
 bool IsIdLikeColumn(const string &col_name) {
 	const string lower = StringUtil::Lower(col_name);
-	if (lower == "id" || StringUtil::EndsWith(lower, "_id")) {
+	if (lower == "id" || lower == "uuid" || lower == "guid" || StringUtil::EndsWith(lower, "_id")) {
 		return true;
 	}
-	// Detect camelCase / PascalCase *ID or *Id (e.g. VendorID, RatecodeID, PULocationID)
-	// without matching English words like "paid", "valid", "solid".
+	// Detect camelCase / PascalCase *ID or *Id (e.g. VendorID, RatecodeID, PULocationID, userId)
+	// only when immediately preceded by a lowercase letter, digit, or underscore, avoiding English words
+	// like "paid", "valid", "solid", "FinancialAid", "LegalAid".
 	if (col_name.size() >= 3 && (StringUtil::EndsWith(col_name, "ID") || StringUtil::EndsWith(col_name, "Id"))) {
-		return true;
+		unsigned char prev = static_cast<unsigned char>(col_name[col_name.size() - 3]);
+		if (std::islower(prev) || std::isdigit(prev) || prev == '_') {
+			return true;
+		}
 	}
 	return false;
+}
+
+vector<string> SplitCatalogIdentTokens(const string &ident) {
+	vector<string> toks;
+	string cur;
+	auto flush = [&]() {
+		if (!cur.empty()) {
+			toks.push_back(std::move(cur));
+			cur.clear();
+		}
+	};
+	for (size_t i = 0; i < ident.size(); ++i) {
+		unsigned char uc = static_cast<unsigned char>(ident[i]);
+		if (ident[i] == '_' || ident[i] == '-' || ident[i] == ' ') {
+			flush();
+			continue;
+		}
+		if (i > 0 && std::isupper(uc)) {
+			unsigned char prev = static_cast<unsigned char>(ident[i - 1]);
+			bool prev_lower = std::islower(prev) != 0;
+			bool next_lower = (i + 1 < ident.size() && std::islower(static_cast<unsigned char>(ident[i + 1])) != 0);
+			if (prev_lower || (std::isupper(prev) && next_lower)) {
+				flush();
+			}
+		}
+		cur.push_back(static_cast<char>(std::tolower(uc)));
+	}
+	flush();
+	return toks;
 }
 
 bool IsIntegerTypeName(const string &type_name) {
@@ -180,12 +213,13 @@ bool IsCategoricalNumericColumn(const DecideSqlRelation &rel, const DecideSqlCol
 	if (col.is_pk || IsForeignKeyColumn(rel, col.name) || IsIdLikeColumn(col.name)) {
 		return true;
 	}
-	const string lower = StringUtil::Lower(col.name);
-	static const char *const kCatHints[] = {"type",   "code",     "flag",   "status", "category", "zone",
-	                                        "region", "country",  "vendor", "rate",   "payment",  "location",
-	                                        "class",  "group",    "tier",   "level",  "channel",  "kind"};
-	for (const char *hint : kCatHints) {
-		if (lower.find(hint) != string::npos) {
+	// Whole-token matching only (avoids false positives on measures like heart_rate, hourly_rate,
+	// payment_cents, stock_level, moderated_count).
+	static const std::unordered_set<string> kCatTokens = {
+	    "type", "code", "flag", "status", "category", "zone", "region", "country", "vendor", "location", "tier",
+	    "channel", "kind"};
+	for (const auto &tok : SplitCatalogIdentTokens(col.name)) {
+		if (kCatTokens.count(tok)) {
 			return true;
 		}
 	}

@@ -538,3 +538,47 @@ TEST_CASE("SynthesizeTablePegTemplate emits non-PK FK neighbor dims, multi-colum
 	REQUIRE(tpl.find("ticket_text") == string::npos);
 	REQUIRE(tpl.find("po_id") == string::npos);
 }
+
+TEST_CASE("SynthesizeTablePegTemplate keeps integer measures (heart_rate, stock_level, payment_cents, FinancialAid) in ?metric",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE TABLE clinical_ops (
+			patient_id INTEGER PRIMARY KEY,
+			ward VARCHAR,
+			heart_rate INTEGER,
+			hourly_rate INTEGER,
+			payment_cents INTEGER,
+			stock_level INTEGER,
+			moderated_count INTEGER,
+			FinancialAid INTEGER,
+			payment_type INTEGER
+		);
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.sample_values = false;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	auto *ops = FindRel(rels, "clinical_ops");
+	REQUIRE(ops != nullptr);
+	auto tpl = SynthesizeTablePegTemplate(*ops, {}, scope);
+
+	auto metric_pos = tpl.find("?metric[");
+	REQUIRE(metric_pos != string::npos);
+	auto metric_end = tpl.find("]", metric_pos);
+	string metric_slice = tpl.substr(metric_pos, metric_end - metric_pos);
+
+	REQUIRE_THAT(metric_slice, Contains("heart_rate"));
+	REQUIRE_THAT(metric_slice, Contains("hourly_rate"));
+	REQUIRE_THAT(metric_slice, Contains("payment_cents"));
+	REQUIRE_THAT(metric_slice, Contains("stock_level"));
+	REQUIRE_THAT(metric_slice, Contains("moderated_count"));
+	REQUIRE_THAT(metric_slice, Contains("FinancialAid"));
+	REQUIRE(metric_slice.find("payment_type") == string::npos);
+	REQUIRE(metric_slice.find("patient_id") == string::npos);
+}

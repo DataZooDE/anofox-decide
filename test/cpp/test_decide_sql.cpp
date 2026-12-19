@@ -685,4 +685,55 @@ TEST_CASE("ExecuteDecideSql rewrites synthesized COUNT to COUNT(*), deduplicates
 		REQUIRE(res.has_clarification);
 		REQUIRE(res.clarification.find("sales rep") != std::string::npos);
 	}
+
+	// 4. Repro 1: "Average refund probability by team" must NOT spuriously inject WHERE refund = true
+	//    (because "refund" only names the numeric metric p_refund, not a boolean filter)
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "Average refund probability by team";
+		opts.model = "mock_ent";
+		opts.verify = false;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql);
+		REQUIRE(res.status == "ok");
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("refund = true") == std::string::npos);
+		REQUIRE(res.sql.find("p_refund") != std::string::npos);
+	}
+
+	// 5. Repro 3: "Average frustration by language excluding billing" must NOT inject WHERE team = 'billing'
+	{
+		DecideSqlOptions opts;
+		opts.prompt = "Average frustration by language excluding billing";
+		opts.model = "mock_ent";
+		opts.verify = false;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql);
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("= 'billing'") == std::string::npos);
+	}
+
+	// 6. Repro 2: "Count of latest orders by region" must NOT match boolean is_late ("latest" != "late")
+	{
+		fx.Exec(R"(
+			CREATE TABLE shipments (
+				ship_id INTEGER PRIMARY KEY,
+				region VARCHAR,
+				flag_code VARCHAR,
+				days DOUBLE,
+				is_late BOOLEAN
+			);
+			INSERT INTO shipments VALUES (1, 'eu', 'N', 5.0, true), (2, 'us', 'Y', 3.0, false);
+		)");
+		DecideSqlOptions opts;
+		opts.prompt = "Count of latest shipments by region";
+		opts.scope.tables = {"shipments"};
+		opts.model = "mock_ent";
+		opts.verify = false;
+		auto res = ExecuteDecideSql(*fx.con.context, opts);
+		INFO("SQL: " << res.sql);
+		REQUIRE(res.status == "ok");
+		REQUIRE(res.bind_ok);
+		REQUIRE(res.sql.find("is_late") == std::string::npos);
+	}
 }

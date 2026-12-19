@@ -171,7 +171,7 @@ FROM decide_sql(
 | `schema` | `VARCHAR` | `NULL` | Restrict auto-catalog introspection to one schema |
 | `tables` | `VARCHAR[]` | `NULL` | Explicit allow-list of table or view names |
 | `min_confidence` | `DOUBLE` | `0.65` | Minimum calibrated confidence for `status = 'ok'` |
-| `sample_values` | `BOOLEAN` | `true` | Bounded `SELECT DISTINCT ... LIMIT N` probing (4096-row prefix scan) on the selected table and its FK neighbors for categorical string/enum filters; pass `false` to disable |
+| `sample_values` | `BOOLEAN` | `true` (`decide_sql` / `decide_query`); `false` (`decide_sql_template`) | Bounded `SELECT DISTINCT ... LIMIT N` probing (4096-row prefix scan) on the selected table and its FK neighbors for categorical string/enum filters. Note: when using a remote decision provider, sampled distinct values may be included in model requests; pass `sample_values := false` (or `local_only := true`) to keep cell values strictly local |
 | `sample_limit` | `BIGINT` | `25` | Maximum distinct values sampled per string/enum column when `sample_values := true` |
 | `reference_date` | `DATE` | `NULL` | Anchor date for relative windows (`'last quarter'`, `'last 30 days'`); defaults to `current_date` |
 | `verify` | `BOOLEAN` | `true` | Run final yes/no intent check against the compiled SQL |
