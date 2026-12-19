@@ -4,10 +4,10 @@ description: >
   Choosing, registering and configuring decision models for the anofox_decide DuckDB extension,
   and fixing setup errors. Covers decide_register_model / decide_unregister_model and their
   per-model options MAP (endpoint, path, model, key_env, criteria, calibration, account_id, input,
-  prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1),
-  cloudflare (Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
-  gemini-decision-1), microsoft (Microsoft Decision in Foundry), openrouter (any decision model via OpenRouter), systemone (Kev or any System One server), strands (strands-decider), and
-  local (Julia-1 / 1.5, Laya). Covers the anofox_decide_allow_remote opt-in, the anofox_decide_model
+  prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1.3 / D1.2),
+  cloudflare (Clef 2, Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
+  gemini-decision-2 / gemini-decision-1), microsoft (Microsoft Decision in Foundry), openrouter (Perplexity Decider & Guardian, NVIDIA Nemotron 3.5, and any decision model via OpenRouter), systemone (Kev or any System One server), strands (strands-decider), and
+  local (Julia-1 / 1.5 / 2, Laya). Covers the anofox_decide_allow_remote opt-in, local_only := true, the anofox_decide_model
   default, API keys as DuckDB secrets (CREATE SECRET TYPE anofox_decide, SERVICE ...) or env vars
   and their precedence, decide_services, decide_models, decide_doctor, every anofox_decide_*
   setting, the error-message shape and the common errors with their fixes, and installing / loading
@@ -87,12 +87,12 @@ decide_unregister_model(id) -> BOOLEAN
 ```sql
 SET anofox_decide_allow_remote = true;                       -- explicit opt-in: the text goes to the provider
 SELECT decide_register_model('jev-latest', 'typesafe');
-SELECT decide_register_model('d1.2', 'liquid');
+SELECT decide_register_model('d1.3', 'liquid');
 SELECT decide_register_model('clef-2', 'cloudflare');        -- or 'clef', 'clef-flash', 'clef-omni'
 SELECT decide_register_model('gpt-6-luna', 'openai');
 SELECT decide_register_model('gemini-decision-2', 'gemini'); -- or 'gemini-decision-1'
 SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
-SELECT decide_register_model('d1.3', 'openrouter', MAP {'model': 'liquid/d1.3-ultra'});        -- short local alias
+SELECT decide_register_model('or-d1.3', 'openrouter', MAP {'model': 'liquid/d1.3-ultra'});     -- short local alias
 SELECT decide_register_model('strands-decider', 'strands');  -- default endpoint http://127.0.0.1:8000
 
 -- per-model options
@@ -103,7 +103,7 @@ SELECT decide_register_model('mine', 'systemone', MAP {'endpoint': 'https://llm.
 SELECT decide_register_model('clef-acct', 'cloudflare', MAP {'model': 'clef', 'account_id': '0123456789abcdef0123456789abcdef'});
 SELECT decide_register_model('luna-json', 'openai', MAP {'model': 'gpt-6-luna', 'input': 'json', 'prompt_cache_key': 'tickets-v1'});
 
-SET anofox_decide_model = 'd1.2';                              -- the default for calls that name no model
+SET anofox_decide_model = 'd1.3';                              -- the default for calls that name no model
 SELECT model, provider, ready, hint FROM decide_models();   -- what is registered and whether it can be called now
 
 SELECT decide_unregister_model('liquid-d1');
@@ -176,6 +176,7 @@ Every error has the shape `<function>: <what went wrong>. Fix: <what to run>`. R
 | `no model selected` | `model := '<id>'` or `SET anofox_decide_model = '<id>'` |
 | `model '<id>' is not registered` | the message lists registered ids and a close match. Register it, or check `decide_models()` |
 | `... remote calls are off` | `SET anofox_decide_allow_remote = true;` |
+| `forbidden because local_only := true` | pass a local model (`SELECT model FROM decide_models() WHERE mode = 'local'`), or omit `local_only := true` to allow remote inference |
 | `no API key for <service> at <host>` | `CREATE SECRET <name> (TYPE anofox_decide, SERVICE '<service>', API_KEY '...')`, plus `SCOPE '<host>'` (host only, no scheme or path) when the model's endpoint is not the provider's default host, and always for `systemone`. Or export the env var (default host only) or the model's `key_env`. A keyless local server uses provider `strands` |
 | `rejected the API key (HTTP 401)` (Gemini: 400) | replace it: `CREATE OR REPLACE SECRET ...` |
 | `Authentication error (code 10000)` (Cloudflare) | wrong token, or a token of another account: check `CLOUDFLARE_ACCOUNT_ID` and the token's Workers AI Read+Edit |
@@ -194,13 +195,13 @@ Every error has the shape `<function>: <what went wrong>. Fix: <what to run>`. R
 ## Recipe: from nothing to a real answer
 
 ```sql
--- needs: LIQUID_API_KEY exported before starting DuckDB, and network access
+-- needs: OPENROUTER_API_KEY (free tier) or LIQUID_API_KEY exported before starting DuckDB, and network access
 INSTALL anofox_decide FROM community;   -- once per machine
 LOAD anofox_decide;                     -- every session
 SELECT * FROM decide_doctor();
 SET anofox_decide_allow_remote = true;
-SELECT decide_register_model('d1.2', 'liquid');
-SET anofox_decide_model = 'd1.2';
+SELECT decide_register_model('perplexity/pplx-decider-v1.3:free', 'openrouter');
+SET anofox_decide_model = 'perplexity/pplx-decider-v1.3:free';
 SELECT decide_probability('I want my money back.', 'A refund is requested.') AS p;
 ```
 
