@@ -243,11 +243,9 @@ TEST_CASE("decide_map_columns and decide_map end-to-end with mock HTTP server", 
 	    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices');");
 	REQUIRE(svr.Hits() == hits_before + 6);
 	std::string analyze_text = CollectExplainText(*analyze_res);
-#if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
-	REQUIRE_THAT(analyze_text, Contains("Model Calls"));
-#else
-	(void)analyze_text;
-#endif
+	if (HasDecideGetMetricsSupport()) {
+		REQUIRE_THAT(analyze_text, Contains("Model Calls"));
+	}
 
 	auto stats_res = tdb.Query("SELECT scope, model, batches, questions FROM decide_stats() WHERE model = 'mock-map';");
 	REQUIRE(stats_res->RowCount() >= 1);
