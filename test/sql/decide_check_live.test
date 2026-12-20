@@ -66,18 +66,21 @@ FROM (
 ----
 true
 
-# Every verdict must be one of pass/review/fail and E007 (IBAN + gmail) flags no_pii
-query I
-SELECT count(*) = 24
+# E007 (IBAN + gmail in notes) must flag no_pii while clean rows E001/E004 pass no_pii
+query II
+SELECT row_id, verdict
 FROM (
     DECIDE CHECK ON expenses WITH (local_only = true) (
         no_pii        'Contains personal email, phone number, IBAN, or SSN' (max_p = 0.30, column = 'notes'),
         business_only 'Expense is a legitimate business expense'          (min_p = 0.65)
     )
 )
-WHERE verdict IN ('pass', 'review', 'fail');
+WHERE rule_name = 'no_pii' AND row_id IN ('E001', 'E004', 'E007')
+ORDER BY row_id;
 ----
-true
+E001	pass
+E004	pass
+E007	fail
 
 # 2. Local laya-multilingual: zero-boilerplate catalog-comment mode + DECIDE CHECK SQL
 query II

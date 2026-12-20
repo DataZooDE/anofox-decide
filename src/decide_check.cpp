@@ -26,6 +26,7 @@
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -103,8 +104,8 @@ struct DecideCheckGlobalState : public GlobalTableFunctionState {
 	DecideStatsCollector stats;
 
 	idx_t global_row_idx = 0;
-	idx_t rows_scored = 0;
-	bool scan_finished = false;
+	std::atomic<idx_t> rows_scored {0};
+	std::atomic<bool> scan_finished {false};
 
 	vector<DecideCheckRowOut> buffered_rows;
 	idx_t buffered_offset = 0;
@@ -123,21 +124,29 @@ string EscapeSqlLiteral(const string &s) {
 	return StringUtil::Replace(s, "'", "''");
 }
 
+string TruncateUtf8(const string &s, size_t max_bytes) {
+	if (s.size() <= max_bytes) {
+		return s;
+	}
+	size_t end = max_bytes;
+	while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80) {
+		end--;
+	}
+	return s.substr(0, end) + "...";
+}
+
 string SanitizePreview(const string &s) {
-	string out;
-	out.reserve(std::min(s.size(), MAX_PREVIEW_BYTES + 3));
-	for (size_t i = 0; i < s.size() && out.size() < MAX_PREVIEW_BYTES; i++) {
+	string cleaned;
+	cleaned.reserve(std::min(s.size(), MAX_PREVIEW_BYTES + 4));
+	for (size_t i = 0; i < s.size() && cleaned.size() <= MAX_PREVIEW_BYTES + 4; i++) {
 		unsigned char c = static_cast<unsigned char>(s[i]);
 		if (c == '\n' || c == '\r' || c == '\t') {
-			out.push_back(' ');
+			cleaned.push_back(' ');
 		} else if (!std::iscntrl(c)) {
-			out.push_back(static_cast<char>(c));
+			cleaned.push_back(static_cast<char>(c));
 		}
 	}
-	if (s.size() > MAX_PREVIEW_BYTES) {
-		out += "...";
-	}
-	return out;
+	return TruncateUtf8(cleaned, MAX_PREVIEW_BYTES);
 }
 
 bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
@@ -293,7 +302,7 @@ string BuildCatalogContext(const DecideSqlRelation &rel) {
 		out += parts[i];
 	}
 	if (out.size() > 600) {
-		out = out.substr(0, 597) + "...";
+		out = TruncateUtf8(out, 597);
 	}
 	return out;
 }
@@ -336,6 +345,12 @@ void ValidateAndResolveSource(ClientContext &context, const string &raw_source, 
 			scope.tables = {rel_parts[0]};
 		}
 		auto rels = DecideIntrospectCatalog(context, scope);
+		if (rels.empty() && rel_parts.size() == 2) {
+			DecideSqlScope cat_scope;
+			cat_scope.catalog = rel_parts[0];
+			cat_scope.tables = {rel_parts[1]};
+			rels = DecideIntrospectCatalog(context, cat_scope);
+		}
 		if (!rels.empty()) {
 			matched_rel_out = std::move(rels[0]);
 			has_rel_out = true;
@@ -502,28 +517,35 @@ string FormatRowJson(const vector<string> &col_names, DataChunk &chunk, idx_t ro
 	auto *root = yyjson_mut_obj(doc);
 	yyjson_mut_doc_set_root(doc, root);
 
+	unordered_map<string, idx_t> seen_keys;
 	for (idx_t c = 0; c < col_names.size() && c < chunk.ColumnCount(); c++) {
 		Value val = chunk.GetValue(c, row_idx);
 		if (val.IsNull()) {
 			continue;
 		}
+		string key_name = col_names[c].empty() ? ("col_" + std::to_string(c + 1)) : col_names[c];
+		auto &seen_cnt = seen_keys[key_name];
+		seen_cnt++;
+		if (seen_cnt > 1) {
+			key_name += "_" + std::to_string(seen_cnt);
+		}
 		const auto tid = val.type().id();
 		if (tid == LogicalTypeId::BOOLEAN) {
-			yyjson_mut_obj_add_bool(doc, root, col_names[c].c_str(), BooleanValue::Get(val));
+			yyjson_mut_obj_add(root, yyjson_mut_strcpy(doc, key_name.c_str()),
+			                   yyjson_mut_bool(doc, BooleanValue::Get(val)));
 		} else if (tid == LogicalTypeId::TINYINT || tid == LogicalTypeId::SMALLINT || tid == LogicalTypeId::INTEGER ||
 		           tid == LogicalTypeId::BIGINT) {
-			yyjson_mut_obj_add_sint(doc, root, col_names[c].c_str(), val.GetValue<int64_t>());
+			yyjson_mut_obj_add(root, yyjson_mut_strcpy(doc, key_name.c_str()),
+			                   yyjson_mut_sint(doc, val.GetValue<int64_t>()));
 		} else if (tid == LogicalTypeId::FLOAT || tid == LogicalTypeId::DOUBLE) {
 			double d = val.GetValue<double>();
 			if (std::isfinite(d)) {
-				yyjson_mut_obj_add_real(doc, root, col_names[c].c_str(), d);
+				yyjson_mut_obj_add(root, yyjson_mut_strcpy(doc, key_name.c_str()), yyjson_mut_real(doc, d));
 			}
 		} else {
-			string s = val.ToString();
-			if (s.size() > MAX_STATE_FIELD_BYTES) {
-				s = s.substr(0, MAX_STATE_FIELD_BYTES) + "...";
-			}
-			yyjson_mut_obj_add_strncpy(doc, root, col_names[c].c_str(), s.data(), s.size());
+			string s = TruncateUtf8(val.ToString(), MAX_STATE_FIELD_BYTES);
+			yyjson_mut_obj_add(root, yyjson_mut_strcpy(doc, key_name.c_str()),
+			                   yyjson_mut_strncpy(doc, s.data(), s.size()));
 		}
 	}
 
@@ -629,6 +651,12 @@ unique_ptr<FunctionData> DecideCheckBindImpl(ClientContext &context, TableFuncti
 	                         data->col_names, data->col_types, matched_rel, has_rel);
 
 	if (has_rel) {
+		if (StringUtil::CIEquals(matched_rel.catalog, "temp")) {
+			throw InvalidInputException(DecideMsg(
+			    fn_name,
+			    "TEMP table '" + data->source_raw + "' is not visible to the separate read-only scan connection",
+			    "COMMIT or materialize into a non-TEMP table first"));
+		}
 		data->catalog_context = BuildCatalogContext(matched_rel);
 		if (data->id_col.empty()) {
 			for (const auto &col : matched_rel.columns) {
@@ -756,11 +784,19 @@ unique_ptr<GlobalTableFunctionState> DecideCheckInitGlobal(ClientContext &contex
 		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
 	}
 	gstate->conn = make_uniq<Connection>(*context.db);
+	const int64_t probe_limit =
+	    bind.max_rows < std::numeric_limits<int64_t>::max() ? (bind.max_rows + 1) : bind.max_rows;
 	const string exec_sql =
-	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_chk_src LIMIT " + std::to_string(bind.max_rows);
+	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_chk_src LIMIT " + std::to_string(probe_limit);
 	gstate->query_res = gstate->conn->Query(exec_sql);
 	if (!gstate->query_res || gstate->query_res->HasError()) {
 		const string err = gstate->query_res ? gstate->query_res->GetError() : "unknown query error";
+		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
+			throw InvalidInputException(DecideMsg(
+			    fn_name, "failed to read source: " + err,
+			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
+			    "connection; COMMIT or materialize into a non-TEMP table first"));
+		}
 		throw InvalidInputException(DecideMsg(fn_name, "failed to read source: " + err));
 	}
 
@@ -768,18 +804,24 @@ unique_ptr<GlobalTableFunctionState> DecideCheckInitGlobal(ClientContext &contex
 }
 
 void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, DecideCheckGlobalState &gstate) {
-	if (gstate.scan_finished || !gstate.query_res) {
-		gstate.scan_finished = true;
+	if (gstate.scan_finished.load(std::memory_order_relaxed) || !gstate.query_res) {
+		gstate.scan_finished.store(true, std::memory_order_relaxed);
 		return;
 	}
 	auto chunk = gstate.query_res->Fetch();
 	if (!chunk || chunk->size() == 0) {
-		gstate.scan_finished = true;
+		gstate.scan_finished.store(true, std::memory_order_relaxed);
 		return;
 	}
 
 	const char *fn_name = bind.is_summary ? "decide_check_summary" : "decide_check";
 	const idx_t nrows = chunk->size();
+	if (gstate.global_row_idx + nrows > static_cast<idx_t>(bind.max_rows)) {
+		gstate.scan_finished.store(true, std::memory_order_relaxed);
+		throw InvalidInputException(
+		    DecideMsg(fn_name, "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
+		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
+	}
 
 	struct RowMeta {
 		string row_id;
@@ -822,16 +864,13 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 			string raw_state;
 			if (rule.col_idx != DConstants::INVALID_INDEX && rule.col_idx < chunk->ColumnCount()) {
 				Value cv = chunk->GetValue(rule.col_idx, r);
-				raw_state = cv.IsNull() ? "NULL" : cv.ToString();
-				if (raw_state.size() > MAX_STATE_FIELD_BYTES) {
-					raw_state = raw_state.substr(0, MAX_STATE_FIELD_BYTES) + "...";
-				}
+				raw_state = cv.IsNull() ? "NULL" : TruncateUtf8(cv.ToString(), MAX_STATE_FIELD_BYTES);
 			} else {
 				raw_state = rows[r].row_json;
 			}
 
-			const string full_state =
-			    bind.catalog_context.empty() ? raw_state : ("[Context: " + bind.catalog_context + "]\n" + raw_state);
+			// Keep NLI premise free of catalog policy comments so rule keywords never leak into row/column state.
+			const string &full_state = raw_state;
 			const string req_key = std::to_string(r) + "\x1f" + full_state;
 
 			idx_t req_idx = 0;
@@ -911,7 +950,7 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 	}
 
 	gstate.global_row_idx += nrows;
-	gstate.rows_scored += nrows;
+	gstate.rows_scored.fetch_add(nrows, std::memory_order_relaxed);
 }
 
 void DecideCheckScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
@@ -920,7 +959,7 @@ void DecideCheckScan(ClientContext &context, TableFunctionInput &data, DataChunk
 
 	if (bind.is_summary) {
 		if (!gstate.summary_computed) {
-			while (!gstate.scan_finished) {
+			while (!gstate.scan_finished.load(std::memory_order_relaxed)) {
 				ScoreNextChunk(context, bind, gstate);
 			}
 			gstate.summary_computed = true;
@@ -950,7 +989,8 @@ void DecideCheckScan(ClientContext &context, TableFunctionInput &data, DataChunk
 		return;
 	}
 
-	while (gstate.buffered_offset >= gstate.buffered_rows.size() && !gstate.scan_finished) {
+	while (gstate.buffered_offset >= gstate.buffered_rows.size() &&
+	       !gstate.scan_finished.load(std::memory_order_relaxed)) {
 		gstate.buffered_rows.clear();
 		gstate.buffered_offset = 0;
 		ScoreNextChunk(context, bind, gstate);
@@ -987,7 +1027,7 @@ InsertionOrderPreservingMap<string> DecideCheckToString(TableFunctionToStringInp
 	return result;
 }
 
-#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+#if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 void DecideCheckGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!input.global_state) {
 		return;
@@ -1005,13 +1045,14 @@ double DecideCheckProgress(ClientContext &context, const FunctionData *bind_data
 	}
 	const auto &bind = bind_data->Cast<DecideCheckBindData>();
 	const auto &gstate = global_state->Cast<DecideCheckGlobalState>();
-	if (gstate.scan_finished) {
+	if (gstate.scan_finished.load(std::memory_order_relaxed)) {
 		return 100.0;
 	}
 	if (bind.max_rows <= 0) {
 		return -1.0;
 	}
-	double pct = (100.0 * static_cast<double>(gstate.rows_scored)) / static_cast<double>(bind.max_rows);
+	double pct = (100.0 * static_cast<double>(gstate.rows_scored.load(std::memory_order_relaxed))) /
+	             static_cast<double>(bind.max_rows);
 	return std::min(99.0, std::max(0.0, pct));
 }
 
@@ -1024,7 +1065,7 @@ void AddDecideCheckNamedParams(TableFunction &tf) {
 }
 
 void AttachCheckHooks(TableFunction &tf) {
-#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+#if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 	AttachDecideExplainHooks(tf, DecideCheckToString, DecideCheckGetMetrics, DecideCheckProgress);
 #else
 	AttachDecideExplainHooks(tf, DecideCheckToString, nullptr, DecideCheckProgress);
@@ -1106,12 +1147,16 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 		// Extract positional source (arg 0) and check if explicit rules (arg 1) already exist.
 		string source_raw;
 		bool has_explicit_rules = false;
+		bool has_id_col_arg = false;
 		vector<string> named_args_sql;
 		idx_t positional_idx = 0;
 		for (const auto &ch_raw : CheckGetFnChildren(fn)) {
 			const auto &ch = CheckDerefExpr(ch_raw);
 			const string ch_alias = duckdb_compat::Str(ch.GetAlias());
 			if (!ch_alias.empty()) {
+				if (StringUtil::CIEquals(ch_alias, "id_col")) {
+					has_id_col_arg = true;
+				}
 				named_args_sql.push_back(ch_alias + " := " + ch.ToString());
 				continue;
 			}
@@ -1122,7 +1167,12 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 					source_raw = cv.ToString();
 				}
 			} else if (positional_idx == 1) {
-				has_explicit_rules = true;
+				if (ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT &&
+				    CheckGetConstValue(ch.Cast<ConstantExpression>()).IsNull()) {
+					// NULL 2nd argument falls back to catalog-comment mode.
+				} else {
+					has_explicit_rules = true;
+				}
 			}
 			positional_idx++;
 		}
@@ -1173,16 +1223,12 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			if (!rules[i].column.empty()) {
 				rules_list_sql += ", 'column': '" + EscapeSqlLiteral(rules[i].column) + "'";
 			}
-			rules_list_sql += ", 'min_p': 0.7}";
+			rules_list_sql += ", '" + rules[i].direction + "': " + std::to_string(rules[i].threshold) + "}";
 		}
 		rules_list_sql += "]";
 
 		string args_sql = "'" + EscapeSqlLiteral(source_raw) + "', " + rules_list_sql;
-		bool has_id_col_arg = false;
 		for (const auto &na : named_args_sql) {
-			if (StringUtil::StartsWith(StringUtil::Lower(na), "id_col")) {
-				has_id_col_arg = true;
-			}
 			args_sql += ", " + na;
 		}
 		if (!id_col.empty() && !has_id_col_arg) {

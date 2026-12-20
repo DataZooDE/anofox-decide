@@ -4,7 +4,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
-#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+#if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 #include "duckdb/main/profiler/profiling_node.hpp"
 #endif
 #include "duckdb/storage/object_cache.hpp"

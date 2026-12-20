@@ -300,7 +300,8 @@ FROM decide_check_summary('tickets', MAP {'refund_req': 'Customer requests a ref
 ```
 
 - **Catalog-comment mode**: omit `rules` (`DECIDE CHECK ON expenses;` or `decide_check('expenses')`) to automatically derive rules from `COMMENT ON COLUMN` metadata and auto-detect `PRIMARY KEY` as `id_col`.
-- **PEG dialect**: `DECIDE CHECK [SUMMARY] [SQL] ON <source> [WITH (...)] [(rule_name 'rule' [(min_p = ..., max_p = ..., column = ...)], ...)]`. `EXPLAIN` performs 0 model calls and reports `Model`, `Provider/Device`, `Local Only`, `Source`, and `Rules`.
+- **Refusals and guardrails**: model refusals (or non-finite probabilities) classify as `verdict = 'review'` with `probability = NULL` and are excluded from `mean_probability` and `worst_row_id`. `max_rows` (default `10000`) enforces a strict upper bound rather than silently truncating: sources exceeding `max_rows` raise an error with a `Fix:` hint.
+- **PEG dialect (DuckDB 2.0+)**: `DECIDE CHECK [SUMMARY] [SQL] ON <source> [WITH (...)] [(rule_name 'rule' [(min_p = ..., max_p = ..., column = ...)], ...)]` requires DuckDB 2.0+ (`SET current_dialect = 'decide'`); DuckDB 1.5.x uses `decide_check(...)` / `decide_check_summary(...)`. `EXPLAIN` performs 0 model calls and reports `Model`, `Provider/Device`, `Local Only`, `Source`, and `Rules`.
 
 ## Several questions at once
 

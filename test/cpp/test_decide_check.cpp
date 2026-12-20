@@ -24,8 +24,8 @@ namespace {
 
 class MockCheckServer {
 public:
-	explicit MockCheckServer(std::vector<double> probs_in_order, size_t rules_per_row = 2)
-	    : probs_(std::move(probs_in_order)), rules_per_row_(rules_per_row) {
+	explicit MockCheckServer(std::vector<double> probs_in_order, size_t rules_per_row = 2, bool refuse_r0 = false)
+	    : probs_(std::move(probs_in_order)), rules_per_row_(rules_per_row), refuse_r0_(refuse_r0) {
 		svr_.Post("/decisions/v1/systemone",
 		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
 			          hits_++;
@@ -61,8 +61,13 @@ public:
 							          p = probs_[pi];
 						          }
 						          auto *ans = yyjson_mut_obj(out_doc);
-						          yyjson_mut_obj_add_str(out_doc, ans, "type", "noul");
-						          yyjson_mut_obj_add_real(out_doc, ans, "noul", p);
+						          if (refuse_r0_ && qid && std::strncmp(qid, "r0_", 3) == 0) {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
+							          yyjson_mut_obj_add_str(out_doc, ans, "reason", "policy");
+						          } else {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "noul");
+							          yyjson_mut_obj_add_real(out_doc, ans, "noul", p);
+						          }
 						          yyjson_mut_obj_add(answers, yyjson_mut_strcpy(out_doc, qid), ans);
 					          }
 				          }
@@ -74,6 +79,63 @@ public:
 			          yyjson_mut_obj_add_int(out_doc, usage, "completion_tokens", 6);
 			          yyjson_mut_obj_add_real(out_doc, usage, "cost", 0.0002);
 			          yyjson_mut_obj_add_val(out_doc, root, "usage", usage);
+
+			          char *raw = yyjson_mut_write(out_doc, 0, nullptr);
+			          res.status = 200;
+			          res.set_content(raw ? raw : "{}", "application/json");
+			          if (raw) {
+				          free(raw);
+			          }
+			          yyjson_mut_doc_free(out_doc);
+		          });
+		svr_.Post("/v1/decisions",
+		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
+			          hits_++;
+			          using namespace duckdb_yyjson;
+			          yyjson_doc *in_doc = yyjson_read(req.body.data(), req.body.size(), 0);
+			          yyjson_mut_doc *out_doc = yyjson_mut_doc_new(nullptr);
+			          auto *root = yyjson_mut_obj(out_doc);
+			          yyjson_mut_doc_set_root(out_doc, root);
+			          yyjson_mut_obj_add_str(out_doc, root, "model", "mock-check");
+			          auto *answers = yyjson_mut_arr(out_doc);
+			          yyjson_mut_obj_add_val(out_doc, root, "answers", answers);
+
+			          if (in_doc) {
+				          auto *in_root = yyjson_doc_get_root(in_doc);
+				          auto *qs = yyjson_obj_get(in_root, "questions");
+				          if (qs && yyjson_is_arr(qs)) {
+					          size_t idx = 0;
+					          size_t max = 0;
+					          yyjson_val *q = nullptr;
+					          yyjson_arr_foreach(qs, idx, max, q) {
+						          auto *name_val = yyjson_obj_get(q, "name");
+						          const char *qid = name_val ? yyjson_get_str(name_val) : "q0";
+						          double p = 0.5;
+						          if (!probs_.empty()) {
+							          size_t pi = 0;
+							          size_t r_idx = 0;
+							          size_t q_idx = 0;
+							          if (qid && std::sscanf(qid, "r%zu_q%zu", &r_idx, &q_idx) == 2 &&
+							              rules_per_row_ > 0) {
+								          pi = (r_idx * rules_per_row_ + q_idx) % probs_.size();
+							          } else {
+								          pi = next_prob_idx_.fetch_add(1) % probs_.size();
+							          }
+							          p = probs_[pi];
+						          }
+						          auto *ans = yyjson_mut_obj(out_doc);
+						          yyjson_mut_obj_add_strcpy(out_doc, ans, "name", qid);
+						          if (refuse_r0_ && qid && std::strncmp(qid, "r0_", 3) == 0) {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
+						          } else {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "predicate");
+							          yyjson_mut_obj_add_real(out_doc, ans, "probability", p);
+						          }
+						          yyjson_mut_arr_add_val(answers, ans);
+					          }
+				          }
+				          yyjson_doc_free(in_doc);
+			          }
 
 			          char *raw = yyjson_mut_write(out_doc, 0, nullptr);
 			          res.status = 200;
@@ -105,6 +167,7 @@ public:
 private:
 	std::vector<double> probs_;
 	size_t rules_per_row_ = 2;
+	bool refuse_r0_ = false;
 	std::atomic<size_t> next_prob_idx_ {0};
 	duckdb_httplib_openssl::Server svr_;
 	std::thread thread_;
@@ -311,4 +374,66 @@ TEST_CASE("decide_check catalog-comment mode, ATTACHed table, and EXPLAIN/EXPLAI
 
 	auto st = tdb.Query("SELECT count(*) FROM decide_stats() WHERE model = 'mock-chk2';");
 	REQUIRE(duckdb_compat::ResultValue(*st, 0, 0).GetValue<int64_t>() >= 1);
+}
+
+TEST_CASE("decide_check max_rows guardrail and TEMP table rejection", "[anofox_decide][decide_check]") {
+	MockCheckServer server({0.9, 0.9, 0.9}, 1);
+	CheckTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_g (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-g', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(server.Port()) + "'});");
+
+	tdb.Query("CREATE TABLE items (id VARCHAR PRIMARY KEY, txt VARCHAR);");
+	tdb.Query("INSERT INTO items VALUES ('I1', 'a'), ('I2', 'b'), ('I3', 'c');");
+
+	tdb.ExpectError("SELECT * FROM decide_check('items', MAP {'ok': 'Valid'}, model := 'mock-g', max_rows := 2);",
+	                "exceeds max_rows");
+	tdb.ExpectError(
+	    "SELECT * FROM decide_check_summary('items', MAP {'ok': 'Valid'}, model := 'mock-g', max_rows := 2);",
+	    "exceeds max_rows");
+
+	auto ok = tdb.Query("SELECT count(*) FROM decide_check('items', MAP {'ok': 'Valid'}, model := 'mock-g', max_rows := 3);");
+	REQUIRE(duckdb_compat::ResultValue(*ok, 0, 0).GetValue<int64_t>() == 3);
+
+	tdb.Query("CREATE TEMP TABLE tmp_items (id VARCHAR PRIMARY KEY, txt VARCHAR);");
+	tdb.Query("INSERT INTO tmp_items VALUES ('T1', 'hello');");
+	tdb.ExpectError("SELECT * FROM decide_check('tmp_items', MAP {'ok': 'Valid'}, model := 'mock-g');",
+	                "non-TEMP table");
+}
+
+TEST_CASE("decide_check refusal classifies as review with NULL probability and excludes from summary stats",
+          "[anofox_decide][decide_check]") {
+	MockCheckServer server({0.10, 0.90}, 1, true);
+	CheckTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_ref (TYPE anofox_decide, SERVICE 'openai', API_KEY 'k', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-ref', 'openai', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(server.Port()) + "'});");
+
+	tdb.Query("CREATE TABLE docs (id VARCHAR PRIMARY KEY, txt VARCHAR);");
+	tdb.Query("INSERT INTO docs VALUES ('R1', 'refused row'), ('R2', 'valid row');");
+
+	auto res = tdb.Query(
+	    "SELECT row_id, verdict, probability FROM decide_check('docs', MAP {'ok': 'Valid'}, model := 'mock-ref') "
+	    "ORDER BY row_id;");
+	REQUIRE(res->RowCount() == 2);
+	CHECK(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "R1");
+	CHECK(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "review");
+	CHECK(duckdb_compat::ResultValue(*res, 2, 0).IsNull());
+	CHECK(duckdb_compat::ResultValue(*res, 0, 1).ToString() == "R2");
+	CHECK(duckdb_compat::ResultValue(*res, 1, 1).ToString() == "pass");
+	CHECK(duckdb_compat::ResultValue(*res, 2, 1).GetValue<double>() == Approx(0.90));
+
+	auto sum = tdb.Query(
+	    "SELECT total_rows, pass_count, review_count, fail_count, mean_probability, worst_row_id, worst_probability "
+	    "FROM decide_check_summary('docs', MAP {'ok': 'Valid'}, model := 'mock-ref');");
+	REQUIRE(sum->RowCount() == 1);
+	CHECK(duckdb_compat::ResultValue(*sum, 0, 0).GetValue<int64_t>() == 2);
+	CHECK(duckdb_compat::ResultValue(*sum, 1, 0).GetValue<int64_t>() == 1);
+	CHECK(duckdb_compat::ResultValue(*sum, 2, 0).GetValue<int64_t>() == 1);
+	CHECK(duckdb_compat::ResultValue(*sum, 3, 0).GetValue<int64_t>() == 0);
+	CHECK(duckdb_compat::ResultValue(*sum, 4, 0).GetValue<double>() == Approx(0.90));
+	CHECK(duckdb_compat::ResultValue(*sum, 5, 0).ToString() == "R2");
+	CHECK(duckdb_compat::ResultValue(*sum, 6, 0).GetValue<double>() == Approx(0.90));
 }

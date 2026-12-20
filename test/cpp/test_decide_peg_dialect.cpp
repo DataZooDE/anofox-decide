@@ -617,4 +617,13 @@ TEST_CASE("DECIDE CHECK PEG dialect rules", "[decide_peg_dialect][anofox_decide]
 		CHECK(sum_sql.find("anofox_decide_compile_sql(") != string::npos);
 		CHECK(sum_sql.find("anofox_decide_check_summary") != string::npos);
 	}
+
+	SECTION("DECIDE CHECK ON (SELECT ...) subquery form") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE CHECK ON (SELECT id, notes FROM expenses WHERE amount_eur > 50) "
+		                      "(no_pii 'Contains PII' (max_p = 0.25, column = 'notes'))");
+		CHECK(sql.find("anofox_decide_check(") != string::npos);
+		CHECK(sql.find("amount_eur > 50") != string::npos);
+		CHECK(sql.find("no_pii") != string::npos);
+	}
 }
