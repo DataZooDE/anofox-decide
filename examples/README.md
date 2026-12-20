@@ -24,7 +24,7 @@ community repository, plain `duckdb` works.)
 | [`11_taxonomy_classification.sql`](11_taxonomy_classification.sql) | Hierarchical 3-level support taxonomy classification with `decide_classify_tree` (PK/self-FK auto-discovery, beam search, early abstention) | local `laya-multilingual` |
 | [`12_decide_plot.sql`](12_decide_plot.sql) | Text → SQL → Verified `anofox-visualization` `::ROLE` chart SQL with `DECIDE PLOT [SQL]` | local `laya-multilingual` |
 
-Every example parses cleanly under `test/cpp/test_decide_docs.cpp` on every build so none can drift from the extension. Swap in any hosted provider (OpenRouter, Liquid AI, TypeSafe, Cloudflare, Google, OpenAI) using the commented lines at the top of each file.
+Examples `01`–`06` are parse-checked under `test/cpp/test_decide_docs.cpp` on every build, and `06`–`12` are verified live on `laya-multilingual`. Swap in any hosted provider (OpenRouter, Liquid AI, TypeSafe, Cloudflare, Google, OpenAI) as shown in `01`–`06` and [`docs/guides/02-choosing-a-model.md`](../docs/guides/02-choosing-a-model.md).
 
 `data/support_tickets.csv` is a small hand-written set of eight labelled tickets (refund yes/no, owning
 team). For a real comparison use a few hundred of your own; the 200-ticket evaluation in

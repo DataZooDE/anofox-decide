@@ -148,7 +148,7 @@ FROM scored;
 ```
 
 The complete, runnable version is [`examples/02_support_triage.sql`](../../examples/02_support_triage.sql); it
-starts on the `stub` so it runs offline, and the lines marked `REAL MODEL` switch it to a real one. The
+defaults to local in-process `laya-multilingual` (and shows commented hosted provider options at the top). The
 example files read their data from the repository (`examples/data/`), so run them from a clone of it; the
 other examples are listed in [`examples/`](../../examples/README.md).
 

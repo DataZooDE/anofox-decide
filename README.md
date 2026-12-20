@@ -257,7 +257,7 @@ PARTS (
 );
 ```
 
-Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthrough [`examples/06_natural_language_sql.sql`](examples/06_natural_language_sql.sql).
+Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthroughs [`examples/`](examples/README.md) (`06`–`12`, starting with [`06_natural_language_sql.sql`](examples/06_natural_language_sql.sql)).
 
 ## Model Benchmark Snapshot
 
@@ -320,7 +320,7 @@ df = con.execute("""
 | [Getting Started](docs/guides/01-getting-started.md) | Install, `decide_doctor()`, a first real decision, thresholds, and metrics |
 | [Choosing a model](docs/guides/02-choosing-a-model.md) | Hosted vs local server vs in-process, evaluation results, comparing models on your data |
 | [Evaluate and calibrate](docs/guides/03-evaluate-and-calibrate.md) | Metrics, ROC & calibration curves, plotting with `anofox_plot`, Platt scaling, abstaining |
-| [DECIDE SQL Primitives Suite](docs/guides/04-decide-sql-suite.md) | Hands-on walkthrough of all 6 primitives + `PARTS`/`COMBINE`, `EXPLAIN`/`EXPLAIN ANALYZE`, `decide_catalog()`, and `decide_stats()` |
+| [DECIDE SQL Primitives Suite](docs/guides/04-decide-sql-suite.md) | Hands-on walkthrough of all 7 primitives + `PARTS`/`COMBINE`, `EXPLAIN`/`EXPLAIN ANALYZE`, `decide_catalog()`, and `decide_stats()` |
 
 ### API Reference
 
@@ -337,7 +337,7 @@ df = con.execute("""
 
 | Document | What it is |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-surface PEG + function architecture, catalog integration, `EXPLAIN` telemetry, and internals of all 6 primitives |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-surface PEG + function architecture, catalog integration, `EXPLAIN` telemetry, and internals of all 7 primitives |
 | [docs/EVALUATION.md](docs/EVALUATION.md) | 200-ticket benchmark results, methodology, and reproduction commands |
 | [docs/GPU_BACKENDS.md](docs/GPU_BACKENDS.md), [docs/GPU_ROCM.md](docs/GPU_ROCM.md) | GPU requirements, measurements, limits, and the ROCm plugin |
 | [docs/BUILDING.md](docs/BUILDING.md) | Building and testing from source |

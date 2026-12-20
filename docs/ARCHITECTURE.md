@@ -26,25 +26,25 @@ Traditional "Text-to-SQL" and "LLM-in-SQL" integrations ask a generative languag
 ```mermaid
 flowchart LR
     SQL["User SQL Query"] --> Surface{"SQL Surface"}
-    Surface -->|"DuckDB 2.0 PEG Dialect<br/>(SET current_dialect = 'decide')"| PEG["DecideDialectExtension<br/>(DecideTokenizer + PEG Rules)"]
-    Surface -->|"DuckDB 1.5.6+ Standard SQL"| Fn["decide_* / anofox_decide_*<br/>Table & Scalar Functions"]
+    Surface -->|"DuckDB 2.0 PEG Dialect (SET current_dialect = 'decide')"| PEG["DecideDialectExtension (DecideTokenizer + PEG Rules)"]
+    Surface -->|"DuckDB 1.5.6+ Standard SQL"| Fn["decide_* / anofox_decide_* Table & Scalar Functions"]
     PEG -->|"Desugars to standard AST"| Fn
     Fn --> Mode{"Execution Mode"}
-    Mode -->|"DECIDE <OP> ... / decide_query / decide_map"| Exec["Execute Verified SQL<br/>(bind_replace -> SubqueryRef)"]
-    Mode -->|"DECIDE SQL (...) / DECIDE <OP> SQL / decide_sql"| Audit["Compile-Only Audit<br/>(SQL + bind_ok + decisions JSON)"]
-    Fn --> Cat["DecideIntrospectCatalog<br/>(Read-only secondary Connection)"]
-    Fn --> Model["Calibrated Decision Model<br/>(laya-multilingual / d1.2 / clef-2 / remote)"]
-    Model --> Stats["DecideScopedStats & DecideSessionStats<br/>(EXPLAIN / EXPLAIN ANALYZE / decide_stats())"]
+    Mode -->|"DECIDE op ... / decide_query / decide_map"| Exec["Execute Verified SQL (bind_replace -> SubqueryRef)"]
+    Mode -->|"DECIDE SQL (...) / DECIDE op SQL / decide_sql"| Audit["Compile-Only Audit (SQL + bind_ok + decisions JSON)"]
+    Fn --> Cat["DecideIntrospectCatalog + Secondary Read-Only Connection"]
+    Fn --> Model["Calibrated Decision Model (laya-multilingual / d1.2 / clef-2 / remote)"]
+    Model --> Stats["DecideScopedStats & DecideSessionStats (EXPLAIN / EXPLAIN ANALYZE / decide_stats())"]
 ```
 
 ### Dual-Surface Design (Zero Reserved Keywords)
 
 1. **DuckDB 2.0 Contextual PEG Dialect (`SET current_dialect = 'decide'`)**:
    - Implemented in `src/decide_peg_dialect.cpp` via `DecideDialectExtension` (registered through `DialectExtension::Register`) and `DecideTokenizer`.
-   - Adds contextual PEG grammar rules (`DecideSelectAtom`, `DecideChooseAtom`, `DecidePartsAtom`, `DecideCompileSelectAtom`, `DecideCheckSelectAtom*`, `DecideMapSelectAtom*`, `DecidePlotSelectAtom*`, `DecideSemanticJoin`, `DecideExprBinary`, `DecideExprChoice`, `DecideExprScore`, and `?slot[...]` / `?WHERE` / `?AND` / `?LIMIT` rules) **without reserving any global SQL keywords**.
+   - Adds contextual PEG grammar rules (`DecideSelectAtom`, `DecideChooseAtom`, `DecidePartsAtom`, `DecideCompileSelectAtom`, `DecideCheckSelectAtom*`, `DecideMapSelectAtom*`, `DecidePlotSelectAtom*`, `DecideSemanticJoin`, `DecideExprBinary`, `DecideExprChoice`, `DecideExprScore`, and `?slot[...]` / `WHERE?` / `AND?` / `LIMIT?` / `JOIN?` rules—with `DecideTokenizer` merging `WHERE?`/`AND?`/`LIMIT?`/`DECIDE JOIN` into internal `?WHERE`/`?AND`/`?LIMIT`/`?DECIDE_JOIN` tokens) **without reserving any global SQL keywords**.
    - Every PEG construct lowers cleanly at parse/transform time to standard DuckDB `TableFunctionRef` or `FunctionExpression` AST nodes (`anofox_decide_*`).
 2. **DuckDB 1.5.6 Parity (`decide_*` & `anofox_decide_*`)**:
-   - Every capability is exposed as a standard DuckDB table or scalar function (`decide_sql`, `decide_query`, `decide_compile_sql`, `decide_compile_query`, `decide_check`, `decide_check_summary`, `decide_map_columns`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`, `decide_plot_query`, `decide_catalog`, `decide_row_state`, `decide_stats`, plus `anofox_decide_*` aliases).
+   - Every capability is exposed as a standard DuckDB table or scalar function (`decide_sql`, `decide_query`, `decide_sql_template`, `decide_compile_sql`, `decide_compile_query`, `decide_check`, `decide_check_summary`, `decide_map_columns`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`, `decide_plot_query`, `decide_catalog`, `decide_row_state`, `decide_stats`, plus `anofox_decide_*` aliases).
 
 ### Universal Execution vs. Compiled-SQL Symmetry
 
@@ -53,7 +53,7 @@ Every SQL-synthesizing primitive supports two symmetric modes:
 | Mode | PEG Dialect | Table Function | Output |
 | :--- | :--- | :--- | :--- |
 | **Execute** | `DECIDE '...'` / `DECIDE MAP ...` / `DECIDE PLOT ...` | `decide_query` / `decide_map` / `decide_plot_query` / `decide_compile_query` | Streams the actual result rows via `bind_replace` → `SubqueryRef` (pushes projections/filters into native & attached tables). |
-| **Compile & Audit** | `DECIDE SQL (...)` / `DECIDE MAP SQL ...` / `DECIDE CHECK SQL ...` / `DECIDE PLOT SQL ...` | `decide_sql` / `decide_compile_sql` / `decide_sql(..., verify := true)` / `decide_plot` | Compiles and verifies (`bind_ok`) the generated SQL **without executing the data query**, returning the specialized SQL, `status`, `confidence`, and `decisions` JSON. |
+| **Compile & Audit** | `DECIDE SQL (...)` / `DECIDE MAP SQL ...` / `DECIDE CHECK SQL ...` / `DECIDE PLOT SQL ...` | `decide_sql` / `decide_compile_sql` / `decide_map_columns` / `decide_plot` | Compiles and verifies (`bind_ok`) the generated SQL **without executing the data query**, returning the specialized SQL, `status`, `confidence`, and `decisions` JSON. |
 
 ---
 
@@ -66,7 +66,7 @@ Every SQL-synthesizing primitive supports two symmetric modes:
 - **Bounded Sample Profiling**: When `sample_values := true` (up to `sample_limit`), bounded distinct samples are profiled to help disambiguate categorical columns and filter literals.
 
 > [!IMPORTANT]
-> **Why `TEMP` Tables Are Rejected**: `DecideIntrospectCatalog` and the read-only verification/profiling engines open a separate read-only secondary `Connection` against the `DatabaseInstance` so they never mutate or deadlock the caller's transaction. Because DuckDB `TEMP` tables live exclusively in the caller's session-local `temp` catalog, they are invisible to secondary connections. Any `TEMP` table passed to `decide_check`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`, or `decide_sql` is rejected early with an actionable `Fix:` hint to materialize a permanent table or pass a `SELECT` query.
+> **Why `TEMP` Tables Are Rejected**: While `DecideIntrospectCatalog` and `VerifyDecideSqlBind` run on the caller's `ClientContext` (so `decide_catalog()` can inspect `TEMP` tables), all runtime sampling, profiling, and scanning operations (`DecidePopulateSampleValues`, `?slot(SELECT ...)`, `decide_check`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`) open a **separate read-only secondary `Connection(*context.db)`** so they never mutate or deadlock the caller's transaction. Because DuckDB `TEMP` tables live exclusively in the caller's session-local `temp` catalog—and uncommitted `BEGIN` writes are isolated from other connections—`decide_check`, `decide_map` (source), `decide_join`, `decide_classify_tree`, and `decide_plot` reject `TEMP` tables early with an actionable `Fix:` hint to materialize a committed permanent (non-TEMP) table or pass a `SELECT` over committed non-TEMP tables / inline `VALUES`.
 
 ---
 
@@ -74,20 +74,20 @@ Every SQL-synthesizing primitive supports two symmetric modes:
 
 ```mermaid
 flowchart TD
-    Bind["Bind Phase (EXPLAIN)"] -->|"0 Model Calls"| Meta["Resolve Provider & Device<br/>Emit Plan Calls: 0 (deferred to scan)"]
+    Bind["Bind Phase (EXPLAIN on scan/audit functions)"] -->|"0 Model Calls"| Meta["Resolve Provider/Device & Emit Plan Calls: 0 (deferred to scan)"]
     Scan["InitGlobal / Scan Phase (EXPLAIN ANALYZE)"] --> Scope["DecideScopedStats"]
     Scope --> Exec["Batched Model Inference"]
-    Exec -->|"Records batches, questions, dedup_hits,<br/>http_requests, http_retries, refusals,<br/>inference_ms, tokens, cost_usd"| SStats["DecideSessionStats<br/>(last_query & session_total)"]
-    Scope -->|"PopulateDecideExplainMetrics"| Explain["EXPLAIN ANALYZE extra_info<br/>(DuckDB 2.0) & decisions JSON"]
+    Exec -->|"Records batches, questions, dedup_hits, http_retries, inference_ms, tokens, cost_usd"| SStats["DecideSessionStats (last_query & session)"]
+    Scope -->|"PopulateDecideExplainMetrics"| Explain["EXPLAIN ANALYZE extra_info (DuckDB 2.0+) & decisions JSON"]
     SStats --> TableFn["SELECT * FROM decide_stats()"]
 ```
 
-- **Zero Bind-Time Model Calls**: `EXPLAIN` resolves the model `Provider` and `Device` without invoking any inference or HTTP request, reporting `Plan Calls: 0 (deferred to scan)` in `ToString` hooks (`DecideSqlToString`, `DecideCheckToString`, `DecideMapToString`, `DecideJoinToString`, `DecideTaxonomyToString`, `DecidePlotToString`).
-- **Runtime Telemetry**: `DecideScopedStats` wraps execution and feeds `PopulateDecideExplainMetrics` (in `src/include/decide_stats.hpp`), surfacing `Model`, `Device`, `Model Calls` (`batches / questions / dedup hits`), `Inference Time`, `HTTP Retries`, `Tokens`, and `Estimated Cost` in `EXPLAIN ANALYZE` (`extra_info` on DuckDB 2.0), in the `decisions` JSON `metrics` object, and in `decide_stats()` (`last_query` and `session_total` scopes).
+- **Zero Bind-Time Model Calls (Scan/Audit Functions)**: On scan/audit table functions (`decide_sql`, `decide_compile_sql`, `decide_check[_summary]`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`), `EXPLAIN` performs zero inference or HTTP calls and reports `Plan Calls: 0 (deferred to scan)` via `ToString` hooks (`DecidePlotToString` emits `Model`, `Provider`, `Device`; `Check`/`Join`/`Taxonomy` emit `Model` and `Provider/Device`; `Sql`/`Map` emit `Model` and `Local Only`). (`bind_replace` execute forms such as `decide_query`, `decide_map`, and `decide_plot_query` must resolve output schema at bind time.)
+- **Runtime Telemetry**: `DecideScopedStats` wraps execution and feeds `PopulateDecideExplainMetrics` (in `src/include/decide_stats.hpp`), surfacing `Model`, `Device`, `Model Calls` (`batches / questions / dedup hits`), `Inference Time`, `HTTP Retries`, `Tokens`, and `Estimated Cost` in `EXPLAIN ANALYZE` (`extra_info` on DuckDB 2.0+ when `HasDecideGetMetricsSupport()` is true), in the `decisions` JSON `metrics` object, and in `decide_stats()` (`'last_query'` and `'session'` scopes).
 
 ---
 
-## 5. Under the Hood: The Six Primitives & Composable SQL
+## 5. Under the Hood: The Seven Primitives & Composable SQL
 
 ### 5.1 Composable Text→SQL (`CHOOSE`, `PARTS`/`COMBINE`, FK Steiner Bridging)
 - **Single-template & Catalog-driven**: `DECIDE '<question>'` and `?slot[...]` holes in PEG templates (`decide_sql_template()`) score schema-valid candidates.
@@ -95,8 +95,8 @@ flowchart TD
 - **Composable `PARTS` / `COMBINE`**: `PARTS (p1 'hint' ON (expr): (SELECT ...), ...)` selects relevant CTE parts above `part_threshold` and merges them via `COMBINE (SELECT ...)` with **FK Steiner graph bridging** and **anti-fan-out CTEs** to prevent unintended row multiplication across multi-hop joins.
 
 ### 5.2 Inline `DECIDE` Compiler (`DECIDE SQL (<SELECT ...>)`)
-- **Compile-Time Schema Resolution** (`src/decide_inline_compile.cpp`): Rewrites `DECIDE '<predicate>' [ON <expr>]`, `DECIDE CHOICE '<prompt>' [...]`, and `DECIDE SCORE '<prompt>' [...]` inside a `SELECT` into concrete catalog column references and pure-SQL `WHERE` predicates—zero row-by-row model calls at runtime when the predicate resolves statically against schema/ENUM/FK metadata.
-- **Runtime Row State (`decide_row_state`)**: When row-level semantic evaluation is required at execution time, `decide_row_state(col1, col2, ...)` serializes deduplicated column-name/value pairs (capped at 1024 bytes per field) for scalar `decide_probability` / `decide_choice` / `decide_score` evaluation.
+- **Compile-Time Schema Resolution** (`src/decide_inline_compile.cpp`): For standalone `WHERE DECIDE '<predicate>'` (without `ON <expr>`), `BuildStructuredCandidates` uses temporal, numeric, boolean, string/`ENUM`, and sampled values to rewrite the predicate into a pure-SQL `WHERE` predicate with zero row-by-row model calls at runtime. When `ON <expr>` is given or for `DECIDE CHOICE` / `DECIDE SCORE` (which resolve the target column if `ON` is omitted), it compiles to `anofox_decide_probability` / `anofox_decide_choice` / `anofox_decide_score` over concrete catalog columns.
+- **Runtime Row State (`decide_row_state`)**: When row-level semantic evaluation is required at execution time, `decide_row_state(col1, col2, ...)` serializes non-NULL column-name/value pairs into compact JSON—deduplicating JOIN column names (`col_2`, ...) and truncating string values > 1024 bytes with `'...'`—for scalar `decide_probability` / `decide_choice` / `decide_score` evaluation.
 
 ### 5.3 `DECIDE CHECK` / `decide_check` / `decide_check_summary`
 - **Catalog-Comment Policy Rules**: When explicit rules are omitted, `ExtractCatalogCommentRules` automatically derives audit rules from `COMMENT ON COLUMN` and `COMMENT ON TABLE` metadata.
@@ -118,5 +118,5 @@ flowchart TD
 - **Level-Synchronous Batched Beam Search**: Traverses arbitrarily deep taxonomies level-by-level in batched model calls with configurable `beam_width` (`[1, 10]`) and `max_depth` (`[1, 32]`), computing exact conditional path probabilities (`level_probs`, `confidence`), `runner_up_path`, and early abstention (`abstained` when below `min_confidence`) with non-abstained leaf recovery.
 
 ### 5.7 `DECIDE PLOT` / `decide_plot` / `decide_plot_query`
-- **Schema-Constrained Chart Synthesis**: Combines Text→SQL (`data_sql`) with a bounded chart-type whitelist (`BARCHART`, `BARCHART_STACKED`, `LINECHART`, `SCATTER`, `HEATMAP`, `BOXPLOT`, `KPI`, `TABLE`) and `anofox-visualization` `::ROLE` casts (`::XAXIS`, `::YAXIS`, `::CATEGORY`, `::YFORMAT`, `::TITLE`, etc.) to emit standalone verified `plot_sql`.
+- **Schema-Constrained Chart Synthesis**: Combines Text→SQL (`data_sql`) with a bounded chart-type whitelist (`BARCHART`, `BARCHART_STACKED` requiring `n_categorical >= 1 && n_numeric >= 1 && n_categorical + n_temporal >= 2`, `LINECHART` requiring temporal + numeric, `SCATTER`, `HEATMAP`, `BOXPLOT`, `KPI`, `TABLE` emitting `*, '<title>'::TITLE` with no `::TABLE` cast) and `anofox-visualization` `::ROLE` casts (`::XAXIS`, `::YAXIS`, `::CATEGORY`, `::YFORMAT`, `::TITLE`, etc.) to emit standalone `plot_sql`. Standalone `decide_plot` verifies AST parse and uncasted projection bind (`bind_ok`), and performs full `::ROLE` bind verification when `anofox_visualization` role types exist in `TypeCatalogEntry`.
 - **Early `TypeCatalogEntry` Check**: `decide_plot_query` checks DuckDB's live `TypeCatalogEntry` for `anofox_visualization` role types **before** making any model calls—failing fast with an actionable `Fix:` pointing to `LOAD anofox_visualization` or `decide_plot(...)` with **0 wasted model calls**.
