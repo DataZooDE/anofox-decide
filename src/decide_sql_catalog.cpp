@@ -1,15 +1,21 @@
 #include "decide_sql_catalog.hpp"
 
+#include "anofox_function_alias.hpp"
+#include "decide_function_docs.hpp"
+#include "decide_guard.hpp"
 #include "duckdb_compat.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 
 #include <algorithm>
@@ -281,19 +287,84 @@ string MakeUniqueSlotName(const string &base_name, std::unordered_set<string> &u
 string BuildStringFilterPredicate(const string &alias, const DecideSqlColumn &col,
                                   std::unordered_set<string> &used_slot_names) {
 	const string slot_name = MakeUniqueSlotName(col.name, used_slot_names);
-	if (!col.sample_values.empty()) {
+	const vector<string> &hints = !col.sample_values.empty() ? col.sample_values : col.enum_values;
+	if (!hints.empty()) {
 		std::ostringstream pred;
 		pred << alias << "." << QuoteIdent(col.name) << " = ?filter_" << slot_name << "[";
-		for (size_t s = 0; s < col.sample_values.size(); ++s) {
+		for (size_t s = 0; s < hints.size(); ++s) {
 			if (s > 0) {
 				pred << ", ";
 			}
-			pred << QuoteSqlStringLiteral(col.sample_values[s]);
+			pred << QuoteSqlStringLiteral(hints[s]);
 		}
 		pred << "]";
 		return pred.str();
 	}
 	return alias + "." + QuoteIdent(col.name) + " = ?filter_" + slot_name + ":TEXT";
+}
+
+template <class ENUM_TYPE = EnumType>
+auto ExtractEnumValuesImpl(const LogicalType &type, int)
+    -> decltype(ENUM_TYPE::GetValuesInsertOrder(type), ENUM_TYPE::GetSize(type), vector<string>()) {
+	vector<string> out;
+	if (type.id() != LogicalTypeId::ENUM) {
+		return out;
+	}
+	const Vector &vals = ENUM_TYPE::GetValuesInsertOrder(type);
+	const idx_t sz = ENUM_TYPE::GetSize(type);
+	out.reserve(sz);
+	for (idx_t i = 0; i < sz; ++i) {
+		out.push_back(vals.GetValue(i).ToString());
+	}
+	return out;
+}
+
+template <class ENUM_TYPE = EnumType>
+vector<string> ExtractEnumValuesImpl(const LogicalType &, long) {
+	return {};
+}
+
+vector<string> ExtractEnumValues(const LogicalType &type) {
+	return ExtractEnumValuesImpl(type, 0);
+}
+
+template <class ENTRY>
+auto ExtractEntryTagsImpl(const ENTRY &entry, int)
+    -> decltype((entry.tags), unordered_map<string, string>()) {
+	unordered_map<string, string> out;
+	for (const auto &kv : entry.tags) {
+		out[::duckdb_compat::Str(kv.first)] = ::duckdb_compat::Str(kv.second);
+	}
+	return out;
+}
+
+template <class ENTRY>
+unordered_map<string, string> ExtractEntryTagsImpl(const ENTRY &, long) {
+	return {};
+}
+
+unordered_map<string, string> ExtractEntryTags(const CatalogEntry &entry) {
+	return ExtractEntryTagsImpl(entry, 0);
+}
+
+string FormatForeignKeyEdge(const DecideSqlForeignKey &fk) {
+	std::ostringstream os;
+	os << fk.from_relation << "(";
+	for (size_t c = 0; c < fk.from_columns.size(); ++c) {
+		if (c > 0) {
+			os << ", ";
+		}
+		os << fk.from_columns[c];
+	}
+	os << ") -> " << fk.to_relation << "(";
+	for (size_t c = 0; c < fk.to_columns.size(); ++c) {
+		if (c > 0) {
+			os << ", ";
+		}
+		os << fk.to_columns[c];
+	}
+	os << ")";
+	return os.str();
 }
 
 bool FindJoinCondition(const DecideSqlRelation &primary, const DecideSqlRelation &neighbor,
@@ -505,6 +576,10 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 				if (!entry.comment.IsNull()) {
 					rel.comment = entry.comment.ToString();
 				}
+				if (!schema.comment.IsNull()) {
+					rel.schema_comment = schema.comment.ToString();
+				}
+				rel.tags = ExtractEntryTags(entry);
 
 				if (!MatchesScopeTables(rel, scope.tables)) {
 					continue;
@@ -513,23 +588,34 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 				if (entry.type == CatalogType::TABLE_ENTRY) {
 					auto &table = entry.Cast<TableCatalogEntry>();
 					vector<string> pk_cols;
+					vector<string> unique_cols;
+					vector<string> not_null_cols;
 
 					for (const auto &constraint : table.GetConstraints()) {
 						if (!constraint) {
 							continue;
 						}
-						if (constraint->type == ConstraintType::UNIQUE) {
+						if (constraint->type == ConstraintType::NOT_NULL) {
+							auto &nn = constraint->Cast<NotNullConstraint>();
+							not_null_cols.push_back(::duckdb_compat::Str(table.GetColumn(nn.index).GetName()));
+						} else if (constraint->type == ConstraintType::UNIQUE) {
 							auto &unique = constraint->Cast<UniqueConstraint>();
-							if (!unique.IsPrimaryKey()) {
-								continue;
-							}
+							vector<string> &target = unique.IsPrimaryKey() ? pk_cols : unique_cols;
 							if (unique.HasIndex()) {
-								pk_cols.push_back(
+								target.push_back(
 								    ::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
 							} else {
 								for (auto &c : ::duckdb_compat::Strs(unique.GetColumnNames())) {
-									pk_cols.push_back(c);
+									target.push_back(c);
 								}
+							}
+						} else if (constraint->type == ConstraintType::CHECK) {
+							auto &chk = constraint->Cast<CheckConstraint>();
+							string expr_str = chk.expression ? chk.expression->ToString() : chk.ToString();
+							if (!expr_str.empty() &&
+							    std::find(rel.check_constraints.begin(), rel.check_constraints.end(), expr_str) ==
+							        rel.check_constraints.end()) {
+								rel.check_constraints.push_back(std::move(expr_str));
 							}
 						} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
 							auto &fk = constraint->Cast<ForeignKeyConstraint>();
@@ -568,6 +654,13 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 							col.comment = col_def.Comment().ToString();
 						}
 						col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
+						col.is_not_null = col.is_pk || ContainsCaseInsensitive(not_null_cols, col.name);
+						col.is_unique = col.is_pk || ContainsCaseInsensitive(unique_cols, col.name);
+						col.has_default = col_def.HasDefaultValue();
+						if (col.has_default) {
+							col.default_sql = col_def.DefaultValue().ToString();
+						}
+						col.enum_values = ExtractEnumValues(col_def.GetType());
 						rel.columns.push_back(std::move(col));
 					}
 				} else {
@@ -585,6 +678,7 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 							if (!cmt.IsNull()) {
 								col.comment = cmt.ToString();
 							}
+							col.enum_values = ExtractEnumValues(info->types[i]);
 							rel.columns.push_back(std::move(col));
 						}
 					}
@@ -872,6 +966,192 @@ string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector
 	os << "LIMIT? ?top_n:NUMBER";
 
 	return os.str();
+}
+
+namespace {
+
+struct DecideCatalogBindData : public TableFunctionData {
+	DecideSqlScope scope;
+};
+
+struct DecideCatalogRow {
+	string catalog_name;
+	string schema_name;
+	string relation_name;
+	string relation_type;
+	string relation_comment;
+	string schema_comment;
+	string column_name;
+	string column_type;
+	string category;
+	string column_comment;
+	bool is_pk = false;
+	bool is_not_null = false;
+	bool is_unique = false;
+	bool has_default = false;
+	string default_sql;
+	vector<string> enum_values;
+	vector<string> foreign_keys;
+	vector<string> check_constraints;
+};
+
+struct DecideCatalogGlobalState : public GlobalTableFunctionState {
+	vector<DecideCatalogRow> rows;
+	idx_t offset = 0;
+};
+
+Value ToVarcharListValue(const vector<string> &items) {
+	vector<Value> vals;
+	vals.reserve(items.size());
+	for (const auto &s : items) {
+		vals.emplace_back(s);
+	}
+	return Value::LIST(LogicalType::VARCHAR, std::move(vals));
+}
+
+unique_ptr<FunctionData> DecideCatalogBind(ClientContext &context, TableFunctionBindInput &input,
+                                           vector<LogicalType> &return_types,
+                                           duckdb_compat::BindNames &names) {
+	(void)context;
+	auto data = make_uniq<DecideCatalogBindData>();
+	if (auto v = duckdb_compat::FindNamedParameter(input.named_parameters, "catalog")) {
+		if (!v->IsNull()) {
+			data->scope.catalog = v->ToString();
+		}
+	}
+	if (auto v = duckdb_compat::FindNamedParameter(input.named_parameters, "schema")) {
+		if (!v->IsNull()) {
+			data->scope.schema = v->ToString();
+		}
+	}
+	if (auto v = duckdb_compat::FindNamedParameter(input.named_parameters, "tables")) {
+		if (!v->IsNull() && v->type().id() == LogicalTypeId::LIST) {
+			for (const auto &child : ListValue::GetChildren(*v)) {
+				if (!child.IsNull()) {
+					data->scope.tables.push_back(child.ToString());
+				}
+			}
+		}
+	}
+
+	return_types = {
+	    LogicalType::VARCHAR,                    // catalog_name
+	    LogicalType::VARCHAR,                    // schema_name
+	    LogicalType::VARCHAR,                    // relation_name
+	    LogicalType::VARCHAR,                    // relation_type
+	    LogicalType::VARCHAR,                    // relation_comment
+	    LogicalType::VARCHAR,                    // schema_comment
+	    LogicalType::VARCHAR,                    // column_name
+	    LogicalType::VARCHAR,                    // column_type
+	    LogicalType::VARCHAR,                    // category
+	    LogicalType::VARCHAR,                    // column_comment
+	    LogicalType::BOOLEAN,                    // is_pk
+	    LogicalType::BOOLEAN,                    // is_not_null
+	    LogicalType::BOOLEAN,                    // is_unique
+	    LogicalType::BOOLEAN,                    // has_default
+	    LogicalType::VARCHAR,                    // default_sql
+	    LogicalType::LIST(LogicalType::VARCHAR), // enum_values
+	    LogicalType::LIST(LogicalType::VARCHAR), // foreign_keys
+	    LogicalType::LIST(LogicalType::VARCHAR), // check_constraints
+	};
+	duckdb_compat::AssignBindNames(
+	    names, {"catalog_name", "schema_name", "relation_name", "relation_type", "relation_comment", "schema_comment",
+	            "column_name", "column_type", "category", "column_comment", "is_pk", "is_not_null", "is_unique",
+	            "has_default", "default_sql", "enum_values", "foreign_keys", "check_constraints"});
+	return std::move(data);
+}
+
+unique_ptr<GlobalTableFunctionState> DecideCatalogInitGlobal(ClientContext &context,
+                                                             TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<DecideCatalogBindData>();
+	auto state = make_uniq<DecideCatalogGlobalState>();
+	auto rels = DecideIntrospectCatalog(context, bind.scope);
+	for (const auto &rel : rels) {
+		for (const auto &col : rel.columns) {
+			DecideCatalogRow row;
+			row.catalog_name = rel.catalog;
+			row.schema_name = rel.schema;
+			row.relation_name = rel.name;
+			row.relation_type = rel.is_view ? "VIEW" : "TABLE";
+			row.relation_comment = rel.comment;
+			row.schema_comment = rel.schema_comment;
+			row.column_name = col.name;
+			row.column_type = col.type_name;
+			row.category = col.category;
+			row.column_comment = col.comment;
+			row.is_pk = col.is_pk;
+			row.is_not_null = col.is_not_null;
+			row.is_unique = col.is_unique;
+			row.has_default = col.has_default;
+			row.default_sql = col.default_sql;
+			row.enum_values = col.enum_values;
+			for (const auto &fk : rel.foreign_keys) {
+				if (StringUtil::CIEquals(fk.from_relation, rel.qualified_sql) &&
+				    ContainsCaseInsensitive(fk.from_columns, col.name)) {
+					row.foreign_keys.push_back(FormatForeignKeyEdge(fk));
+				}
+			}
+			row.check_constraints = rel.check_constraints;
+			state->rows.push_back(std::move(row));
+		}
+	}
+	return std::move(state);
+}
+
+void DecideCatalogScan(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	(void)context;
+	auto &state = data_p.global_state->Cast<DecideCatalogGlobalState>();
+	const idx_t total = state.rows.size();
+	if (state.offset >= total) {
+		output.SetCardinality(0);
+		return;
+	}
+	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, total - state.offset);
+	for (idx_t i = 0; i < count; ++i) {
+		const auto &r = state.rows[state.offset + i];
+		output.SetValue(0, i, Value(r.catalog_name));
+		output.SetValue(1, i, Value(r.schema_name));
+		output.SetValue(2, i, Value(r.relation_name));
+		output.SetValue(3, i, Value(r.relation_type));
+		output.SetValue(4, i, r.relation_comment.empty() ? Value() : Value(r.relation_comment));
+		output.SetValue(5, i, r.schema_comment.empty() ? Value() : Value(r.schema_comment));
+		output.SetValue(6, i, Value(r.column_name));
+		output.SetValue(7, i, Value(r.column_type));
+		output.SetValue(8, i, Value(r.category));
+		output.SetValue(9, i, r.column_comment.empty() ? Value() : Value(r.column_comment));
+		output.SetValue(10, i, Value::BOOLEAN(r.is_pk));
+		output.SetValue(11, i, Value::BOOLEAN(r.is_not_null));
+		output.SetValue(12, i, Value::BOOLEAN(r.is_unique));
+		output.SetValue(13, i, Value::BOOLEAN(r.has_default));
+		output.SetValue(14, i, r.default_sql.empty() ? Value() : Value(r.default_sql));
+		output.SetValue(15, i, ToVarcharListValue(r.enum_values));
+		output.SetValue(16, i, ToVarcharListValue(r.foreign_keys));
+		output.SetValue(17, i, ToVarcharListValue(r.check_constraints));
+	}
+	state.offset += count;
+	output.SetCardinality(count);
+}
+
+} // namespace
+
+void RegisterDecideCatalogMetadata(ExtensionLoader &loader) {
+	const auto V = LogicalType::VARCHAR;
+	const auto LV = LogicalType::LIST(LogicalType::VARCHAR);
+	TableFunction func("anofox_decide_catalog", {}, DECIDE_GUARD(DecideCatalogScan),
+	                   DECIDE_GUARD(DecideCatalogBind), DecideCatalogInitGlobal);
+	duckdb_compat::AddNamedParameter(func, "catalog", V);
+	duckdb_compat::AddNamedParameter(func, "schema", V);
+	duckdb_compat::AddNamedParameter(func, "tables", LV);
+	RegisterTableFunctionWithAlias(
+	    loader, std::move(func), "decide_catalog",
+	    DecideDocs("Introspect live DuckDB catalog metadata across native, TEMP, and ATTACHed databases (one row per "
+	               "column: relation/schema/column comments, PK/NOT NULL/UNIQUE/DEFAULT/CHECK/FK constraints, and "
+	               "ENUM allowed values).",
+	               "sql",
+	               {{{}, {}, "SELECT * FROM decide_catalog();"},
+	                {{"catalog", "schema", "tables"},
+	                 {V, V, LV},
+	                 "SELECT * FROM decide_catalog(schema := 'main', tables := ['tickets']);"}}));
 }
 
 } // namespace anofox
