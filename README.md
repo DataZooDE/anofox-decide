@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0%20%7C%201.5.6-brightgreen.svg" alt="DuckDB 2.0 | 1.5.6"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
-  <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.21-0b5d5e.svg" alt="Release v2026.12.21"></a>
+  <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.22-0b5d5e.svg" alt="Release v2026.12.22"></a>
   <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_5_skills-8A2BE2.svg" alt="Claude Code plugin · 5 skills"></a>
 </p>
 
@@ -57,10 +57,20 @@ FROM tickets;
 - **Curves**: `decide_roc_curve_by`, `decide_calibration_curve_by`, and `decide_metrics_by` plot directly with [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) (`anofox_plot`)
 - **Calibration**: fit per-model Platt scaling with `decide_fit_calibration` and attach it at registration
 
-### Natural language to SQL (`DECIDE` & `decide_query`)
-- **Zero free-form SQL hallucination**: Ramp-style decomposed decision-model slots (`?agg[...]`, `?dim[...]`, `JOIN?`, `WHERE?`, `?d:DATE`, `?n:NUMBER`) specialize a DuckDB AST and bind-verify it against the live catalog before execution
-- **DuckDB 2.0 PEG dialect**: `SET current_dialect = 'decide';` enables `DECIDE '...'`, `DECIDE SQL '...'`, and inline `?` template holes natively in DuckDB's Packrat PEG grammar
-- **Works everywhere**: `decide_query`, `decide_sql`, and `decide_sql_template` run identically on DuckDB 1.5.6 and 2.0.1 across native tables and attached SQLite, Postgres, MySQL, Iceberg, or DuckLake catalogs
+### DECIDE SQL Primitives Suite (`SET current_dialect = 'decide'` & `decide_*` functions)
+- **Zero free-form SQL hallucination**: Ramp-style decomposed decision-model slots (`?agg[...]`, `?dim[...]`, `JOIN?`, `WHERE?`, `?d:DATE`, `?n:NUMBER`) specialize a DuckDB AST and bind-verify it against the live catalog before execution ([`06_natural_language_sql.sql`](examples/06_natural_language_sql.sql)).
+- **Dual-surface & Execute vs. Compile symmetry**: DuckDB 2.0 contextual PEG dialect (`DECIDE ...` / `DECIDE SQL ...`) lowers cleanly to `decide_*` / `anofox_decide_*` functions with full DuckDB 1.5.6 parity. See [Architecture](docs/ARCHITECTURE.md) and [DECIDE SQL Suite Guide](docs/guides/04-decide-sql-suite.md).
+
+| Primitive | DuckDB 2.0 PEG | DuckDB 1.5.6+ SQL | What it does | Example |
+|---|---|---|---|---|
+| **Text → SQL & Compose** | `DECIDE '...'` / `CHOOSE` / `PARTS` / `COMBINE` | `decide_query` / `decide_sql` / `decide_sql_template` | Catalog-grounded Text→SQL with FK Steiner bridging | [`06`](examples/06_natural_language_sql.sql) |
+| **Inline `DECIDE`** | `DECIDE '...'`, `DECIDE CHOICE`, `DECIDE SCORE` | `decide_compile_sql` / `decide_compile_query` / `decide_row_state` | Compile-time schema & pure-SQL `WHERE` resolution | [`07`](examples/07_inline_decide_expressions.sql) |
+| **Policy & DQ Audit** | `DECIDE CHECK [SUMMARY] [SQL] ON ...` | `decide_check` / `decide_check_summary` | `pass`/`review`/`fail` audits from rules or `COMMENT ON COLUMN` | [`08`](examples/08_policy_audit.sql) |
+| **Schema Mapping ETL** | `DECIDE MAP [SQL] FROM ... INTO ...` | `decide_map_columns` / `decide_map` | Hungarian 1:1 mapping, `ENUM`/`DEFAULT` priors, `TRY_STRPTIME` | [`09`](examples/09_schema_mapping.sql) |
+| **Semantic Join** | `FROM a DECIDE JOIN b ON '...'` | `decide_join` | 2-stage lexical blocking + batched pairwise reranking | [`10`](examples/10_semantic_join.sql) |
+| **Taxonomy Tree** | — | `decide_classify_tree` | PK/self-FK auto-discovery, 3-color DFS, batched beam search | [`11`](examples/11_taxonomy_classification.sql) |
+| **Verified Chart SQL** | `DECIDE PLOT [SQL] '...' [FROM ...]` | `decide_plot` / `decide_plot_query` | Synthesizes verified `anofox-visualization` `::ROLE` SQL | [`12`](examples/12_decide_plot.sql) |
+| **Catalog & Telemetry** | `EXPLAIN` / `EXPLAIN ANALYZE` | `decide_catalog()` / `decide_stats()` | Zero bind-time model calls; runtime call/token/cost tracking | [Guide](docs/guides/04-decide-sql-suite.md) |
 
 ### Safe by default
 - **Zero hidden calls**: no weights shipped and nothing called until you register or download a model
@@ -247,7 +257,7 @@ PARTS (
 );
 ```
 
-Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthrough [`examples/06_natural_language_sql.sql`](examples/06_natural_language_sql.sql).
+Full syntax, named parameters, and output columns: [Natural Language to SQL](docs/api/01-functions.md#natural-language-to-sql) and runnable walkthroughs [`examples/`](examples/README.md) (`06`–`12`, starting with [`06_natural_language_sql.sql`](examples/06_natural_language_sql.sql)).
 
 ## Model Benchmark Snapshot
 
@@ -310,6 +320,7 @@ df = con.execute("""
 | [Getting Started](docs/guides/01-getting-started.md) | Install, `decide_doctor()`, a first real decision, thresholds, and metrics |
 | [Choosing a model](docs/guides/02-choosing-a-model.md) | Hosted vs local server vs in-process, evaluation results, comparing models on your data |
 | [Evaluate and calibrate](docs/guides/03-evaluate-and-calibrate.md) | Metrics, ROC & calibration curves, plotting with `anofox_plot`, Platt scaling, abstaining |
+| [DECIDE SQL Primitives Suite](docs/guides/04-decide-sql-suite.md) | Hands-on walkthrough of all 7 primitives + `PARTS`/`COMBINE`, `EXPLAIN`/`EXPLAIN ANALYZE`, `decide_catalog()`, and `decide_stats()` |
 
 ### API Reference
 
@@ -326,6 +337,7 @@ df = con.execute("""
 
 | Document | What it is |
 |---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-surface PEG + function architecture, catalog integration, `EXPLAIN` telemetry, and internals of all 7 primitives |
 | [docs/EVALUATION.md](docs/EVALUATION.md) | 200-ticket benchmark results, methodology, and reproduction commands |
 | [docs/GPU_BACKENDS.md](docs/GPU_BACKENDS.md), [docs/GPU_ROCM.md](docs/GPU_ROCM.md) | GPU requirements, measurements, limits, and the ROCm plugin |
 | [docs/BUILDING.md](docs/BUILDING.md) | Building and testing from source |
@@ -350,7 +362,7 @@ Install in any Claude Code session:
 | Skill | Covers |
 |---|---|
 | `anofox-decide-questions` | binary, choice, and score questions; `decide_probability`, `decide_choice`, `decide_choice_distribution`, `decide_score`, `decide_table`, `decide_answers`; `local_only := true`, NULLs, refusals, concurrency |
-| `anofox-decide-sql` | natural-language-to-SQL: DuckDB 2.0 `DECIDE` PEG dialect, `decide_query`, `decide_sql`, `decide_sql_template`, `local_only := true`, `sample_values := true`, `needs_clarification` |
+| `anofox-decide-sql` | full DECIDE SQL Primitives Suite: `DECIDE`, `DECIDE SQL`, `CHOOSE`/`PARTS`/`COMBINE`, `DECIDE CHECK`, `DECIDE MAP`, `DECIDE JOIN`, `decide_classify_tree`, `DECIDE PLOT`, `decide_catalog`, `decide_stats`, `EXPLAIN` telemetry |
 | `anofox-decide-models` | every provider (OpenRouter, Liquid, TypeSafe, Cloudflare, Google, OpenAI, Microsoft, strands, systemone), options MAP, remote opt-in, secrets, settings, errors & fixes |
 | `anofox-decide-local` | Laya & Julia (1 / 1.5 / 2) in-process, `decide_download`, `local_only := true`, custom ONNX exports, long text, batching, CUDA/ROCm/MLX GPU plugins |
 | `anofox-decide-evaluate` | metrics, ROC & calibration curves (`anofox_plot`), comparing models, Platt scaling, thresholds, abstaining |
@@ -361,7 +373,7 @@ function is covered). For local plugin development: `claude --plugin-dir ./plugi
 
 ## Status
 
-Calendar-versioned (this is `2026.12.21`), built and tested in CI on Linux (`amd64`, `arm64`), macOS (`arm64`),
+Calendar-versioned (this is `2026.12.22`), built and tested in CI on Linux (`amd64`, `arm64`), macOS (`arm64`),
 and Windows (`amd64`) against **DuckDB 2.0.1** and **DuckDB 1.5.6**. Provider status:
 [Providers](docs/api/02-providers.md#overview).
 

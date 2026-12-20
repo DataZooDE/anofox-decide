@@ -6,6 +6,27 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.22] - 2026-12-20
+
+### Added
+- **Compile-time inline `DECIDE` compiler, catalog introspection & `EXPLAIN` / `EXPLAIN ANALYZE` telemetry** (#87):
+  - Inline `DECIDE '<predicate>' [ON <expr>]`, `DECIDE CHOICE`, and `DECIDE SCORE` expressions inside `SELECT`, `WHERE`, `GROUP BY`, and `ORDER BY`, plus `DECIDE SQL (<SELECT ...>)`, `decide_compile_sql`, `decide_compile_query`, and `decide_row_state(col1, ...)`.
+  - `decide_catalog([catalog, schema, tables])` exposing live `COMMENT ON SCHEMA/TABLE/VIEW/COLUMN`, `PRIMARY KEY`, `FOREIGN KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, and `ENUM` metadata across native and attached catalogs.
+  - Zero bind-time model calls in `EXPLAIN` (`Plan Calls: 0 (deferred to scan)`), runtime `DecideScopedStats` / `DecideSessionStats` surfaced in `EXPLAIN ANALYZE` (`extra_info`), `decisions` JSON `metrics`, and `SELECT * FROM decide_stats()`.
+- **Semantic policy & data-quality audits (`DECIDE CHECK`, `decide_check`, `decide_check_summary`)** (#88):
+  - `DECIDE CHECK [SUMMARY] [SQL] ON <source> [WITH (...)] [(rules)]` and portable `decide_check` / `decide_check_summary` classifying `(row, rule)` pairs into `pass`, `review`, or `fail` with `min_p`/`max_p` directions, `review_margin` (`[0.0, 0.45]`), and automatic rule extraction from `COMMENT ON COLUMN` / `COMMENT ON TABLE` when `rules` is omitted.
+- **Semantic 1-to-1 schema mapping & ETL (`DECIDE MAP`, `decide_map_columns`, `decide_map`)** (#89):
+  - `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (...)]` and portable `decide_map_columns` / `decide_map` using Kuhn-Munkres Hungarian 1:1 bipartite matching with dummy columns, type + `ENUM` priors, `DEFAULT` preservation, and `TRY_STRPTIME` non-ISO date parsing.
+- **Two-stage semantic joins & entity resolution (`DECIDE JOIN`, `decide_join`)** (#90):
+  - `FROM a DECIDE JOIN b ON '<criterion>' [WITH (...)]` and portable `decide_join` combining Stage 1 lexical blocking (optional `block_on`, ASCII-folded token + 3-gram Jaccard `top_k` shortlist, `max_pairs` guardrail) with Stage 2 batched pairwise reranking (`match`/`review`/`no_match`) and optional Hungarian `one_to_one` assignment.
+- **Hierarchical taxonomy classification (`decide_classify_tree`)** (#91):
+  - PK and self-referencing FK auto-discovery, 3-color DFS cycle & orphan guard, and level-synchronous batched beam search (`beam_width`, `max_depth`, `min_confidence`) with exact conditional path probabilities (`level_probs`, `confidence`), `runner_up_path`, and early abstention.
+- **Verified chart SQL synthesis (`DECIDE PLOT`, `decide_plot`, `decide_plot_query`)** (#92):
+  - `DECIDE PLOT [SQL] '<prompt>' [FROM <source>] [WITH (...)]` and portable `decide_plot` / `decide_plot_query` synthesizing schema-constrained `anofox-visualization` `::ROLE` SQL with early `TypeCatalogEntry` verification (0 wasted model calls if `anofox_visualization` is not loaded).
+- **Architecture, practical guide, examples & plugin overhaul**:
+  - Added [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (with Mermaid diagrams) and [`docs/guides/04-decide-sql-suite.md`](docs/guides/04-decide-sql-suite.md).
+  - Updated `README.md`, `docs/guides/01-getting-started.md`, `docs/api/01-functions.md`, `docs/api/05-settings.md`, `docs/api/06-troubleshooting.md`, `examples/README.md`, `plugins/README.md`, `plugins/anofox-decide/README.md`, `plugins/anofox-decide/.claude-plugin/plugin.json`, and all 5 skills (`v2026.12.22`).
+
 ## [2026.12.21] - 2026-12-19
 
 ### Added

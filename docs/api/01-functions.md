@@ -47,7 +47,7 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_sql_template([catalog, schema, tables, sample_values, sample_limit])` | `VARCHAR` | scaffold an editable PEG SQL template from DuckDB's live catalog (tables, views, comments, 2-table FKs, attached catalogs) |
 | `decide_compile_sql(sql[, ...])` | table (1 row) | compile inline `DECIDE '...'`, `DECIDE CHOICE`, and `DECIDE SCORE` holes against the live catalog into concrete columns and `WHERE` predicates without executing |
 | `decide_compile_query(sql[, ...])` | table | compile and execute a `SELECT` containing inline `DECIDE` expressions via `bind_replace` |
-| `decide_catalog([catalog, schema, tables])` | table | inspect live catalog metadata (`table`, `column`, `type`, `comment`, `enum_values`, `constraints`, `foreign_keys`) |
+| `decide_catalog([catalog, schema, tables])` | table | inspect live catalog metadata (`catalog_name`, `schema_name`, `relation_name`, `relation_type`, `relation_comment`, `schema_comment`, `column_name`, `column_type`, `category`, `column_comment`, `is_pk`, `is_not_null`, `is_unique`, `has_default`, `default_sql`, `enum_values`, `foreign_keys`, `check_constraints`) |
 | `decide_row_state(col1, ...)` | `VARCHAR` | format non-NULL row columns into compact JSON (`{"col": val, ...}`) |
 | `decide_stats()` | table | inspect last-query and cumulative session telemetry (batches, questions, dedup hits, tokens, latency, device, cost) |
 | `decide_check(source[, rules][, ...])` | table | audit a table, view, or `SELECT` query against semantic policy rules (`pass`/`review`/`fail`) in batched calls; omits `rules` to derive them from `COMMENT ON COLUMN` |
@@ -100,7 +100,7 @@ Turn natural-language questions into bind-verified, read-only DuckDB SQL using d
 
 ### DuckDB 2.0 PEG dialect (`SET current_dialect = 'decide';`)
 
-On DuckDB 2.0, `anofox_decide` registers a native `DialectExtension` named `'decide'` that extends DuckDB's Packrat PEG grammar (`SelectAtom`, `InnerTableRef`, `JoinClause`, `SingleExpression`, `WhereClause`, `DescOrAsc`, and `LimitClause`). Standard DuckSQL and `?` prepared-statement parameters remain intact.
+On DuckDB 2.0, `anofox_decide` registers a native `DialectExtension` named `'decide'` that extends DuckDB's Packrat PEG grammar (`SelectAtom`, `InnerTableRef`, `JoinClause`, `SingleExpression`, `WhereClause`, `OrderByExpression`, and `LimitClause`). Standard DuckSQL and `?` prepared-statement parameters remain intact.
 
 ```text
 SET current_dialect = 'decide';
@@ -323,7 +323,7 @@ INSERT INTO invoices
 SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', min_confidence := 0.70);
 ```
 
-- **Named parameters**: `sample_rows` (default `10`, bounded `1..100`), `min_confidence` (default `0.70`), `allow_partial` (default `false`; when `true`, skips `needs_review` / optional unfilled target columns), `model`, `local_only`.
+- **Named parameters**: `sample_rows` (default `10`, bounded `1..100`), `min_confidence` (default `0.70`, bounded `[0.40, 1.0]`), `allow_partial` (default `false`; when `true`, accepts and projects `needs_review` mappings with `0.40 <= p < min_confidence` instead of throwing, and allows them to satisfy `NOT NULL`; unfilled optional target columns always use `DEFAULT` or `CAST(NULL AS <type>)`), `model`, `local_only`.
 - **Statuses & guardrails**: `mapped` (`p >= min_confidence`), `needs_review` (`0.40 <= p < min_confidence`), `unmapped` (`NONE` or `p < 0.40`), and `missing_required` (`NOT NULL` target column without `DEFAULT` that received no `mapped` source column). `decide_map` raises an actionable `Fix:` error on `missing_required`, `needs_review` (unless `allow_partial := true`), or zero mapped columns.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (...)]`. `EXPLAIN DECIDE MAP SQL ...` performs 0 model calls.
 
@@ -366,7 +366,7 @@ FROM decide_classify_tree(
 ```
 
 - **Catalog auto-discovery**: auto-discovers `id_col` from `taxonomy_table`'s `PRIMARY KEY` (falling back to `id` / `node_id`), `parent_col` from a self-referencing `FOREIGN KEY` (falling back to `parent_id`), `label_col` (`label`/`name`/`title`), `desc_col` (`description`/`desc`), `row_id_col` from `source`'s `PRIMARY KEY` (falling back to 1-based row index), and `COMMENT ON TABLE` as domain framing in the `choice` instruction.
-- **Named parameters**: `id_col`, `parent_col`, `label_col`, `desc_col`, `row_id_col`, `beam_width` (default `2`, bounded `1..10`), `min_confidence` (default `0.50`, in `(0.0, 1.0)`), `max_depth` (default `8`, bounded `1..32`), `max_rows` (default `10000`), `model`, `local_only`.
+- **Named parameters**: `id_col`, `parent_col`, `label_col`, `desc_col`, `row_id_col`, `beam_width` (default `2`, bounded `1..10`), `min_confidence` (default `0.50`, in `[0.0, 1.0)`), `max_depth` (default `8`, bounded `1..32`), `max_rows` (default `10000`), `model`, `local_only`.
 - **Graph validation & guardrails**: rejects cycles (3-color DFS naming the cycle node), orphan `parent_id`s, duplicate IDs, missing roots, `TEMP` tables, and `source` exceeding `max_rows` with actionable `Fix:` errors. `EXPLAIN` performs 0 model calls.
 
 ### Text to Visualization (`DECIDE PLOT`, `decide_plot`, `decide_plot_query`)
@@ -383,7 +383,7 @@ SELECT * FROM decide_plot_query('Compare refund rate by team and language', sour
 ```
 
 - **Schema-constrained chart selection**: profiles `data_sql` (`LIMIT 200`) on a read-only connection and restricts the single batched `DecideEvaluateBatch` call to structurally valid chart roles (`LINECHART` only with a temporal column, `HEATMAP` only with `>= 2` categorical columns + numeric measure, `SCATTER` only with `>= 2` numeric measures, `KPI` on 1-row numeric results, `BARCHART`/`BARCHART_STACKED`/`BOXPLOT` on categorical + numeric, `TABLE` always available).
-- **Named parameters**: `source` (table, view, or read-only `SELECT` query), `template`, `tables`, `catalog`, `schema`, `model`, `local_only`, `min_confidence` (default `0.50`), `verify` (default `true`).
+- **Named parameters**: `source` (table, view, or read-only `SELECT` query; plots raw `source` directly without Text→SQL aggregation, whereas `tables := [...]` runs end-to-end Text→SQL→Chart), `template`, `tables`, `catalog`, `schema`, `model`, `local_only`, `min_confidence` (default `0.65`), `verify` (default `true`).
 - **Catalog enrichment & verification**: reads `COMMENT ON TABLE` / `COMMENT ON COLUMN` to build escaped `::TITLE` and smart `'percent'::YFORMAT` hints. `bind_ok` verifies AST parsing, uncasted bind, and (when `anofox_visualization` role types exist in DuckDB's `TypeCatalogEntry`) full `::ROLE` bind.
 - **Contract discovery**: `anofox_decide_plot` / `decide_plot` is tagged `anofox.family = 'decide'` in `duckdb_functions().tags` with category `viz`.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE PLOT [SQL] '<prompt>' [FROM <source>] [WITH (...)] [template]`. `EXPLAIN DECIDE PLOT SQL ...` performs 0 model calls.

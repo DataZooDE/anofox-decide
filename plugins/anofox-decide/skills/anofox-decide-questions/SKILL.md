@@ -16,19 +16,18 @@ description: >
   decide_choice / decide_choice_distribution / decide_score / decide_table / decide_answers /
   decide_many calls: classifying tickets, routing, flagging, rating, or tagging rows with an LLM
   decision model in SQL.
-version: 2026.12.21
+version: 2026.12.22
 user-invocable: false
 ---
 
 # Anofox Decide — Questions & Decision Functions
 
-**Extension:** `anofox_decide` v2026.12.21 | **DuckDB:** v1.5.6 / v2.0 | **Dual naming:** every
+**Extension:** `anofox_decide` v2026.12.22 | **DuckDB:** v1.5.6 / v2.0 | **Dual naming:** every
 function is `anofox_decide_<name>` and the short alias `decide_<name>` (identical)
 
 You write the question and the possible answers in the query. A purpose-built decision model answers
 with **probabilities**, not just labels. Picking and registering a model: `anofox-decide-models`.
-Natural-language-to-SQL (`DECIDE`, `decide_query`, `decide_sql`, `decide_sql_template`): `anofox-decide-sql`.
-Semantic policy audits (`DECIDE CHECK`, `decide_check`, `decide_check_summary`): `anofox-decide-sql` and `docs/api/01-functions.md`.
+Decision-Model SQL Primitives Suite (`DECIDE`, `DECIDE SQL`, `CHOOSE`/`PARTS`, `DECIDE CHECK`, `DECIDE MAP`, `DECIDE JOIN`, `decide_classify_tree`, `DECIDE PLOT`, `decide_catalog`, `decide_stats`): `anofox-decide-sql`.
 Measuring the answers: `anofox-decide-evaluate`.
 
 ```sql

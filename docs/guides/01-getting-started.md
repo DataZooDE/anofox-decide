@@ -148,7 +148,7 @@ FROM scored;
 ```
 
 The complete, runnable version is [`examples/02_support_triage.sql`](../../examples/02_support_triage.sql); it
-starts on the `stub` so it runs offline, and the lines marked `REAL MODEL` switch it to a real one. The
+defaults to local in-process `laya-multilingual` (and shows commented hosted provider options at the top). The
 example files read their data from the repository (`examples/data/`), so run them from a clone of it; the
 other examples are listed in [`examples/`](../../examples/README.md).
 
@@ -157,4 +157,5 @@ other examples are listed in [`examples/`](../../examples/README.md).
 - Every question kind, `decide_table` and scoring a whole table fast: [Functions](../api/01-functions.md)
 - Which model to use, and how to compare them on your data: [Choosing a model](02-choosing-a-model.md)
 - How good are the probabilities, and how to fix the cut-off: [Evaluate and calibrate](03-evaluate-and-calibrate.md)
+- DECIDE SQL Primitives Suite (`DECIDE`, `CHECK`, `MAP`, `JOIN`, `decide_classify_tree`, `PLOT`): [DECIDE SQL Suite](04-decide-sql-suite.md) and [Architecture](../ARCHITECTURE.md)
 - Something fails: [Troubleshooting](../api/06-troubleshooting.md)

@@ -41,3 +41,7 @@ thread per core adds no arithmetic and slows every step), so `SET threads = 1` m
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | a proxy for remote models (`HTTPS_PROXY` for `https://` endpoints, `HTTP_PROXY` for `http://`, `ALL_PROXY` as the fallback) and for `decide_download`; `NO_PROXY` lists hosts to reach directly. The lowercase forms are also read; `localhost`, `127.0.0.1` and `::1` are never proxied |
 | `DATAZOO_DISABLE_TELEMETRY=1` | turns telemetry off, like `SET anofox_telemetry_enabled = false` |
 | `DATAZOO_NO_BANNER=1` | silences the feedback banner, like `SET datazoo_banner = false` |
+
+## DuckDB 2.0 PEG Dialect
+
+On DuckDB 2.0+, enable the contextual `decide` PEG dialect (`SET current_dialect = 'decide';`) to use `DECIDE '...'`, `DECIDE SQL (...)`, `DECIDE CHECK`, `DECIDE MAP`, `DECIDE JOIN`, and `DECIDE PLOT` syntax directly in SQL. Reset with `SET current_dialect = 'duckdb';`. On DuckDB 1.5.6, use the `decide_*` / `anofox_decide_*` functions. See [DECIDE SQL Suite](../guides/04-decide-sql-suite.md) and [Architecture](../ARCHITECTURE.md).
