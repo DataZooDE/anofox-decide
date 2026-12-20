@@ -17,6 +17,7 @@ community repository, plain `duckdb` works.)
 | [`04_compare_models.sql`](04_compare_models.sql) | Several hosted models on the same labelled tickets, side by side | hosted (keys) |
 | [`05_local_model.sql`](05_local_model.sql) | Downloading and running local in-process models (`laya-*` / `julia-*` via built-in ggml) | local `laya-multilingual` |
 | [`06_natural_language_sql.sql`](06_natural_language_sql.sql) | DuckDB 2.0 `DECIDE` PEG dialect (`SET current_dialect = 'decide'`, `DECIDE`, `DECIDE SQL`, inline `?` holes, CTEs, `ATTACH`ed catalogs; pre-2.0 hint at bottom) | local `laya-multilingual` |
+| [`07_inline_decide_expressions.sql`](07_inline_decide_expressions.sql) | Inline `WHERE DECIDE '...'`, `DECIDE CHOICE`, `DECIDE SCORE`, `DECIDE SQL (...)` compilation, `decide_catalog()`, `EXPLAIN`, and `decide_stats()` | local `laya-multilingual` |
 
 Every example parses cleanly under `test/cpp/test_decide_docs.cpp` on every build so none can drift from the extension. Swap in any hosted provider (OpenRouter, Liquid AI, TypeSafe, Cloudflare, Google, OpenAI) using the commented lines at the top of each file.
 

@@ -1,0 +1,159 @@
+# name: test/sql/decide_inline_peg_live.test
+# description: LIVE E2E tests for inline DECIDE PEG expressions, DECIDE SQL (...), structured WHERE
+#              compilation, semantic WHERE/ORDER BY compilation, EXPLAIN/EXPLAIN ANALYZE, decide_stats,
+#              and decide_catalog on BOTH local laya-multilingual and hosted Liquid d1.2.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+SET current_dialect = 'decide';
+
+statement ok
+CREATE TYPE order_region AS ENUM ('North', 'South', 'East', 'West');
+
+statement ok
+CREATE TABLE acme_orders (
+    order_id INTEGER PRIMARY KEY,
+    order_date DATE NOT NULL,
+    region order_region NOT NULL,
+    revenue DOUBLE NOT NULL,
+    account VARCHAR NOT NULL
+);
+
+statement ok
+COMMENT ON COLUMN acme_orders.region IS 'Sales region (North, South, East, West)';
+
+statement ok
+COMMENT ON COLUMN acme_orders.revenue IS 'Order revenue in USD';
+
+statement ok
+INSERT INTO acme_orders VALUES
+    (101, DATE '2025-01-15', 'North', 1450.00, 'Nordic Retail GmbH'),
+    (102, DATE '2025-02-20', 'North',  820.00, 'Baltic Logistics'),
+    (103, DATE '2025-03-10', 'North', 2300.00, 'Hanseatic Freight'),
+    (104, DATE '2025-02-05', 'South', 1900.00, 'Alpine Tech AG'),
+    (105, DATE '2025-04-12', 'North', 1750.00, 'Fjord Marine');
+
+statement ok
+CREATE TABLE support_tickets AS
+SELECT * FROM read_csv('examples/data/support_tickets.csv');
+
+statement ok
+COMMENT ON COLUMN support_tickets.text IS 'Raw customer support ticket body in English, German, or French';
+
+# 1. Local laya-multilingual: structured WHERE DECIDE compiles to pure SQL (0 per-row calls!)
+statement ok
+SET anofox_decide_model = 'laya-multilingual';
+
+query IIII
+SELECT status, bind_ok,
+       sql LIKE '%region%' AND sql LIKE '%2025-01-01%' AND sql LIKE '%revenue%',
+       sql NOT LIKE '%anofox_decide_probability%'
+FROM (
+    DECIDE SQL (
+        SELECT order_id, account, revenue
+        FROM acme_orders
+        WHERE DECIDE 'orders in North in Q1 2025 with revenue over 1000'
+          WITH (local_only = true)
+        ORDER BY order_id
+    )
+);
+----
+ok	true	true	true
+
+# Direct execution of structured WHERE DECIDE
+query II
+SELECT order_id, account
+FROM acme_orders
+WHERE DECIDE 'orders in North in Q1 2025 with revenue over 1000' WITH (local_only = true)
+ORDER BY order_id;
+----
+101	Nordic Retail GmbH
+103	Hanseatic Freight
+
+# 2. Local laya-multilingual: semantic WHERE DECIDE + DECIDE SCORE resolves exact column support_tickets.text
+query III
+SELECT status, bind_ok,
+       sql LIKE '%support_tickets.%text%' AND sql NOT LIKE '%row_state(*)%'
+FROM (
+    DECIDE SQL (
+        SELECT id, text
+        FROM support_tickets
+        WHERE DECIDE 'customer requests a refund' > 0.75
+        ORDER BY DECIDE SCORE 'how frustrated is the writer' ['calm', 'frustrated', 'angry'] DESC
+        LIMIT 5
+    )
+);
+----
+ok	true	true
+
+# Direct execution of semantic WHERE DECIDE + DECIDE SCORE
+query I
+SELECT count(*) >= 1
+FROM (
+    SELECT id, text
+    FROM support_tickets
+    WHERE DECIDE 'customer requests a refund' > 0.75
+    ORDER BY DECIDE SCORE 'how frustrated is the writer' ['calm', 'frustrated', 'angry'] DESC
+    LIMIT 5
+);
+----
+true
+
+# 3. Hosted Liquid d1.2: DECIDE SQL + direct execution
+statement ok
+SET anofox_decide_model = 'd1.2';
+
+query III
+SELECT status, bind_ok,
+       sql LIKE '%region%' AND sql LIKE '%revenue%'
+FROM (
+    DECIDE SQL (
+        SELECT order_id, account, revenue
+        FROM acme_orders
+        WHERE DECIDE 'orders in North in Q1 2025 with revenue over 1000'
+        ORDER BY order_id
+    )
+);
+----
+ok	true	true
+
+query II
+SELECT order_id, account
+FROM acme_orders
+WHERE DECIDE 'orders in North in Q1 2025 with revenue over 1000'
+ORDER BY order_id;
+----
+101	Nordic Retail GmbH
+103	Hanseatic Freight
+
+# 4. EXPLAIN (0 calls), EXPLAIN ANALYZE, decide_stats, decide_catalog
+query II
+EXPLAIN DECIDE SQL (SELECT order_id FROM acme_orders WHERE DECIDE 'orders in North');
+----
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
+
+query I
+SELECT count(*) >= 1 FROM decide_stats() WHERE scope = 'session' AND batches >= 1;
+----
+true
+
+query I
+SELECT count(*) >= 4 FROM decide_catalog(tables := ['acme_orders']);
+----
+true

@@ -1,0 +1,76 @@
+# name: test/sql/decide_inline_peg.test
+# description: Portable offline SQL tests for inline DECIDE compilation, decide_catalog, decide_row_state,
+#              decide_stats, and EXPLAIN 0-call metadata (compatible with DuckDB 1.5.6 and 2.0.1).
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TYPE ticket_priority AS ENUM ('low', 'normal', 'high', 'urgent');
+
+statement ok
+CREATE TABLE tickets (
+    id INTEGER PRIMARY KEY,
+    priority ticket_priority NOT NULL,
+    text VARCHAR NOT NULL
+);
+
+statement ok
+COMMENT ON COLUMN tickets.text IS 'Customer support message body';
+
+statement ok
+INSERT INTO tickets VALUES
+    (1, 'urgent', 'Please refund my duplicate charge immediately'),
+    (2, 'normal', 'How do I export a CSV report?');
+
+# 1. decide_catalog exposes ENUM values, PK, NOT NULL, and column comments
+query IIIII
+SELECT column_name, is_pk, is_not_null, enum_values, column_comment
+FROM decide_catalog(tables := ['tickets'])
+ORDER BY column_name;
+----
+id	true	true	[]	NULL
+priority	false	true	[low, normal, high, urgent]	NULL
+text	false	true	[]	Customer support message body
+
+# 2. decide_row_state formats non-NULL fields as compact JSON
+query I
+SELECT decide_row_state(id, priority, text) FROM tickets WHERE id = 1;
+----
+{"id":1,"priority":"urgent","text":"Please refund my duplicate charge immediately"}
+
+# 3. decide_compile_sql compiles inline DECIDE expressions into concrete SQL without executing
+query III
+SELECT status, bind_ok, sql LIKE '%anofox_decide_probability(%text%'
+FROM decide_compile_sql(
+    $$SELECT id, text FROM tickets WHERE DECIDE 'customer requests a refund' ON text > 0.75 ORDER BY DECIDE SCORE 'frustration' ON text ['calm', 'frustrated', 'angry'] DESC$$,
+    model := 'stub'
+);
+----
+ok	true	true
+
+# 4. decide_compile_query executes inline DECIDE via bind_replace
+query II
+SELECT id, team
+FROM decide_compile_query(
+    $$SELECT id, DECIDE CHOICE 'which team' ON text ['billing', 'defect', 'other'] AS team FROM tickets ORDER BY id$$,
+    model := 'stub'
+);
+----
+1	billing
+2	billing
+
+# 5. EXPLAIN on decide_compile_sql makes 0 model calls and renders plan metadata
+query II
+EXPLAIN SELECT * FROM decide_compile_sql($$SELECT id FROM tickets WHERE DECIDE 'refund' ON text > 0.5$$, model := 'stub');
+----
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
+
+# 6. decide_stats reports session and last_query telemetry
+query I
+SELECT count(*) >= 1 FROM decide_stats() WHERE scope IN ('last_query', 'session');
+----
+true

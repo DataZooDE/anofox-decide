@@ -3,7 +3,9 @@
 #include "duckdb.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 
 namespace duckdb {
 namespace anofox {
@@ -16,6 +18,11 @@ struct DecideSqlColumn {
 	string category;
 	string comment;
 	bool is_pk = false;
+	bool is_not_null = false;
+	bool is_unique = false;
+	bool has_default = false;
+	string default_sql;
+	vector<string> enum_values;
 	vector<string> sample_values;
 };
 
@@ -37,6 +44,9 @@ struct DecideSqlRelation {
 	string display_name;
 	bool is_view = false;
 	string comment;
+	string schema_comment;
+	vector<string> check_constraints;
+	unordered_map<string, string> tags;
 	vector<DecideSqlColumn> columns;
 	vector<DecideSqlForeignKey> foreign_keys;
 
@@ -65,6 +75,9 @@ void DecidePopulateSampleValues(ClientContext &context, DecideSqlRelation &rel, 
 //! Synthesizes a human-readable PEG SQL template for `primary` and its `fk_neighbors`.
 string SynthesizeTablePegTemplate(const DecideSqlRelation &primary, const vector<DecideSqlRelation> &fk_neighbors,
                                   const DecideSqlScope &scope);
+
+//! Registers `anofox_decide_catalog` / `decide_catalog` read-only introspection table function.
+void RegisterDecideCatalogMetadata(ExtensionLoader &loader);
 
 } // namespace anofox
 } // namespace duckdb

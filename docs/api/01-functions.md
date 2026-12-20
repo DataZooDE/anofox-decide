@@ -45,6 +45,11 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_query(question[, template][, ...])` | table | compile and execute a read-only `SELECT` from natural language (zero-template or PEG template) via `bind_replace` |
 | `decide_sql(question[, template][, ...])` | table (1 row) | compile, AST-specialize, and bind-verify SQL without executing it; returns `sql`, `status`, `confidence`, `clarification`, `slots`, `tables`, `bind_ok`, `decisions` |
 | `decide_sql_template([catalog, schema, tables, sample_values, sample_limit])` | `VARCHAR` | scaffold an editable PEG SQL template from DuckDB's live catalog (tables, views, comments, 2-table FKs, attached catalogs) |
+| `decide_compile_sql(sql[, ...])` | table (1 row) | compile inline `DECIDE '...'`, `DECIDE CHOICE`, and `DECIDE SCORE` holes against the live catalog into concrete columns and `WHERE` predicates without executing |
+| `decide_compile_query(sql[, ...])` | table | compile and execute a `SELECT` containing inline `DECIDE` expressions via `bind_replace` |
+| `decide_catalog([catalog, schema, tables])` | table | inspect live catalog metadata (`table`, `column`, `type`, `comment`, `enum_values`, `constraints`, `foreign_keys`) |
+| `decide_row_state(col1, ...)` | `VARCHAR` | format non-NULL row columns into compact JSON (`{"col": val, ...}`) |
+| `decide_stats()` | table | inspect last-query and cumulative session telemetry (batches, questions, dedup hits, tokens, latency, device, cost) |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -261,6 +266,15 @@ SELECT decide_sql_template();
 SELECT decide_sql_template('orders');
 SELECT decide_sql_template(NULL, NULL, ['orders', 'customers'], false, 25);
 ```
+
+### Inline `DECIDE` expressions (`DECIDE SQL (...)`, `decide_compile_sql`, `decide_compile_query`)
+
+Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['a', 'b']`, and `DECIDE SCORE '...' ['low', 'high']` can be embedded directly inside any `SELECT`, `WHERE`, `GROUP BY`, or `ORDER BY` clause:
+
+- **Structured `WHERE DECIDE '...'`**: resolves against `FROM` columns, `ENUM`s, `DATE` spans, and sampled values into a pure-SQL `WHERE` predicate (zero per-row model calls at execution time).
+- **Semantic `WHERE DECIDE '...' > 0.75`, `DECIDE CHOICE`, `DECIDE SCORE`**: honors explicit `ON <expr>`, or resolves the concrete target column (e.g. `tickets.text`) via a compile-time `choice` over `FROM` columns.
+- **Inspect vs execute**: wrap in `DECIDE SQL (<SELECT ...>)` (or call `decide_compile_sql(...)`) to inspect the concrete compiled SQL without executing; run the `SELECT` directly (or call `decide_compile_query(...)`) to execute it.
+- **Catalog & observability**: `decide_catalog()` exposes the live metadata feeding compilation; `EXPLAIN DECIDE SQL (...)` and `EXPLAIN SELECT * FROM decide_compile_sql(...)` perform 0 model calls (whereas direct `SELECT ... WHERE DECIDE '...'` uses `bind_replace` and compiles at bind time because DuckDB requires the output schema during bind); `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
 
 ## Several questions at once
 

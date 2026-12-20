@@ -59,6 +59,7 @@ constexpr const char *SENTINEL_OPT_JOIN_USING = "__anofox_opt_join_using";
 constexpr const char *SENTINEL_OPT_WHERE = "__anofox_opt_where";
 constexpr const char *SENTINEL_OPT_AND = "__anofox_opt_and";
 constexpr const char *SENTINEL_OPT_LIMIT = "__anofox_opt_limit";
+constexpr const char *SENTINEL_INLINE_DECIDE = "__anofox_inline_decide";
 
 // Shape-based SFINAE helpers for 1.5.6 vs 2.0 AST accessors
 template <class ID>
@@ -740,6 +741,244 @@ static arena_ptr<TransformProcess> TransformDecideSelectAtomProcess(PEGTransform
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideSelectAtomExpr);
 }
 
+static bool ContainsInlineDecideInNode(const QueryNode *node);
+
+static bool ContainsInlineDecideInExpr(const ParsedExpression *expr) {
+	if (!expr) {
+		return false;
+	}
+	if (expr->GetExpressionType() == ExpressionType::FUNCTION) {
+		const auto &fn = expr->Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(GetFnName(fn), SENTINEL_INLINE_DECIDE)) {
+			return true;
+		}
+	}
+	if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
+		const auto *sub = GetSubqueryStmtImpl(expr->Cast<SubqueryExpression>(), 0);
+		if (sub && ContainsInlineDecideInNode(sub->node.get())) {
+			return true;
+		}
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](const ParsedExpression &child) {
+		if (!found && ContainsInlineDecideInExpr(&child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+static bool ContainsInlineDecideInTableRef(const TableRef *ref) {
+	if (!ref) {
+		return false;
+	}
+	if (ref->type == TableReferenceType::SUBQUERY) {
+		const auto &sr = ref->Cast<SubqueryRef>();
+		return sr.subquery && ContainsInlineDecideInNode(sr.subquery->node.get());
+	}
+	if (ref->type == TableReferenceType::JOIN) {
+		const auto &jr = ref->Cast<JoinRef>();
+		return ContainsInlineDecideInTableRef(jr.left.get()) || ContainsInlineDecideInTableRef(jr.right.get());
+	}
+	return false;
+}
+
+static bool ContainsInlineDecideInNode(const QueryNode *node) {
+	if (!node) {
+		return false;
+	}
+	for (const auto &cte : node->cte_map.map) {
+		if (cte.second) {
+			const auto *qnode = GetCteNodeImpl(*cte.second, 0);
+			if (ContainsInlineDecideInNode(qnode)) {
+				return true;
+			}
+		}
+	}
+	if (node->type == QueryNodeType::SELECT_NODE) {
+		const auto &sn = node->Cast<SelectNode>();
+		if (ContainsInlineDecideInTableRef(sn.from_table.get())) {
+			return true;
+		}
+		for (const auto &e : sn.select_list) {
+			if (ContainsInlineDecideInExpr(e.get())) {
+				return true;
+			}
+		}
+		if (ContainsInlineDecideInExpr(sn.where_clause.get()) || ContainsInlineDecideInExpr(sn.having.get()) ||
+		    ContainsInlineDecideInExpr(sn.qualify.get())) {
+			return true;
+		}
+		for (const auto &g : sn.groups.group_expressions) {
+			if (ContainsInlineDecideInExpr(g.get())) {
+				return true;
+			}
+		}
+		for (const auto &mod : sn.modifiers) {
+			if (mod->type == ResultModifierType::ORDER_MODIFIER) {
+				const auto &om = mod->Cast<OrderModifier>();
+				for (const auto &o : om.orders) {
+					if (ContainsInlineDecideInExpr(o.expression.get())) {
+						return true;
+					}
+				}
+			}
+		}
+	} else if (node->type == QueryNodeType::SET_OPERATION_NODE) {
+		const auto &setop = node->Cast<SetOperationNode>();
+		for (const auto &ch : setop.children) {
+			if (ContainsInlineDecideInNode(ch.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return false;
+}
+
+static arena_ptr<TransformResultValue> TransformDecideCompileSelectAtomExpr(PEGTransformer &transformer,
+                                                                             ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &inner_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(2));
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(inner_pr);
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String(inner_stmt->ToString()));
+
+	auto tf_ref = make_uniq<TableFunctionRef>();
+	tf_ref->function = make_uniq<FunctionExpression>(Identifier("anofox_decide_compile_sql"), std::move(fn_args));
+
+	auto select_node = make_uniq<SelectNode>();
+	select_node->select_list.push_back(make_uniq<StarExpression>());
+	select_node->from_table = std::move(tf_ref);
+
+	auto stmt = make_uniq<SelectStatement>();
+	stmt->node = std::move(select_node);
+	return transformer.MakeResult<unique_ptr<SelectStatement>>(std::move(stmt));
+}
+
+static arena_ptr<TransformProcess> TransformDecideCompileSelectAtomProcess(PEGTransformer &transformer,
+                                                                           ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideCompileSelectAtomExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideTopSelectStatementExpr(PEGTransformer &transformer,
+                                                                             ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto stmt = transformer.Transform<unique_ptr<SelectStatement>>(list_pr, 0);
+	if (stmt && stmt->node && ContainsInlineDecideInNode(stmt->node.get())) {
+		vector<FunctionArgument> fn_args;
+		fn_args.emplace_back(ConstantExpression::String(stmt->ToString()));
+
+		auto tf_ref = make_uniq<TableFunctionRef>();
+		tf_ref->function =
+		    make_uniq<FunctionExpression>(Identifier("anofox_decide_compile_query"), std::move(fn_args));
+
+		auto select_node = make_uniq<SelectNode>();
+		select_node->select_list.push_back(make_uniq<StarExpression>());
+		select_node->from_table = std::move(tf_ref);
+
+		auto wrapped = make_uniq<SelectStatement>();
+		wrapped->node = std::move(select_node);
+		return transformer.MakeResult<unique_ptr<SQLStatement>>(unique_ptr<SQLStatement>(std::move(wrapped)));
+	}
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(unique_ptr<SQLStatement>(std::move(stmt)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideTopSelectStatementProcess(PEGTransformer &transformer,
+                                                                              ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideTopSelectStatementExpr);
+}
+
+static void AppendDecideWithOptions(PEGTransformer &transformer, OptionalParseResult &with_opt,
+                                    vector<FunctionArgument> &fn_args) {
+	if (!with_opt.HasResult()) {
+		return;
+	}
+	auto &with_list = with_opt.GetResult().Cast<ListParseResult>();
+	auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(with_list.GetChild(1));
+	auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+	for (auto &opt_pr : opt_prs) {
+		fn_args.push_back(transformer.Transform<FunctionArgument>(opt_pr.get()));
+	}
+}
+
+static unique_ptr<ParsedExpression> TransformDecideOnExpr(PEGTransformer &transformer, OptionalParseResult &on_opt) {
+	if (!on_opt.HasResult()) {
+		return duckdb_compat::ParsedConstant(Value());
+	}
+	auto &on_list = on_opt.GetResult().Cast<ListParseResult>();
+	return transformer.Transform<unique_ptr<ParsedExpression>>(on_list, 1);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideExprBinaryExpr(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	const string prompt = transformer.Transform<string>(list_pr, 1);
+	auto on_expr = TransformDecideOnExpr(transformer, list_pr.Child<OptionalParseResult>(2));
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String("binary"));
+	fn_args.emplace_back(ConstantExpression::String(prompt));
+	fn_args.emplace_back(std::move(on_expr));
+	fn_args.emplace_back(duckdb_compat::ParsedConstant(Value()));
+	AppendDecideWithOptions(transformer, list_pr.Child<OptionalParseResult>(3), fn_args);
+
+	auto fn = make_uniq<FunctionExpression>(Identifier(SENTINEL_INLINE_DECIDE), std::move(fn_args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(fn)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideExprBinaryProcess(PEGTransformer &transformer,
+                                                                    ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideExprBinaryExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideExprChoiceOrScore(PEGTransformer &transformer,
+                                                                        ParseResult &parse_result, const char *kind) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	const string prompt = transformer.Transform<string>(list_pr, 2);
+	auto on_expr = TransformDecideOnExpr(transformer, list_pr.Child<OptionalParseResult>(3));
+
+	auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(list_pr.GetChild(5));
+	vector<unique_ptr<ParsedExpression>> list_elems;
+	for (auto &op : opt_prs) {
+		list_elems.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(op.get()));
+	}
+	auto opts_list_expr = make_uniq<FunctionExpression>(Identifier("list_value"), std::move(list_elems));
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String(kind));
+	fn_args.emplace_back(ConstantExpression::String(prompt));
+	fn_args.emplace_back(std::move(on_expr));
+	fn_args.emplace_back(std::move(opts_list_expr));
+	AppendDecideWithOptions(transformer, list_pr.Child<OptionalParseResult>(7), fn_args);
+
+	auto fn = make_uniq<FunctionExpression>(Identifier(SENTINEL_INLINE_DECIDE), std::move(fn_args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(fn)));
+}
+
+static arena_ptr<TransformResultValue> TransformDecideExprChoiceExpr(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	return TransformDecideExprChoiceOrScore(transformer, parse_result, "choice");
+}
+
+static arena_ptr<TransformProcess> TransformDecideExprChoiceProcess(PEGTransformer &transformer,
+                                                                    ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideExprChoiceExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideExprScoreExpr(PEGTransformer &transformer,
+                                                                    ParseResult &parse_result) {
+	return TransformDecideExprChoiceOrScore(transformer, parse_result, "score");
+}
+
+static arena_ptr<TransformProcess> TransformDecideExprScoreProcess(PEGTransformer &transformer,
+                                                                   ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, TransformDecideExprScoreExpr);
+}
+
 static arena_ptr<TransformResultValue> TransformDecideTableSlotRefExpr(PEGTransformer &transformer,
                                                                        ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -1134,11 +1373,17 @@ public:
 		          TransformDecideChooseAtomProcess);
 		g.AddRule("DecidePartsAtom <- 'DECIDE' DecideSqlFlag? StringLiteral DecideWithOptions? DecidePartsBlock DecideCombineBlock?",
 		          TransformDecidePartsAtomProcess);
+		g.AddRule("DecideCompileSelectAtom <- 'DECIDE' 'SQL' Parens(SelectStatementInternal)",
+		          TransformDecideCompileSelectAtomProcess);
 		g.AddRule("DecideSelectAtom <- 'DECIDE' DecideSqlFlag? StringLiteral DecideWithOptions? SelectStatementInternal?",
 		          TransformDecideSelectAtomProcess);
 		g.PrependChoice("SelectAtom", "DecideSelectAtom");
+		g.PrependChoice("SelectAtom", "DecideCompileSelectAtom");
 		g.PrependChoice("SelectAtom", "DecidePartsAtom");
 		g.PrependChoice("SelectAtom", "DecideChooseAtom");
+		g.AddRule("DecideEmptyOpt <- 'NO_SUCH_DECIDE_KW'?");
+		g.ReplaceRule("SelectStatement <- SelectStatementInternal DecideEmptyOpt",
+		              TransformDecideTopSelectStatementProcess);
 
 		// 2. Table choice in FROM / JOIN
 		g.AddRule("DecideTableSlotRef <- TableAliasColon? '?' ColLabel? '[' List(BaseTableName) ']' TableAlias?",
@@ -1163,6 +1408,18 @@ public:
 		g.PrependChoice("SingleExpression", "DecideSlotChoiceExpr");
 		g.PrependChoice("SingleExpression", "DecideSlotWildcard");
 		g.PrependChoice("SingleExpression", "DecideSlotCall");
+
+		// 4b. Inline DECIDE expressions (WHERE DECIDE '...', DECIDE CHOICE, DECIDE SCORE)
+		g.AddRule("DecideExprOn <- 'ON' SingleExpression");
+		g.AddRule("DecideExprBinary <- 'DECIDE' StringLiteral DecideExprOn? DecideWithOptions?",
+		          TransformDecideExprBinaryProcess);
+		g.AddRule("DecideExprChoice <- 'DECIDE' 'CHOICE' StringLiteral DecideExprOn? '[' List(Expression) ']' DecideWithOptions?",
+		          TransformDecideExprChoiceProcess);
+		g.AddRule("DecideExprScore <- 'DECIDE' 'SCORE' StringLiteral DecideExprOn? '[' List(Expression) ']' DecideWithOptions?",
+		          TransformDecideExprScoreProcess);
+		g.PrependChoice("SingleExpression", "DecideExprBinary");
+		g.PrependChoice("SingleExpression", "DecideExprChoice");
+		g.PrependChoice("SingleExpression", "DecideExprScore");
 
 		// 5. Optional WHERE / AND predicates (single sequence rule, zero choice ambiguity)
 		g.AddRule("DecideOptionalAndTail <- '?AND' Expression", TransformDecideOptionalAndTailProcess);
@@ -1387,6 +1644,136 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 			out += toks[i].text;
 			i++;
 			continue;
+		}
+
+		// 0. Inline DECIDE expressions & DECIDE SQL (...) for 1.5.6 token-desugarer parity
+		if (toks[i].kind == SqlToken::Kind::WORD && toks[i].upper == "DECIDE") {
+			idx_t k1 = NextSig(toks, i + 1);
+			if (k1 < n && toks[k1].kind == SqlToken::Kind::WORD && toks[k1].upper == "SQL") {
+				idx_t k2 = NextSig(toks, k1 + 1);
+				if (k2 < n && toks[k2].kind == SqlToken::Kind::PUNCT && toks[k2].text == "(") {
+					idx_t rp = FindMatchingBracket(toks, k2, "(", ")");
+					vector<SqlToken> sub_toks(toks.begin() + static_cast<std::ptrdiff_t>(k2 + 1),
+					                          toks.begin() + static_cast<std::ptrdiff_t>(rp));
+					auto inner_sql = DesugarTokens(sub_toks);
+					StringUtil::Trim(inner_sql);
+					out += "SELECT * FROM anofox_decide_compile_sql(" + EscapeSqlStringLiteral(inner_sql) + ")";
+					i = rp + 1;
+					continue;
+				}
+			}
+			bool is_stmt_start = true;
+			for (idx_t p = 0; p < i; p++) {
+				if (toks[p].kind != SqlToken::Kind::SPACE && toks[p].kind != SqlToken::Kind::COMMENT) {
+					is_stmt_start = false;
+					break;
+				}
+			}
+			bool is_choice_or_score = k1 < n && toks[k1].kind == SqlToken::Kind::WORD &&
+			                          (toks[k1].upper == "CHOICE" || toks[k1].upper == "SCORE");
+			bool is_inline_binary = !is_stmt_start && k1 < n && toks[k1].kind == SqlToken::Kind::STRING;
+			if (is_choice_or_score || is_inline_binary) {
+				string kind = "binary";
+				idx_t prompt_idx = k1;
+				if (is_choice_or_score) {
+					kind = StringUtil::Lower(toks[k1].text);
+					prompt_idx = NextSig(toks, k1 + 1);
+				}
+				if (prompt_idx < n && toks[prompt_idx].kind == SqlToken::Kind::STRING) {
+					string prompt_lit = toks[prompt_idx].text;
+					idx_t cur = NextSig(toks, prompt_idx + 1);
+					string on_sql = "NULL";
+					if (cur < n && toks[cur].kind == SqlToken::Kind::WORD && toks[cur].upper == "ON") {
+						idx_t on_start = NextSig(toks, cur + 1);
+						if (on_start < n) {
+							if (toks[on_start].kind == SqlToken::Kind::PUNCT && toks[on_start].text == "(") {
+								idx_t rp = FindMatchingBracket(toks, on_start, "(", ")");
+								vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(on_start),
+								                     toks.begin() + static_cast<std::ptrdiff_t>(rp + 1));
+								on_sql = DesugarTokens(sub);
+								cur = NextSig(toks, rp + 1);
+							} else {
+								idx_t on_end = on_start + 1;
+								while (on_end < n) {
+									if (toks[on_end].kind == SqlToken::Kind::PUNCT && toks[on_end].text == ".") {
+										idx_t next_part = NextSig(toks, on_end + 1);
+										if (next_part < n) {
+											on_end = next_part + 1;
+											continue;
+										}
+									}
+									if (toks[on_end].kind == SqlToken::Kind::PUNCT && toks[on_end].text == "(") {
+										idx_t rp = FindMatchingBracket(toks, on_end, "(", ")");
+										on_end = rp + 1;
+										continue;
+									}
+									break;
+								}
+								vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(on_start),
+								                     toks.begin() + static_cast<std::ptrdiff_t>(on_end));
+								on_sql = DesugarTokens(sub);
+								StringUtil::Trim(on_sql);
+								cur = NextSig(toks, on_end);
+							}
+						}
+					}
+					string opts_sql = "NULL";
+					if (is_choice_or_score && cur < n && toks[cur].kind == SqlToken::Kind::PUNCT &&
+					    toks[cur].text == "[") {
+						idx_t rb = FindMatchingBracket(toks, cur, "[", "]");
+						vector<SqlToken> inner(toks.begin() + static_cast<std::ptrdiff_t>(cur + 1),
+						                       toks.begin() + static_cast<std::ptrdiff_t>(rb));
+						string inner_s = DesugarTokens(inner);
+						StringUtil::Trim(inner_s);
+						opts_sql = "list_value(" + inner_s + ")";
+						cur = NextSig(toks, rb + 1);
+					}
+					string with_args_sql;
+					if (cur < n && toks[cur].kind == SqlToken::Kind::WORD && toks[cur].upper == "WITH") {
+						idx_t lp = NextSig(toks, cur + 1);
+						if (lp < n && toks[lp].kind == SqlToken::Kind::PUNCT && toks[lp].text == "(") {
+							idx_t rp = FindMatchingBracket(toks, lp, "(", ")");
+							vector<SqlToken> w_toks(toks.begin() + static_cast<std::ptrdiff_t>(lp + 1),
+							                        toks.begin() + static_cast<std::ptrdiff_t>(rp));
+							int paren_d = 0;
+							int bracket_d = 0;
+							for (idx_t wi = 0; wi < w_toks.size(); wi++) {
+								if (w_toks[wi].kind == SqlToken::Kind::PUNCT) {
+									if (w_toks[wi].text == "(") {
+										paren_d++;
+									} else if (w_toks[wi].text == ")" && paren_d > 0) {
+										paren_d--;
+									} else if (w_toks[wi].text == "[") {
+										bracket_d++;
+									} else if (w_toks[wi].text == "]" && bracket_d > 0) {
+										bracket_d--;
+									} else if (paren_d == 0 && bracket_d == 0 && w_toks[wi].text == "=") {
+										bool prev_op = (wi > 0 && w_toks[wi - 1].kind == SqlToken::Kind::PUNCT &&
+										                (w_toks[wi - 1].text == ":" || w_toks[wi - 1].text == "<" ||
+										                 w_toks[wi - 1].text == ">" || w_toks[wi - 1].text == "!" ||
+										                 w_toks[wi - 1].text == "="));
+										bool next_eq = (wi + 1 < w_toks.size() && w_toks[wi + 1].kind == SqlToken::Kind::PUNCT &&
+										                w_toks[wi + 1].text == "=");
+										if (!prev_op && !next_eq) {
+											w_toks[wi].text = ":=";
+										}
+									}
+								}
+							}
+							string w_str = DesugarTokens(w_toks);
+							StringUtil::Trim(w_str);
+							if (!w_str.empty()) {
+								with_args_sql = ", " + w_str;
+							}
+							cur = NextSig(toks, rp + 1);
+						}
+					}
+					out += string(SENTINEL_INLINE_DECIDE) + "(" + EscapeSqlStringLiteral(kind) + ", " + prompt_lit +
+					       ", " + on_sql + ", " + opts_sql + with_args_sql + ")";
+					i = cur;
+					continue;
+				}
+			}
 		}
 
 		// Track parentheses while in ORDER BY so coalesce(a, b) and subqueries work cleanly

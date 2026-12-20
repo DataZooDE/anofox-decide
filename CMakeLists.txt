@@ -76,7 +76,10 @@ set(EXTENSION_SOURCES
         src/decide_sql_compose.cpp
         src/decide_peg_dialect.cpp
         src/decide_sql_engine.cpp
+        src/decide_inline_compile.cpp
         src/decide_sql.cpp
+        src/decide_stats.cpp
+        src/decide_row_state.cpp
         src/decide_contract.cpp
         ${DECIDE_BUNDLED_RESOURCES_SRC}
         ${ANOFOX_GGML_ADAPTER_SOURCES}
@@ -149,6 +152,9 @@ set(DECIDE_CPP_TEST_SOURCES
     test/cpp/test_decide_sql_compose.cpp
     test/cpp/test_decide_peg_dialect.cpp
     test/cpp/test_decide_sql.cpp
+    test/cpp/test_decide_inline_compile.cpp
+    test/cpp/test_decide_stats.cpp
+    test/cpp/test_decide_row_state.cpp
 )
 if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.19")
     # GPU plugin fixtures. The real backends need hardware CI does not have, which would leave the loader (the

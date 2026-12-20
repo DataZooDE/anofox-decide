@@ -15,6 +15,7 @@
 #include "decide_provider.hpp"
 #include "decide_registration.hpp"
 #include "decide_remote.hpp" // DecideQuestion/DecideAnswer (provider-neutral structs)
+#include "decide_stats.hpp"
 #include "decide_tokenizer.hpp"
 
 #include "yyjson.hpp"
@@ -27,6 +28,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <map>
@@ -975,16 +977,36 @@ vector<DecideAnswer> DecideLocalScore(ClientContext &context, const DecideModelE
 	const auto rows = CollateQuestions(st, state, questions, function);
 	vector<const LocalRow *> ptrs;
 	int64_t T = 0;
+	int64_t input_tokens = 0;
 	for (auto &r : rows) {
 		ptrs.push_back(&r);
 		T = std::max<int64_t>(T, r.c.ids.size());
+		input_tokens += static_cast<int64_t>(r.c.ids.size());
 	}
 	auto session = DecideLocalSession::Open(context, entry, function.c_str());
 	// padded to a bucket: a table of texts of every length compiles a few dozen graphs, not one per length (MLX: exact)
 	const auto shapes = DecideShapePolicyFor(session->PluginBackend());
 	const auto batch = BuildLocalBatch(st, ptrs, shapes.bucket_lengths ? DecidePaddedLength(T, st.max_length, shapes.fine_lengths) : T,
 	                                   BatchRowsFor(*session, (int64_t)ptrs.size()), shapes.round_markers);
+	const auto started = std::chrono::steady_clock::now();
 	auto scores = session->Score(batch, function.c_str());
+	const double elapsed_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	{
+		DecideEvalStats stats;
+		stats.model_id = entry.id;
+		stats.provider = entry.provider;
+		stats.device = DecideNormalizeDeviceName(session->PluginBackend());
+		stats.batches = 1;
+		stats.questions_total = static_cast<int64_t>(questions.size());
+		stats.inference_ms = elapsed_ms;
+		stats.input_tokens = input_tokens;
+		stats.input_tokens_estimated = false;
+		stats.output_tokens = 0;
+		stats.cost_usd = 0.0;
+		stats.has_cost = true;
+		DecideRecordEvalStats(context, stats);
+	}
 	vector<DecideAnswer> out;
 	for (size_t b = 0; b < rows.size(); b++) {
 		out.push_back(BuildLocalAnswer(st, entry, rows[b], scores[b]));
@@ -1064,17 +1086,37 @@ void DecideLocalScoreMany(ClientContext &context, const DecideModelEntry &entry,
 			}
 			const int64_t T = padded_length(slots[end - 1].len);
 			vector<const LocalRow *> ptrs;
+			int64_t batch_input_tokens = 0;
 			size_t first_request = slots[begin].request;
 			for (size_t i = begin; i < end; i++) {
 				ptrs.push_back(&collated[slots[i].request][slots[i].question]);
+				batch_input_tokens += slots[i].len;
 				first_request = std::min(first_request, slots[i].request);
 			}
 			if (DecideInterrupted(context)) { // a chunk of long texts is many runs: Ctrl-C stops between them
 				throw InterruptException();
 			}
 			try {
+				const auto started = std::chrono::steady_clock::now();
 				auto batch_scores = session->Score(BuildLocalBatch(st, ptrs, T, BatchRowsFor(*session, (int64_t)ptrs.size()), shapes.round_markers),
 				                                  function.c_str());
+				const double elapsed_ms =
+				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+				{
+					DecideEvalStats stats;
+					stats.model_id = entry.id;
+					stats.provider = entry.provider;
+					stats.device = DecideNormalizeDeviceName(session->PluginBackend());
+					stats.batches = 1;
+					stats.questions_total = static_cast<int64_t>(end - begin);
+					stats.inference_ms = elapsed_ms;
+					stats.input_tokens = batch_input_tokens;
+					stats.input_tokens_estimated = false;
+					stats.output_tokens = 0;
+					stats.cost_usd = 0.0;
+					stats.has_cost = true;
+					DecideRecordEvalStats(context, stats);
+				}
 				for (size_t i = begin; i < end; i++) {
 					scores[slots[i].request][slots[i].question] = std::move(batch_scores[i - begin]);
 				}

@@ -2774,9 +2774,57 @@ string DecideGeminiSafetyCode(int status, const string &body) {
 	return "";
 }
 
+static void PopulateRemoteUsageStats(const string &response_body, const string &request_body,
+                                     const vector<DecideAnswer> &answers, DecideEvalStats &stats) {
+	for (const auto &a : answers) {
+		if (a.refused) {
+			stats.refusals++;
+		}
+	}
+	bool got_input_tokens = false;
+	if (!response_body.empty()) {
+		YyjsonDoc doc(yyjson_read(response_body.c_str(), response_body.size(), 0));
+		auto root = doc.doc ? yyjson_doc_get_root(doc.doc) : nullptr;
+		auto usage = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "usage") : nullptr;
+		if (usage && yyjson_is_obj(usage)) {
+			auto in_v = yyjson_obj_get(usage, "prompt_tokens");
+			if (!in_v) {
+				in_v = yyjson_obj_get(usage, "input_tokens");
+			}
+			if (in_v && yyjson_is_num(in_v)) {
+				stats.input_tokens = yyjson_get_sint(in_v);
+				stats.input_tokens_estimated = false;
+				got_input_tokens = true;
+			}
+			auto out_v = yyjson_obj_get(usage, "completion_tokens");
+			if (!out_v) {
+				out_v = yyjson_obj_get(usage, "output_tokens");
+			}
+			if (out_v && yyjson_is_num(out_v)) {
+				stats.output_tokens = yyjson_get_sint(out_v);
+			}
+			auto cost_v = yyjson_obj_get(usage, "cost");
+			if (!cost_v) {
+				cost_v = yyjson_obj_get(usage, "total_cost");
+			}
+			if (!cost_v) {
+				cost_v = yyjson_obj_get(usage, "cost_usd");
+			}
+			if (cost_v && yyjson_is_num(cost_v)) {
+				stats.cost_usd = yyjson_get_num(cost_v);
+				stats.has_cost = true;
+			}
+		}
+	}
+	if (!got_input_tokens) {
+		stats.input_tokens = DecideEstimateTokensFromChars(request_body.size());
+		stats.input_tokens_estimated = true;
+	}
+}
+
 vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
                                                        const vector<DecideQuestion> &questions,
-                                                       const DecideHttpPost &transport) {
+                                                       const DecideHttpPost &transport, DecideEvalStats *stats_out) {
 	if (!cfg.allow_remote) {
 		throw InvalidInputException(GateMessage(cfg.function, cfg.registered_id.empty() ? cfg.model : cfg.registered_id,
 		                                        cfg.display, string(cfg.ssl ? "https://" : "http://") + HostPort(cfg)));
@@ -2812,6 +2860,20 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 	DecideHttpResponse last;
 	last.transport_error = "no attempt made";
 	int attempts_run = 0;
+	auto finalize_stats = [&](const string &resp_body, const vector<DecideAnswer> &ans) {
+		if (!stats_out) {
+			return;
+		}
+		stats_out->model_id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
+		stats_out->provider = cfg.provider;
+		stats_out->device = "remote";
+		stats_out->batches = 1;
+		stats_out->questions_total = static_cast<int64_t>(questions.size());
+		stats_out->http_requests = attempts_run;
+		stats_out->http_retries = std::max(0, attempts_run - 1);
+		stats_out->inference_ms = elapsed() * 1000.0;
+		PopulateRemoteUsageStats(resp_body, body, ans, *stats_out);
+	};
 	for (int attempt = 0; attempt < max_attempts; attempt++) {
 		if (cfg.gate) {
 			cfg.gate->Acquire();
@@ -2844,13 +2906,16 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		}
 		if (last.transport_ok && last.status == 200) {
 			const string &id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
+			vector<DecideAnswer> parsed;
 			if (cfg.wire == DecideWire::OPENAI_DECISIONS) {
-				return DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id);
+				parsed = DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id);
+			} else if (cfg.wire == DecideWire::GEMINI_DECISIONS) {
+				parsed = DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id);
+			} else {
+				parsed = DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
 			}
-			if (cfg.wire == DecideWire::GEMINI_DECISIONS) {
-				return DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			}
-			return DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
+			finalize_stats(last.body, parsed);
+			return parsed;
 		}
 		bool retryable =
 		    !last.transport_ok || DecideStatusRetryable(last.status) || last.status < 0 || last.status >= 500;
@@ -2880,6 +2945,7 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
 	}
 	if (!last.transport_ok) {
+		finalize_stats("", {});
 		auto info = DecideFormatTransportError(cfg, last, attempts_run, elapsed());
 		if (info.user_error) {
 			throw InvalidInputException(info.message);
@@ -2898,8 +2964,10 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 			a.probability = std::numeric_limits<double>::quiet_NaN();
 			refused.push_back(std::move(a));
 		}
+		finalize_stats("", refused);
 		return refused;
 	}
+	finalize_stats("", {});
 	auto info = DecideFormatHttpError(cfg, last.status, last.body, attempts_run, elapsed());
 	if (info.user_error) {
 		throw InvalidInputException(info.message);
@@ -2944,7 +3012,17 @@ vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &
                                           const vector<DecideQuestion> &questions,
                                           const DecideRemoteTarget &target, const string &function) {
 	auto cfg = DecideRemotePrepare(context, target, function);
-	return DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport());
+	DecideEvalStats stats;
+	try {
+		auto out = DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport(), &stats);
+		DecideRecordEvalStats(context, stats);
+		return out;
+	} catch (...) {
+		if (stats.http_requests > 0) {
+			DecideRecordEvalStats(context, stats);
+		}
+		throw;
+	}
 }
 
 void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
@@ -2970,7 +3048,7 @@ void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
 			}
 			try {
 				jobs[i].answers = DecideRemoteEvaluateWithTransport(jobs[i].cfg, *jobs[i].state, *jobs[i].questions,
-				                                                    transport);
+				                                                    transport, &jobs[i].stats);
 			} catch (...) {
 				jobs[i].error = std::current_exception();
 				failed.store(true);

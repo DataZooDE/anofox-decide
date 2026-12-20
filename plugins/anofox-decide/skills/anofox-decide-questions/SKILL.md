@@ -93,6 +93,8 @@ decide_table(state, questions_json VARCHAR[, model := ...][, local_only := ...])
                                                                                                       choice, confidence, model, score, distribution)
 decide_answers(state, questions_json[, model := ...][, local_only := ...])                       -> LIST(STRUCT(<the decide_table columns>))
 decide_many(state, questions_json[, model := ...][, local_only := ...])                          -> VARCHAR (JSON {"model", "results": [...]})
+decide_row_state(col1, ...)                                                                      -> VARCHAR (compact JSON {"col": val, ...})
+decide_stats()                                                                                   -> TABLE(scope, model, provider, device, batches, questions, ...)
 ```
 
 ## One question per call

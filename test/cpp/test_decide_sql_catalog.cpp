@@ -582,3 +582,197 @@ TEST_CASE("SynthesizeTablePegTemplate keeps integer measures (heart_rate, stock_
 	REQUIRE(metric_slice.find("payment_type") == string::npos);
 	REQUIRE(metric_slice.find("patient_id") == string::npos);
 }
+
+TEST_CASE("DecideIntrospectCatalog extracts ENUM, NOT NULL, UNIQUE, CHECK, DEFAULT, schema comments, and self-referencing FKs",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE SCHEMA hr;
+
+		CREATE TYPE hr.ticket_status AS ENUM ('open', 'triaged', 'resolved');
+
+		CREATE TABLE hr.employees (
+			emp_id INTEGER PRIMARY KEY,
+			email VARCHAR NOT NULL UNIQUE,
+			manager_id INTEGER REFERENCES hr.employees(emp_id),
+			status hr.ticket_status DEFAULT 'open',
+			salary DOUBLE NOT NULL CHECK (salary > 0),
+			bio VARCHAR
+		);
+		COMMENT ON TABLE hr.employees IS 'Employee directory and reporting hierarchy';
+		COMMENT ON COLUMN hr.employees.manager_id IS 'Self-referencing manager FK';
+	)"));
+
+	con.context->transaction.BeginTransaction();
+	DecideSqlScope scope;
+	scope.schema = "hr";
+	scope.sample_values = false;
+	auto rels = DecideIntrospectCatalog(*con.context, scope);
+	con.context->transaction.Commit();
+
+	REQUIRE(rels.size() == 1);
+	const auto &emp = rels[0];
+	REQUIRE(emp.schema_comment.empty());
+	REQUIRE(emp.comment == "Employee directory and reporting hierarchy");
+	REQUIRE(!emp.check_constraints.empty());
+	bool found_salary_check = false;
+	for (const auto &chk : emp.check_constraints) {
+		if (chk.find("salary") != string::npos) {
+			found_salary_check = true;
+		}
+	}
+	REQUIRE(found_salary_check);
+
+	// Self-referencing FK: employees(manager_id) -> employees(emp_id)
+	REQUIRE(emp.foreign_keys.size() == 1);
+	REQUIRE(emp.foreign_keys[0].from_relation == emp.qualified_sql);
+	REQUIRE(emp.foreign_keys[0].to_relation == emp.qualified_sql);
+	REQUIRE(emp.foreign_keys[0].from_columns == vector<string> {"manager_id"});
+	REQUIRE(emp.foreign_keys[0].to_columns == vector<string> {"emp_id"});
+
+	auto *c_emp_id = FindCol(emp, "emp_id");
+	auto *c_email = FindCol(emp, "email");
+	auto *c_mgr = FindCol(emp, "manager_id");
+	auto *c_status = FindCol(emp, "status");
+	auto *c_salary = FindCol(emp, "salary");
+	auto *c_bio = FindCol(emp, "bio");
+
+	REQUIRE(c_emp_id != nullptr);
+	REQUIRE(c_emp_id->is_pk);
+	REQUIRE(c_emp_id->is_not_null);
+	REQUIRE(c_emp_id->is_unique);
+
+	REQUIRE(c_email != nullptr);
+	REQUIRE(!c_email->is_pk);
+	REQUIRE(c_email->is_not_null);
+	REQUIRE(c_email->is_unique);
+
+	REQUIRE(c_mgr != nullptr);
+	REQUIRE(!c_mgr->is_not_null);
+	REQUIRE(c_mgr->comment == "Self-referencing manager FK");
+
+	REQUIRE(c_status != nullptr);
+	REQUIRE(c_status->has_default);
+	REQUIRE_THAT(c_status->default_sql, Contains("open"));
+	REQUIRE(c_status->enum_values == vector<string> {"open", "triaged", "resolved"});
+	REQUIRE(c_status->sample_values.empty()); // zero table scan when sample_values=false
+
+	REQUIRE(c_salary != nullptr);
+	REQUIRE(c_salary->is_not_null);
+	REQUIRE(!c_salary->has_default);
+
+	REQUIRE(c_bio != nullptr);
+	REQUIRE(!c_bio->is_not_null);
+	REQUIRE(!c_bio->is_unique);
+	REQUIRE(!c_bio->has_default);
+
+	// SynthesizeTablePegTemplate must populate ENUM filter hints even with sample_values=false
+	auto tpl = SynthesizeTablePegTemplate(emp, {}, scope);
+	REQUIRE_THAT(tpl, Contains("t0.\"status\" = ?filter_status['open', 'triaged', 'resolved']"));
+}
+
+TEST_CASE("decide_catalog and anofox_decide_catalog expose enriched metadata across native, TEMP, and ATTACHed catalogs",
+          "[decide_sql_catalog][anofox_decide]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query(R"(
+		CREATE SCHEMA ops;
+		CREATE TYPE ops.sev_enum AS ENUM ('low', 'high');
+		CREATE TABLE ops.alerts (
+			alert_id INTEGER PRIMARY KEY,
+			code VARCHAR NOT NULL UNIQUE,
+			severity ops.sev_enum DEFAULT 'low',
+			score DOUBLE CHECK (score >= 0.0)
+		);
+		COMMENT ON TABLE ops.alerts IS 'System alerts';
+		COMMENT ON COLUMN ops.alerts.code IS 'Unique alert code';
+
+		CREATE TEMP TABLE tmp_notes (
+			note_id INTEGER PRIMARY KEY,
+			body VARCHAR
+		);
+
+		ATTACH ':memory:' AS ext_cat;
+		USE ext_cat;
+		CREATE TABLE ext_items (
+			item_id INTEGER PRIMARY KEY,
+			parent_id INTEGER REFERENCES ext_items(item_id),
+			label VARCHAR NOT NULL
+		);
+		USE memory;
+	)"));
+
+	// 0-arg decide_catalog() returns all columns across native, TEMP, and ATTACHed
+	auto res_all = con.Query("SELECT catalog_name, schema_name, relation_name, relation_type, relation_comment, "
+	                         "schema_comment, column_name, column_type, category, column_comment, is_pk, "
+	                         "is_not_null, is_unique, has_default, default_sql, enum_values, foreign_keys, "
+	                         "check_constraints FROM decide_catalog() ORDER BY catalog_name, schema_name, relation_name, column_name");
+	REQUIRE_NO_FAIL(res_all);
+	REQUIRE(res_all->ColumnCount() == 18);
+	auto rows_all = ::duckdb_compat::FetchRows(*res_all);
+	REQUIRE(rows_all.size() >= 9); // 4 alerts + 2 tmp_notes + 3 ext_items
+
+	// Named parameter filtering: catalog, schema, tables
+	auto prep_alerts = con.Prepare(
+	    "SELECT relation_name, relation_type, relation_comment, schema_comment, column_name, column_comment, "
+	    "is_pk, is_not_null, is_unique, has_default, default_sql, enum_values, check_constraints "
+	    "FROM anofox_decide_catalog(schema := 'ops', tables := $1) ORDER BY column_name");
+	REQUIRE(!prep_alerts->HasError());
+	auto res_alerts = prep_alerts->Execute(Value::LIST(LogicalType::VARCHAR, {Value("alerts")}));
+	REQUIRE_NO_FAIL(res_alerts);
+	auto rows_alerts = ::duckdb_compat::FetchRows(*res_alerts);
+	REQUIRE(rows_alerts.size() == 4);
+
+	// Rows ordered by column_name: alert_id (0), code (1), score (2), severity (3)
+	REQUIRE(rows_alerts[0][4].ToString() == "alert_id");
+	REQUIRE(rows_alerts[0][6].GetValue<bool>() == true); // is_pk
+	REQUIRE(rows_alerts[0][7].GetValue<bool>() == true); // is_not_null
+	REQUIRE(rows_alerts[0][8].GetValue<bool>() == true); // is_unique
+
+	REQUIRE(rows_alerts[1][4].ToString() == "code");
+	REQUIRE(rows_alerts[1][5].ToString() == "Unique alert code");
+	REQUIRE(rows_alerts[1][7].GetValue<bool>() == true); // is_not_null
+	REQUIRE(rows_alerts[1][8].GetValue<bool>() == true); // is_unique
+
+	REQUIRE(rows_alerts[3][4].ToString() == "severity");
+	REQUIRE(rows_alerts[3][9].GetValue<bool>() == true); // has_default
+	REQUIRE_THAT(rows_alerts[3][10].ToString(), Contains("low"));
+	auto enum_val = rows_alerts[3][11];
+	REQUIRE(ListValue::GetChildren(enum_val).size() == 2);
+	REQUIRE(ListValue::GetChildren(enum_val)[0].ToString() == "low");
+	REQUIRE(ListValue::GetChildren(enum_val)[1].ToString() == "high");
+
+	auto chk_val = rows_alerts[3][12];
+	REQUIRE(ListValue::GetChildren(chk_val).size() == 1);
+
+	// ATTACHed catalog filter + self-referencing FK
+	auto prep_ext = con.Prepare(
+	    "SELECT column_name, foreign_keys FROM decide_catalog(catalog := 'ext_cat', tables := $1) "
+	    "WHERE column_name = 'parent_id'");
+	REQUIRE(!prep_ext->HasError());
+	auto res_ext = prep_ext->Execute(Value::LIST(LogicalType::VARCHAR, {Value("ext_items")}));
+	REQUIRE_NO_FAIL(res_ext);
+	auto rows_ext = ::duckdb_compat::FetchRows(*res_ext);
+	REQUIRE(rows_ext.size() == 1);
+	auto fk_list = ListValue::GetChildren(rows_ext[0][1]);
+	REQUIRE(fk_list.size() == 1);
+	REQUIRE_THAT(fk_list[0].ToString(), Contains("parent_id"));
+
+	// TEMP catalog visible in 0-arg scan
+	auto prep_tmp = con.Prepare("SELECT relation_name FROM decide_catalog(tables := $1)");
+	REQUIRE(!prep_tmp->HasError());
+	auto res_tmp = prep_tmp->Execute(Value::LIST(LogicalType::VARCHAR, {Value("tmp_notes")}));
+	REQUIRE_NO_FAIL(res_tmp);
+	auto rows_tmp = ::duckdb_compat::FetchRows(*res_tmp);
+	REQUIRE(rows_tmp.size() == 2);
+
+	// duckdb_functions() docs & categories check
+	auto res_docs = con.Query(
+	    "SELECT function_name, categories FROM duckdb_functions() "
+	    "WHERE function_name IN ('anofox_decide_catalog', 'decide_catalog') ORDER BY function_name");
+	REQUIRE_NO_FAIL(res_docs);
+	auto rows_docs = ::duckdb_compat::FetchRows(*res_docs);
+	REQUIRE(rows_docs.size() >= 2);
+}
