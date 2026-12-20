@@ -206,6 +206,13 @@ SELECT * FROM decide_compile_sql(
 -- Or inspect catalog metadata & session telemetry:
 SELECT * FROM decide_catalog();
 SELECT * FROM decide_stats();
+
+-- Semantic policy & data-quality audits (pass / review / fail + summary):
+SELECT row_id, rule_name, verdict, probability FROM decide_check(
+    'tickets',
+    [{'name': 'refund_req', 'rule': 'Customer requests a refund', 'min_p': 0.70}],
+    review_margin := 0.10
+);
 ```
 
 Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):

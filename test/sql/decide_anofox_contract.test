@@ -261,9 +261,11 @@ WHERE tags['anofox.contract'] = '1' AND function_name LIKE '%decide%'
 ORDER BY function_name
 ----
 anofox_decide_calibration_curve_by	curve
+anofox_decide_check_summary	summary
 anofox_decide_metrics_by	summary
 anofox_decide_roc_curve_by	curve
 decide_calibration_curve_by	curve
+decide_check_summary	summary
 decide_metrics_by	summary
 decide_roc_curve_by	curve
 

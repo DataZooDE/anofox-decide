@@ -59,7 +59,8 @@ const struct {
 	const char *output;
 } CONTRACT_PRODUCERS[] = {{"anofox_decide_roc_curve_by", "curve"},
                           {"anofox_decide_calibration_curve_by", "curve"},
-                          {"anofox_decide_metrics_by", "summary"}};
+                          {"anofox_decide_metrics_by", "summary"},
+                          {"anofox_decide_check_summary", "summary"}};
 
 // ── DuckDB 1.x / 2.0 differences, detected by API shape (anofox-statistics' duckdb_compat.hpp) ──
 

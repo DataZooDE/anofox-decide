@@ -142,6 +142,12 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - Wrap in `DECIDE SQL (<SELECT ...>)` (or `decide_compile_sql(...)`) to inspect the concrete compiled SQL without executing; run directly (or `decide_compile_query(...)`) to execute.
 - `decide_catalog()` exposes live catalog metadata; `EXPLAIN` performs 0 model calls; `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
 
+### Semantic Policy Audits (`DECIDE CHECK`, `decide_check`, `decide_check_summary`)
+
+- Use `DECIDE CHECK [SUMMARY] [SQL] ON <table> [WITH (...)] [(rule_name 'rule' [(min_p = ..., max_p = ..., column = ...)], ...)]` or portable `decide_check` / `decide_check_summary`.
+- Omit `rules` to automatically derive semantic audit rules from `COMMENT ON COLUMN` metadata and auto-detect `PRIMARY KEY` as `id_col`.
+- `decide_check_summary` is tagged `anofox.contract = '1'`, `anofox.output = 'summary'` for `anofox-visualization` auto-discovery.
+
 ## Troubleshooting `needs_clarification` and status codes
 
 | `status` | Meaning | What to do |

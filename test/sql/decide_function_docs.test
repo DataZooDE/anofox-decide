@@ -24,9 +24,10 @@ WHERE function_name IN ('decide_probability','decide_choice','decide_score','dec
                         'decide_devices','decide_backends','decide_accelerate','decide_download_runtime','decide_gpu_precompile',
                         'decide_auc','decide_log_loss','decide_roc_curve_by','decide_calibration_curve_by','decide_metrics_by',
                         'decide_sql','decide_query','decide_sql_template',
-                        'decide_catalog','decide_stats','decide_row_state','decide_compile_sql','decide_compile_query')
+                        'decide_catalog','decide_stats','decide_row_state','decide_compile_sql','decide_compile_query',
+                        'decide_check','decide_check_summary')
 ----
-36
+38
 
 query I
 SELECT count(DISTINCT function_name)
@@ -40,9 +41,10 @@ WHERE function_name IN ('anofox_decide_probability','anofox_decide_choice','anof
                         'anofox_decide_auc','anofox_decide_log_loss','anofox_decide_roc_curve_by',
                         'anofox_decide_calibration_curve_by','anofox_decide_metrics_by',
                         'anofox_decide_sql','anofox_decide_query','anofox_decide_sql_template',
-                        'anofox_decide_catalog','anofox_decide_stats','anofox_decide_row_state','anofox_decide_compile_sql','anofox_decide_compile_query')
+                        'anofox_decide_catalog','anofox_decide_stats','anofox_decide_row_state','anofox_decide_compile_sql','anofox_decide_compile_query',
+                        'anofox_decide_check','anofox_decide_check_summary')
 ----
-36
+38
 
 # Every overload of every function carries a non-empty description ...
 query I
@@ -93,7 +95,7 @@ SELECT count(DISTINCT function_name)
 FROM duckdb_functions()
 WHERE function_name LIKE 'decide\_%' ESCAPE '\' AND alias_of = 'anofox_' || function_name
 ----
-37
+39
 
 # Spot-check the documented signatures.
 query T

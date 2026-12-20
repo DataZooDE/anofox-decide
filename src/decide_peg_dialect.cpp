@@ -863,6 +863,126 @@ static arena_ptr<TransformProcess> TransformDecideCompileSelectAtomProcess(PEGTr
 	                                                         TransformDecideCompileSelectAtomExpr);
 }
 
+static arena_ptr<TransformResultValue> TransformDecideCheckSourceExpr(PEGTransformer &transformer,
+                                                                      ParseResult &parse_result) {
+	auto &choice_pr = parse_result.Cast<ChoiceParseResult>();
+	if (choice_pr.GetSelectedIndex() == 0) {
+		auto qname = transformer.Transform<QualifiedName>(choice_pr.GetResult());
+		return transformer.MakeResult<string>(QualifiedNameToString(qname));
+	}
+	if (choice_pr.GetSelectedIndex() == 1) {
+		return transformer.MakeResult<string>(transformer.Transform<string>(choice_pr.GetResult()));
+	}
+	auto &inner_pr = PEGTransformerFactory::ExtractResultFromParens(choice_pr.GetResult());
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(inner_pr);
+	return transformer.MakeResult<string>(inner_stmt->ToString());
+}
+
+static arena_ptr<TransformProcess> TransformDecideCheckSourceProcess(PEGTransformer &transformer,
+                                                                     ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideCheckSourceExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideCheckRuleEntryExpr(PEGTransformer &transformer,
+                                                                         ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto name_id = transformer.Transform<Identifier>(list_pr, 0);
+	const string rule_text = transformer.Transform<string>(list_pr, 1);
+
+	vector<FunctionArgument> struct_args;
+	struct_args.push_back(MakeNamedStringArg("name", name_id.GetIdentifierName()));
+	struct_args.push_back(MakeNamedStringArg("rule", rule_text));
+
+	auto &opts_opt = list_pr.Child<OptionalParseResult>(2);
+	if (opts_opt.HasResult()) {
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(opts_opt.GetResult());
+		auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		for (auto &opt_pr : opt_prs) {
+			struct_args.push_back(transformer.Transform<FunctionArgument>(opt_pr.get()));
+		}
+	}
+
+	auto struct_expr = make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(struct_args));
+	return transformer.MakeResult<unique_ptr<ParsedExpression>>(unique_ptr<ParsedExpression>(std::move(struct_expr)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideCheckRuleEntryProcess(PEGTransformer &transformer,
+                                                                        ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideCheckRuleEntryExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideCheckSelectAtomExpr(PEGTransformer &transformer,
+                                                                          ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	const bool is_summary = list_pr.Child<OptionalParseResult>(2).HasResult();
+	const bool is_sql = list_pr.Child<OptionalParseResult>(3).HasResult();
+	const string source_str = transformer.Transform<string>(list_pr, 5);
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String(source_str));
+
+	auto &rules_opt = list_pr.Child<OptionalParseResult>(7);
+	if (rules_opt.HasResult()) {
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(rules_opt.GetResult());
+		auto entry_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		vector<unique_ptr<ParsedExpression>> items;
+		items.reserve(entry_prs.size());
+		for (auto &entry_pr : entry_prs) {
+			items.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(entry_pr.get()));
+		}
+		fn_args.emplace_back(
+		    unique_ptr<ParsedExpression>(make_uniq<FunctionExpression>(Identifier("list_value"), std::move(items))));
+	}
+
+	auto &with_opt = list_pr.Child<OptionalParseResult>(6);
+	if (with_opt.HasResult()) {
+		auto &with_list = with_opt.GetResult().Cast<ListParseResult>();
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(with_list.GetChild(1));
+		auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		for (auto &opt_pr : opt_prs) {
+			fn_args.push_back(transformer.Transform<FunctionArgument>(opt_pr.get()));
+		}
+	}
+
+	auto tf_ref = make_uniq<TableFunctionRef>();
+	tf_ref->function = make_uniq<FunctionExpression>(
+	    Identifier(is_summary ? "anofox_decide_check_summary" : "anofox_decide_check"), std::move(fn_args));
+
+	auto select_node = make_uniq<SelectNode>();
+	select_node->select_list.push_back(make_uniq<StarExpression>());
+	select_node->from_table = std::move(tf_ref);
+
+	auto check_stmt = make_uniq<SelectStatement>();
+	check_stmt->node = std::move(select_node);
+
+	if (!is_sql) {
+		return transformer.MakeResult<unique_ptr<SelectStatement>>(std::move(check_stmt));
+	}
+
+	vector<FunctionArgument> compile_args;
+	compile_args.emplace_back(ConstantExpression::String(check_stmt->ToString()));
+
+	auto compile_tf = make_uniq<TableFunctionRef>();
+	compile_tf->function =
+	    make_uniq<FunctionExpression>(Identifier("anofox_decide_compile_sql"), std::move(compile_args));
+
+	auto compile_node = make_uniq<SelectNode>();
+	compile_node->select_list.push_back(make_uniq<StarExpression>());
+	compile_node->from_table = std::move(compile_tf);
+
+	auto compile_stmt = make_uniq<SelectStatement>();
+	compile_stmt->node = std::move(compile_node);
+	return transformer.MakeResult<unique_ptr<SelectStatement>>(std::move(compile_stmt));
+}
+
+static arena_ptr<TransformProcess> TransformDecideCheckSelectAtomProcess(PEGTransformer &transformer,
+                                                                         ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideCheckSelectAtomExpr);
+}
+
 static arena_ptr<TransformResultValue> TransformDecideTopSelectStatementExpr(PEGTransformer &transformer,
                                                                              ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -1381,6 +1501,16 @@ public:
 		g.PrependChoice("SelectAtom", "DecideCompileSelectAtom");
 		g.PrependChoice("SelectAtom", "DecidePartsAtom");
 		g.PrependChoice("SelectAtom", "DecideChooseAtom");
+		g.AddRule("DecideCheckSummaryFlag <- 'SUMMARY'");
+		g.AddRule("DecideCheckRuleOpt <- ColLabel ('=' / ':=') Expression", TransformDecideWithOptionProcess);
+		g.AddRule("DecideCheckRuleEntry <- ColLabel StringLiteral Parens(List(DecideCheckRuleOpt))?",
+		          TransformDecideCheckRuleEntryProcess);
+		g.AddRule("DecideCheckSource <- QualifiedName / StringLiteral / Parens(SelectStatementInternal)",
+		          TransformDecideCheckSourceProcess);
+		g.AddRule("DecideCheckSelectAtom <- 'DECIDE' 'CHECK' DecideCheckSummaryFlag? DecideSqlFlag? 'ON' "
+		          "DecideCheckSource DecideWithOptions? Parens(List(DecideCheckRuleEntry))?",
+		          TransformDecideCheckSelectAtomProcess);
+		g.PrependChoice("SelectAtom", "DecideCheckSelectAtom");
 		g.AddRule("DecideEmptyOpt <- 'NO_SUCH_DECIDE_KW'?");
 		g.ReplaceRule("SelectStatement <- SelectStatementInternal DecideEmptyOpt",
 		              TransformDecideTopSelectStatementProcess);

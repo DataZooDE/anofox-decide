@@ -1,0 +1,113 @@
+# name: test/sql/decide_check_live.test
+# description: LIVE E2E tests for DECIDE CHECK, DECIDE CHECK SUMMARY, DECIDE CHECK SQL,
+#              and catalog-comment-driven audits on BOTH local laya-multilingual and hosted Liquid d1.2.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+SET current_dialect = 'decide';
+
+statement ok
+CREATE TYPE expense_cat AS ENUM ('Travel', 'Software', 'Meals', 'Office Supplies', 'Personal', 'Training', 'Hardware', 'Cloud');
+
+statement ok
+CREATE TABLE expenses (
+    expense_id VARCHAR PRIMARY KEY,
+    employee VARCHAR NOT NULL,
+    category expense_cat NOT NULL,
+    amount_eur DOUBLE CHECK (amount_eur > 0),
+    merchant VARCHAR,
+    description VARCHAR,
+    notes VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE expenses IS 'ACME corporate expense claims for semantic policy audit';
+
+statement ok
+COMMENT ON COLUMN expenses.description IS 'Legitimate business expense description without personal luxury items';
+
+statement ok
+COMMENT ON COLUMN expenses.notes IS 'Operational notes free of personal IBAN or private email addresses';
+
+statement ok
+INSERT INTO expenses
+SELECT expense_id, employee, category::expense_cat, amount_eur, merchant, description, notes
+FROM read_csv('examples/data/expenses_audit.csv');
+
+# 1. Local laya-multilingual: inline DECIDE CHECK on expenses
+statement ok
+SET anofox_decide_model = 'laya-multilingual';
+
+query I
+SELECT count(*) = 36
+FROM (
+    DECIDE CHECK ON expenses WITH (local_only = true) (
+        category_match 'The description matches the claimed expense category' (min_p = 0.65),
+        no_pii         'Contains personal email, phone number, IBAN, or SSN'  (max_p = 0.30, column = 'notes'),
+        business_only  'Expense is a legitimate business expense'           (min_p = 0.65)
+    )
+);
+----
+true
+
+# E006 (spa & champagne) should fail business_only; E007 (IBAN + gmail) should fail no_pii
+query II
+SELECT row_id, verdict = 'fail'
+FROM (
+    DECIDE CHECK ON expenses WITH (local_only = true) (
+        no_pii        'Contains personal email, phone number, IBAN, or SSN' (max_p = 0.30, column = 'notes'),
+        business_only 'Expense is a legitimate business expense'          (min_p = 0.65)
+    )
+)
+WHERE (row_id = 'E006' AND rule_name = 'business_only')
+   OR (row_id = 'E007' AND rule_name = 'no_pii')
+ORDER BY row_id;
+----
+E006	true
+E007	true
+
+# 2. Local laya-multilingual: zero-boilerplate catalog-comment mode + DECIDE CHECK SQL
+query II
+SELECT status, bind_ok
+FROM (
+    DECIDE CHECK SUMMARY SQL ON expenses
+);
+----
+ok	true
+
+# 3. Hosted Liquid d1.2: DECIDE CHECK SUMMARY
+statement ok
+SET anofox_decide_model = 'd1.2';
+
+query II
+SELECT count(*) = 2, min(total_rows) = 12
+FROM (
+    DECIDE CHECK SUMMARY ON expenses (
+        no_pii        'Contains personal email, phone number, IBAN, or SSN' (max_p = 0.30, column = 'notes'),
+        business_only 'Expense is a legitimate business expense'          (min_p = 0.65)
+    )
+);
+----
+true	true
+
+# 4. EXPLAIN ANALYZE + decide_stats()
+query I
+SELECT count(*) >= 1 FROM decide_stats() WHERE model IN ('laya-multilingual', 'd1.2');
+----
+true

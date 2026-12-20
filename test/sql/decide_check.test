@@ -1,0 +1,137 @@
+# name: test/sql/decide_check.test
+# description: Portable offline SQL tests for decide_check and decide_check_summary
+#              (compatible with DuckDB 1.5.6 and 2.0.1; no unconditional SET current_dialect = 'decide').
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TYPE expense_cat AS ENUM ('Travel', 'Software', 'Meals', 'Office Supplies', 'Personal', 'Training', 'Hardware', 'Cloud');
+
+statement ok
+CREATE TABLE expenses (
+    expense_id VARCHAR PRIMARY KEY,
+    employee VARCHAR NOT NULL,
+    category expense_cat NOT NULL,
+    amount_eur DOUBLE CHECK (amount_eur > 0),
+    merchant VARCHAR,
+    description VARCHAR,
+    notes VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE expenses IS 'ACME corporate expense claims for semantic policy audit';
+
+statement ok
+COMMENT ON COLUMN expenses.description IS 'Expense description matches claimed business category';
+
+statement ok
+COMMENT ON COLUMN expenses.notes IS 'Notes do not contain personal IBAN, phone, or email PII';
+
+statement ok
+INSERT INTO expenses
+SELECT expense_id, employee, category::expense_cat, amount_eur, merchant, description, notes
+FROM read_csv('examples/data/expenses_audit.csv')
+LIMIT 4;
+
+# 1. Contract discovery: decide_check_summary is tagged anofox.contract = '1', anofox.output = 'summary'
+query TT
+SELECT function_name, tags['anofox.output']
+FROM duckdb_functions()
+WHERE function_name IN ('anofox_decide_check_summary', 'decide_check_summary')
+  AND tags['anofox.contract'] = '1'
+ORDER BY function_name;
+----
+anofox_decide_check_summary	summary
+decide_check_summary	summary
+
+# 2. LIST(STRUCT) rules with min_p / max_p / review_margin (stub returns 0.5)
+query TTTTII
+SELECT row_id, rule_name, verdict, direction, round(probability, 2) = 0.5, round(threshold, 2) > 0
+FROM decide_check(
+    'expenses',
+    [
+        {'name': 'pass_min',   'rule': 'Valid business expense', 'min_p': 0.50},
+        {'name': 'review_min', 'rule': 'Matches category',       'min_p': 0.55, 'column': 'description'},
+        {'name': 'fail_max',   'rule': 'Contains IBAN or email', 'max_p': 0.25, 'column': 'notes'}
+    ],
+    review_margin := 0.10,
+    model := 'stub'
+)
+WHERE row_id = 'E001'
+ORDER BY rule_name;
+----
+E001	fail_max	fail	max_p	true	true
+E001	pass_min	pass	min_p	true	true
+E001	review_min	review	min_p	true	true
+
+# 3. MAP(VARCHAR, VARCHAR) rules + auto-detected PRIMARY KEY id_col
+query I
+SELECT count(*) FROM decide_check(
+    'expenses',
+    MAP {'business_only': 'Legitimate business expense'},
+    model := 'stub'
+);
+----
+4
+
+# 4. Zero-boilerplate catalog-comment mode (omitting rules extracts COMMENT ON COLUMN rules)
+query TT
+SELECT DISTINCT rule_name, verdict
+FROM decide_check('expenses', model := 'stub')
+ORDER BY rule_name;
+----
+description	fail
+notes	fail
+
+# 5. Summary mode aggregation
+query TIIII
+SELECT rule_name, total_rows, pass_count, review_count, fail_count
+FROM decide_check_summary(
+    'expenses',
+    [
+        {'name': 'r_pass', 'rule': 'Valid', 'min_p': 0.50},
+        {'name': 'r_fail', 'rule': 'PII',   'max_p': 0.25}
+    ],
+    model := 'stub'
+)
+ORDER BY rule_name;
+----
+r_fail	4	0	0	4
+r_pass	4	4	0	0
+
+# 6. Subquery source (read-only SELECT)
+query I
+SELECT count(*) FROM decide_check(
+    'SELECT expense_id, description FROM expenses WHERE amount_eur > 100',
+    MAP {'high_value': 'Justified business purchase'},
+    id_col := 'expense_id',
+    model := 'stub'
+);
+----
+2
+
+# 7. EXPLAIN renders Model, Local Only, Source, Rules with 0 model calls
+query II
+EXPLAIN SELECT * FROM decide_check('expenses', MAP {'r1': 'Business'}, model := 'stub');
+----
+physical_plan	<REGEX>:[\s\S]*Model[\s\S]*Source[\s\S]*Rules[\s\S]*
+
+# 8. Error cases
+statement error
+SELECT * FROM decide_check('expenses', [{'name': 'bad', 'rule': 'x', 'min_p': 0.5, 'max_p': 0.5}], model := 'stub');
+----
+<REGEX>:.*mutually exclusive.*
+
+statement error
+SELECT * FROM decide_check('expenses', MAP {'r': 'x'}, review_margin := 0.8, model := 'stub');
+----
+<REGEX>:.*review_margin.*
+
+statement error
+SELECT * FROM decide_check('DROP TABLE expenses', MAP {'r': 'x'}, model := 'stub');
+----
+<REGEX>:.*SELECT.*
