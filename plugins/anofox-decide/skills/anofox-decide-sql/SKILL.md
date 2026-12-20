@@ -153,6 +153,11 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - Use `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (min_confidence = 0.70, allow_partial = false, sample_rows = 10)]` or portable `decide_map_columns` / `decide_map`.
 - Uses 1-to-1 Kuhn-Munkres (Hungarian) bipartite matching with type + `ENUM` overlap priors; emits `missing_required` for `NOT NULL` target columns without `DEFAULT`.
 
+### Semantic Joins & Entity Resolution (`DECIDE JOIN`, `decide_join`)
+
+- Use `FROM a DECIDE JOIN b ON '<criterion>' [WITH (block_on = ['...'], top_k = 5, threshold = 0.80, one_to_one = true)]` under `SET current_dialect = 'decide';`, or portable `decide_join('a', 'b', '<criterion>', ...)`.
+- `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves auto-detected `PRIMARY KEY`s (`left_id_col`, `right_id_col`) and descriptive columns (`left_cols`, `right_cols`) into concrete SQL with 0 model calls.
+
 ## Troubleshooting `needs_clarification` and status codes
 
 | `status` | Meaning | What to do |

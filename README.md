@@ -217,6 +217,16 @@ SELECT row_id, rule_name, verdict, probability FROM decide_check(
 -- Semantic 1-to-1 schema mapping & messy CSV/Parquet ingestion:
 SELECT source_col, target_col, confidence, status FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices');
 INSERT INTO invoices SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices');
+
+-- Two-stage semantic joins & entity resolution (blocking + shortlist + batched rerank):
+SELECT left_id, right_id, match_p, match_status FROM decide_join(
+    'crm_accounts',
+    'erp_vendors',
+    'Same company or legal entity',
+    block_on := ['country'],
+    top_k := 5,
+    one_to_one := true
+);
 ```
 
 Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):

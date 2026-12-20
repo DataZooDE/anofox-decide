@@ -20,6 +20,7 @@ community repository, plain `duckdb` works.)
 | [`07_inline_decide_expressions.sql`](07_inline_decide_expressions.sql) | Inline `WHERE DECIDE '...'`, `DECIDE CHOICE`, `DECIDE SCORE`, `DECIDE SQL (...)` compilation, `decide_catalog()`, `EXPLAIN`, and `decide_stats()` | local `laya-multilingual` |
 | [`08_policy_audit.sql`](08_policy_audit.sql) | Semantic data-quality & policy audits with `DECIDE CHECK [SUMMARY] [SQL]` and `COMMENT ON COLUMN` catalog-driven rules | local `laya-multilingual` |
 | [`09_schema_mapping.sql`](09_schema_mapping.sql) | Semantic 1-to-1 schema mapping & messy German/English CSV ingestion with `DECIDE MAP [SQL]` | local `laya-multilingual` |
+| [`10_semantic_join.sql`](10_semantic_join.sql) | Two-stage semantic joins & entity resolution with `DECIDE JOIN` (blocking, trigram shortlist, batched reranking, 1:1 Hungarian assignment) | local `laya-multilingual` |
 
 Every example parses cleanly under `test/cpp/test_decide_docs.cpp` on every build so none can drift from the extension. Swap in any hosted provider (OpenRouter, Liquid AI, TypeSafe, Cloudflare, Google, OpenAI) using the commented lines at the top of each file.
 

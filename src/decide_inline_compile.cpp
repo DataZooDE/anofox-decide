@@ -1,5 +1,6 @@
 #include "decide_inline_compile.hpp"
 #include "decide_check.hpp"
+#include "decide_join.hpp"
 
 #include "decide_peg_dialect.hpp"
 #include "decide_provider.hpp"
@@ -1267,6 +1268,16 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 		vector<string> check_tables;
 		string check_err;
 		if (TryResolveDecideCheckSql(context, stmt->ToString(), resolved_check_sql, check_tables, check_err)) {
+			if (!check_err.empty()) {
+				result.status = "bind_error";
+				result.bind_error = check_err;
+				result.tables = std::move(check_tables);
+				result.decisions_json = BuildDecisionsJson(result, scoped_stats.Summary(), {});
+				return result;
+			}
+			result.sql = std::move(resolved_check_sql);
+			result.tables = std::move(check_tables);
+		} else if (TryResolveDecideJoinSql(context, stmt->ToString(), resolved_check_sql, check_tables, check_err)) {
 			if (!check_err.empty()) {
 				result.status = "bind_error";
 				result.bind_error = check_err;
