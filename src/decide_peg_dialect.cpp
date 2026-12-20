@@ -1768,6 +1768,8 @@ public:
 		g.AddRule("DecideEmptyOpt <- 'NO_SUCH_DECIDE_KW'?");
 		g.ReplaceRule("SelectStatement <- SelectStatementInternal DecideEmptyOpt",
 		              TransformDecideTopSelectStatementProcess);
+		g.ReplaceRule("ExplainSelectStatement <- SelectStatementInternal DecideEmptyOpt",
+		              TransformDecideTopSelectStatementProcess);
 
 		// 2. Table choice in FROM / JOIN
 		g.AddRule("DecideTableSlotRef <- TableAliasColon? '?' ColLabel? '[' List(BaseTableName) ']' TableAlias?",

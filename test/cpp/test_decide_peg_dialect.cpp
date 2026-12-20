@@ -638,7 +638,6 @@ TEST_CASE("DECIDE MAP PEG dialect rules", "[decide_peg_dialect][anofox_decide]")
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
 
-<<<<<<< HEAD
 	SECTION("Contextual keyword safety for tables and columns named map / into") {
 		auto s1 = ParseToSql(*con.context, "SELECT \"map\", \"into\" FROM \"map\"");
 		CHECK(s1.find("SELECT") != string::npos);

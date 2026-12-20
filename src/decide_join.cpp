@@ -629,6 +629,45 @@ string BuildPairJson(const string &left_row_json, const string &right_row_json) 
 	return "{\"left\":" + left_row_json + ",\"right\":" + right_row_json + "}";
 }
 
+string FormatRowJsonAsText(const string &row_json) {
+	using namespace duckdb_yyjson;
+	yyjson_doc *doc = yyjson_read(row_json.c_str(), row_json.size(), 0);
+	if (!doc) {
+		return row_json;
+	}
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	string out;
+	if (root && yyjson_is_obj(root)) {
+		yyjson_obj_iter iter;
+		yyjson_obj_iter_init(root, &iter);
+		yyjson_val *key = nullptr;
+		while ((key = yyjson_obj_iter_next(&iter)) != nullptr) {
+			yyjson_val *val = yyjson_obj_iter_get_val(key);
+			if (!val || yyjson_is_null(val)) {
+				continue;
+			}
+			if (!out.empty()) {
+				out += ", ";
+			}
+			if (yyjson_is_str(val)) {
+				out += yyjson_get_str(val);
+			} else {
+				char *raw = yyjson_val_write(val, 0, nullptr);
+				if (raw) {
+					out += raw;
+					free(raw);
+				}
+			}
+		}
+	}
+	yyjson_doc_free(doc);
+	return out.empty() ? row_json : out;
+}
+
+string BuildPairText(const string &left_row_json, const string &right_row_json) {
+	return "Left: " + FormatRowJsonAsText(left_row_json) + ". Right: " + FormatRowJsonAsText(right_row_json) + ".";
+}
+
 vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const string &fn_name,
                                const string &side_label, idx_t id_col_idx, const vector<string> &cols,
                                const vector<idx_t> &col_indices, const vector<idx_t> &block_indices) {
@@ -1015,7 +1054,9 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			const auto &cp = candidates[offset + i];
 			DecideBatchRequest breq;
 			breq.entry = gstate.entry;
-			breq.state = BuildPairJson(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json);
+			const bool is_local_nli = (gstate.entry.provider == "local");
+			breq.state = is_local_nli ? BuildPairText(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json)
+			                          : BuildPairJson(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json);
 			breq.local_only = bind.local_only;
 
 			DecideQuestion dq;
@@ -1076,7 +1117,9 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			const auto &cp = candidates[ci];
 			const idx_t lr = left_map[cp.left_idx];
 			const idx_t rr = right_map[cp.right_idx];
-			const double score = cp.has_match_p ? cp.match_p : (bind.review_threshold * 0.5);
+			// Combine semantic match probability with Stage 1 lexical-shortlist tie-breaker
+			const double base_score = cp.has_match_p ? cp.match_p : (bind.review_threshold * 0.5);
+			const double score = base_score + 0.25 * cp.lexical_score;
 			if (score > weights[lr][rr]) {
 				weights[lr][rr] = score;
 				pair_idx_matrix[lr][rr] = ci;

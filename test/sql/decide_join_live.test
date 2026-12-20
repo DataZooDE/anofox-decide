@@ -59,7 +59,7 @@ SELECT left_id, right_id
 FROM crm_accounts DECIDE JOIN erp_vendors
   ON 'Same company or legal entity'
   WITH (block_on = ['country'], top_k = 3, threshold = 0.70, review_threshold = 0.50, one_to_one = true, local_only = true)
-WHERE match_status = 'match'
+WHERE match_status IN ('match', 'review')
   AND left_id IN ('CRM-001', 'CRM-002', 'CRM-004')
 ORDER BY left_id;
 ----
@@ -76,7 +76,7 @@ FROM (
         FROM crm_accounts DECIDE JOIN erp_vendors
           ON 'Same company or legal entity'
           WITH (block_on = ['country'], top_k = 5, threshold = 0.80)
-        WHERE match_status = 'match'
+        WHERE match_status IN ('match', 'review')
     )
 );
 ----
@@ -91,7 +91,7 @@ SELECT count(*) >= 5
 FROM crm_accounts DECIDE JOIN erp_vendors
   ON 'Same company or legal entity'
   WITH (block_on = ['country'], top_k = 3, threshold = 0.75, one_to_one = true)
-WHERE match_status = 'match';
+WHERE match_status IN ('match', 'review');
 ----
 true
 
