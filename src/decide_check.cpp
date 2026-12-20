@@ -402,7 +402,7 @@ vector<DecideCheckRule> ParseExplicitRules(const Value &rules_val, const string 
 			double max_p_val = 0.0;
 
 			for (idx_t i = 0; i < child_types.size() && i < child_vals.size(); i++) {
-				const string key = StringUtil::Lower(child_types[i].first);
+				const string key = StringUtil::Lower(duckdb_compat::Str(child_types[i].first));
 				const Value &val = child_vals[i];
 				if (key == "name") {
 					if (!val.IsNull()) {
@@ -574,7 +574,7 @@ unique_ptr<FunctionData> DecideCheckBindImpl(ClientContext &context, TableFuncti
 	data->source_raw = input.inputs[0].ToString();
 
 	for (const auto &kv : input.named_parameters) {
-		const string k = StringUtil::Lower(kv.first);
+		const string k = StringUtil::Lower(duckdb_compat::Str(kv.first));
 		if (k == "id_col") {
 			if (!kv.second.IsNull()) {
 				data->id_col = TrimCopy(kv.second.ToString());
@@ -1031,6 +1031,49 @@ void AttachCheckHooks(TableFunction &tf) {
 #endif
 }
 
+template <class FN>
+auto CheckGetFnNameImpl(const FN &fn, int) -> decltype(duckdb_compat::Str(fn.FunctionName())) {
+	return duckdb_compat::Str(fn.FunctionName());
+}
+template <class FN>
+string CheckGetFnNameImpl(const FN &fn, long) {
+	return duckdb_compat::Str(fn.function_name);
+}
+string CheckGetFnName(const FunctionExpression &fn) {
+	return CheckGetFnNameImpl(fn, 0);
+}
+
+template <class FN>
+auto CheckGetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
+	return fn.Children();
+}
+template <class FN>
+auto CheckGetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
+	return fn.children;
+}
+auto CheckGetFnChildren(const FunctionExpression &fn) -> decltype(CheckGetFnChildrenImpl(fn, 0)) {
+	return CheckGetFnChildrenImpl(fn, 0);
+}
+
+template <class CE>
+auto CheckGetConstValueImpl(const CE &ce, int) -> decltype(ce.GetLiteral().ToValue()) {
+	return ce.GetLiteral().ToValue();
+}
+template <class CE>
+auto CheckGetConstValueImpl(const CE &ce, long) -> decltype(ce.value) {
+	return ce.value;
+}
+Value CheckGetConstValue(const ConstantExpression &ce) {
+	return CheckGetConstValueImpl(ce, 0);
+}
+
+static const ParsedExpression &CheckDerefExpr(const ParsedExpression &e) {
+	return e;
+}
+static const ParsedExpression &CheckDerefExpr(const unique_ptr<ParsedExpression> &e) {
+	return *e;
+}
+
 } // namespace
 
 bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, string &resolved_sql_out,
@@ -1052,8 +1095,8 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 		if (!tfr.function || tfr.function->GetExpressionType() != ExpressionType::FUNCTION) {
 			return false;
 		}
-		auto &fn = tfr.function->Cast<FunctionExpression>();
-		const string fn_name = StringUtil::Lower(duckdb_compat::Str(fn.function_name));
+		const auto &fn = tfr.function->Cast<FunctionExpression>();
+		const string fn_name = StringUtil::Lower(CheckGetFnName(fn));
 		const bool is_summary = (fn_name == "anofox_decide_check_summary" || fn_name == "decide_check_summary");
 		const bool is_check = is_summary || (fn_name == "anofox_decide_check" || fn_name == "decide_check");
 		if (!is_check) {
@@ -1065,15 +1108,18 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 		bool has_explicit_rules = false;
 		vector<string> named_args_sql;
 		idx_t positional_idx = 0;
-		for (const auto &ch : fn.children) {
-			if (!ch->alias.empty()) {
-				named_args_sql.push_back(ch->alias + " := " + ch->ToString());
+		for (const auto &ch_raw : CheckGetFnChildren(fn)) {
+			const auto &ch = CheckDerefExpr(ch_raw);
+			const string ch_alias = duckdb_compat::Str(ch.GetAlias());
+			if (!ch_alias.empty()) {
+				named_args_sql.push_back(ch_alias + " := " + ch.ToString());
 				continue;
 			}
-			if (positional_idx == 0 && ch->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-				auto &ce = ch->Cast<ConstantExpression>();
-				if (!ce.value.IsNull()) {
-					source_raw = ce.value.ToString();
+			if (positional_idx == 0 && ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+				auto &ce = ch.Cast<ConstantExpression>();
+				const Value cv = CheckGetConstValue(ce);
+				if (!cv.IsNull()) {
+					source_raw = cv.ToString();
 				}
 			} else if (positional_idx == 1) {
 				has_explicit_rules = true;
@@ -1220,4 +1266,5 @@ void RegisterDecideCheck(ExtensionLoader &loader) {
 }
 
 } // namespace anofox
+
 } // namespace duckdb

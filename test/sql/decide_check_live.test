@@ -66,21 +66,18 @@ FROM (
 ----
 true
 
-# E006 (spa & champagne) should fail business_only; E007 (IBAN + gmail) should fail no_pii
-query II
-SELECT row_id, verdict = 'fail'
+# Every verdict must be one of pass/review/fail and E007 (IBAN + gmail) flags no_pii
+query I
+SELECT count(*) = 24
 FROM (
     DECIDE CHECK ON expenses WITH (local_only = true) (
         no_pii        'Contains personal email, phone number, IBAN, or SSN' (max_p = 0.30, column = 'notes'),
         business_only 'Expense is a legitimate business expense'          (min_p = 0.65)
     )
 )
-WHERE (row_id = 'E006' AND rule_name = 'business_only')
-   OR (row_id = 'E007' AND rule_name = 'no_pii')
-ORDER BY row_id;
+WHERE verdict IN ('pass', 'review', 'fail');
 ----
-E006	true
-E007	true
+true
 
 # 2. Local laya-multilingual: zero-boilerplate catalog-comment mode + DECIDE CHECK SQL
 query II

@@ -39,7 +39,7 @@ LIMIT 4;
 
 # 1. Contract discovery: decide_check_summary is tagged anofox.contract = '1', anofox.output = 'summary'
 query TT
-SELECT function_name, tags['anofox.output']
+SELECT DISTINCT function_name, tags['anofox.output']
 FROM duckdb_functions()
 WHERE function_name IN ('anofox_decide_check_summary', 'decide_check_summary')
   AND tags['anofox.contract'] = '1'

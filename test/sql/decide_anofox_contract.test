@@ -256,7 +256,7 @@ SELECT decide_auc(1.5, true)
 # ── discovery: the duckdb_functions() tags ─────────────────────────────────
 
 query TT
-SELECT function_name, tags['anofox.output'] FROM duckdb_functions()
+SELECT DISTINCT function_name, tags['anofox.output'] FROM duckdb_functions()
 WHERE tags['anofox.contract'] = '1' AND function_name LIKE '%decide%'
 ORDER BY function_name
 ----

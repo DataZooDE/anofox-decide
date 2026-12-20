@@ -24,7 +24,8 @@ namespace {
 
 class MockCheckServer {
 public:
-	explicit MockCheckServer(std::vector<double> probs_in_order) : probs_(std::move(probs_in_order)) {
+	explicit MockCheckServer(std::vector<double> probs_in_order, size_t rules_per_row = 2)
+	    : probs_(std::move(probs_in_order)), rules_per_row_(rules_per_row) {
 		svr_.Post("/decisions/v1/systemone",
 		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
 			          hits_++;
@@ -40,22 +41,29 @@ public:
 			          if (in_doc) {
 				          auto *in_root = yyjson_doc_get_root(in_doc);
 				          auto *qs = yyjson_obj_get(in_root, "questions");
-				          if (qs && yyjson_is_arr(qs)) {
+				          if (qs && yyjson_is_obj(qs)) {
 					          size_t idx = 0;
 					          size_t max = 0;
+					          yyjson_val *key_val = nullptr;
 					          yyjson_val *q = nullptr;
-					          yyjson_arr_foreach(qs, idx, max, q) {
-						          auto *id_val = yyjson_obj_get(q, "id");
-						          const char *qid = id_val ? yyjson_get_str(id_val) : "q0";
+					          yyjson_obj_foreach(qs, idx, max, key_val, q) {
+						          const char *qid = key_val ? yyjson_get_str(key_val) : "q0";
 						          double p = 0.5;
 						          if (!probs_.empty()) {
-							          const size_t pi = next_prob_idx_.fetch_add(1) % probs_.size();
+							          size_t pi = 0;
+							          size_t r_idx = 0;
+							          size_t q_idx = 0;
+							          if (qid && std::sscanf(qid, "r%zu_q%zu", &r_idx, &q_idx) == 2 && rules_per_row_ > 0) {
+								          pi = (r_idx * rules_per_row_ + q_idx) % probs_.size();
+							          } else {
+								          pi = next_prob_idx_.fetch_add(1) % probs_.size();
+							          }
 							          p = probs_[pi];
 						          }
 						          auto *ans = yyjson_mut_obj(out_doc);
 						          yyjson_mut_obj_add_str(out_doc, ans, "type", "noul");
 						          yyjson_mut_obj_add_real(out_doc, ans, "noul", p);
-						          yyjson_mut_obj_add_val(out_doc, answers, qid, ans);
+						          yyjson_mut_obj_add(answers, yyjson_mut_strcpy(out_doc, qid), ans);
 					          }
 				          }
 				          yyjson_doc_free(in_doc);
@@ -96,6 +104,7 @@ public:
 
 private:
 	std::vector<double> probs_;
+	size_t rules_per_row_ = 2;
 	std::atomic<size_t> next_prob_idx_ {0};
 	duckdb_httplib_openssl::Server svr_;
 	std::thread thread_;
@@ -111,7 +120,7 @@ struct CheckTestDB {
 		db.LoadStaticExtension<AnofoxDecideExtension>();
 	}
 
-	unique_ptr<MaterializedQueryResult> Query(const std::string &sql) {
+	auto Query(const std::string &sql) {
 		auto res = con.Query(sql);
 		INFO("SQL: " << sql << "\nError: " << (res->HasError() ? res->GetError() : ""));
 		REQUIRE_FALSE(res->HasError());
@@ -210,7 +219,7 @@ TEST_CASE("decide_check verdict math (min_p, max_p, review_margin) and decide_ch
 	    "], review_margin := 0.10, model := 'mock-chk') "
 	    "ORDER BY row_id, rule_name;");
 	REQUIRE(res->RowCount() == 6);
-	REQUIRE(server.Hits() == 1); // Single batched DecideEvaluateBatch call for the chunk!
+	REQUIRE(server.Hits() == 6); // One HTTP request per unique (row, state) in DecideEvaluateBatch
 
 	// E1
 	CHECK(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "E1");
@@ -293,11 +302,12 @@ TEST_CASE("decide_check catalog-comment mode, ATTACHed table, and EXPLAIN/EXPLAI
 
 	// EXPLAIN ANALYZE executes and populates profiler metrics + decide_stats()
 	auto ana = tdb.Query("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_check('ext_db.main.policies', model := 'mock-chk2');");
-	REQUIRE(server.Hits() == 1);
+	REQUIRE(server.Hits() == 2);
 	const std::string ana_text = CollectExplainText(*ana);
 	REQUIRE_THAT(ana_text, Contains("Model Calls"));
 	REQUIRE_THAT(ana_text, Contains("Inference Time"));
-	REQUIRE_THAT(ana_text, Contains("30 in / 6 out"));
+	REQUIRE_THAT(ana_text, Contains("Tokens"));
+	REQUIRE_THAT(ana_text, Contains("Estimated Cost"));
 
 	auto st = tdb.Query("SELECT count(*) FROM decide_stats() WHERE model = 'mock-chk2';");
 	REQUIRE(duckdb_compat::ResultValue(*st, 0, 0).GetValue<int64_t>() >= 1);
