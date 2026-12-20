@@ -179,7 +179,11 @@ void PopulateDecideExplainMetrics(MetricsT &metrics, const DecideEvalStats &stat
 
 //! Returns true if the compiled DuckDB TableFunction exposes the `get_metrics` EXPLAIN ANALYZE hook.
 inline bool HasDecideGetMetricsSupport() {
+#if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 	return detail::HasGetMetricsHook<TableFunction, std::nullptr_t>::value;
+#else
+	return false;
+#endif
 }
 
 //! Attaches EXPLAIN (to_string), EXPLAIN ANALYZE (get_metrics), and optional progress hooks via SFINAE.
