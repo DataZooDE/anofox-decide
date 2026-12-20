@@ -1,0 +1,142 @@
+# name: test/sql/decide_taxonomy.test
+# description: Portable offline SQL tests for decide_classify_tree / anofox_decide_classify_tree
+#              (compatible with DuckDB 1.5.6 and 2.0.1; no unconditional SET current_dialect = 'decide').
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE support_taxonomy (
+    node_id VARCHAR PRIMARY KEY,
+    parent_id VARCHAR REFERENCES support_taxonomy(node_id),
+    label VARCHAR NOT NULL,
+    description VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE support_taxonomy IS 'SaaS support ticket routing taxonomy';
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, NULLIF(parent_id, ''), label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IS NULL OR parent_id = '';
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, parent_id, label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IN (SELECT node_id FROM support_taxonomy);
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, parent_id, label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IS NOT NULL AND parent_id <> ''
+  AND node_id NOT IN (SELECT node_id FROM support_taxonomy);
+
+statement ok
+CREATE TABLE support_tickets (
+    id INTEGER PRIMARY KEY,
+    text VARCHAR NOT NULL,
+    refund BOOLEAN,
+    team VARCHAR
+);
+
+statement ok
+INSERT INTO support_tickets
+SELECT id, text, refund, team
+FROM read_csv('examples/data/support_tickets.csv')
+LIMIT 4;
+
+# 1. Function docs & category discovery
+query TT
+SELECT DISTINCT function_name, categories[2]
+FROM duckdb_functions()
+WHERE function_name IN ('anofox_decide_classify_tree', 'decide_classify_tree')
+ORDER BY function_name;
+----
+anofox_decide_classify_tree	taxonomy
+decide_classify_tree	taxonomy
+
+# 2. Stub classification with catalog PK + self-FK auto-discovery
+query TTTTII
+SELECT row_id, leaf_id, leaf_label, path, round(confidence, 2) >= 0.0, abstained
+FROM decide_classify_tree(
+    'support_tickets',
+    'text',
+    'support_taxonomy',
+    beam_width := 2,
+    min_confidence := 0.10,
+    model := 'stub'
+)
+ORDER BY CAST(row_id AS INTEGER);
+----
+1	refund_duplicate	Duplicate Charge	Billing > Refunds > Duplicate Charge	true	false
+2	refund_duplicate	Duplicate Charge	Billing > Refunds > Duplicate Charge	true	false
+3	refund_duplicate	Duplicate Charge	Billing > Refunds > Duplicate Charge	true	false
+4	refund_duplicate	Duplicate Charge	Billing > Refunds > Duplicate Charge	true	false
+
+# 3. Subquery source + explicit column overrides + beam_width := 1 (NULL runner-up)
+query ITT
+SELECT count(*), min(runner_up_path), min(runner_up_confidence)
+FROM anofox_decide_classify_tree(
+    'SELECT id, text FROM support_tickets WHERE id <= 2',
+    'text',
+    'support_taxonomy',
+    id_col := 'node_id',
+    parent_col := 'parent_id',
+    label_col := 'label',
+    desc_col := 'description',
+    row_id_col := 'id',
+    beam_width := 1,
+    min_confidence := 0.10,
+    model := 'stub'
+);
+----
+2	NULL	NULL
+
+# 4. EXPLAIN renders Model, Local Only, Source, Taxonomy, Beam Width, Max Depth, Plan Calls (wrap-safe)
+query II
+EXPLAIN SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', model := 'stub');
+----
+physical_plan	<REGEX>:[\s\S]*Model[\s\S]*Local Only[\s\S]*Source[\s\S]*Taxonomy[\s\S]*Beam Width[\s\S]*Max Depth[\s\S]*Plan Calls[\s\S]*
+
+# 5. Error cases: invalid bounds, missing text_col, SQL injection, max_rows
+statement error
+SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', beam_width := 0, model := 'stub');
+----
+<REGEX>:.*beam_width.*
+
+statement error
+SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', min_confidence := 1.0, model := 'stub');
+----
+<REGEX>:.*min_confidence.*
+
+query I
+SELECT count(*) FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', min_confidence := 0.0, model := 'stub');
+----
+4
+
+statement error
+SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', max_depth := 99, model := 'stub');
+----
+<REGEX>:.*max_depth.*
+
+statement error
+SELECT * FROM decide_classify_tree('support_tickets', 'nonexistent_col', 'support_taxonomy', model := 'stub');
+----
+<REGEX>:.*nonexistent_col.*
+
+statement error
+SELECT * FROM decide_classify_tree('DROP TABLE support_tickets', 'text', 'support_taxonomy', model := 'stub');
+----
+<REGEX>:.*SELECT.*
+
+statement error
+SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', max_rows := 2, model := 'stub');
+----
+<REGEX>:.*max_rows.*

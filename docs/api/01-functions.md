@@ -55,6 +55,7 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_map_columns(source, target[, ...])` | table | audit & generate verified 1-to-1 Hungarian schema mapping (`source_col`, `target_col`, `confidence`, `status`, `cast_sql`, `projected_sql`) |
 | `decide_map(source, target[, ...])` | table | execute verified 1-to-1 `TRY_CAST` schema mapping projection via `bind_replace` (`INSERT INTO target SELECT * FROM decide_map(...)`) |
 | `decide_join(left_source, right_source, criterion[, ...])` | table | two-stage semantic join & entity resolution: Stage 1 blocks & shortlists `top_k` lexical candidates; Stage 2 reranks pairs in batched calls with `match`/`review`/`no_match` bands and optional 1:1 Hungarian assignment |
+| `decide_classify_tree(source, text_col, taxonomy_table[, ...])` | table | classify text down a hierarchical taxonomy via level-synchronous batched beam search with exact conditional path probabilities and early abstention |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -347,6 +348,24 @@ WHERE match_status IN ('match', 'review');
 - **Catalog auto-discovery**: omits `left_id_col` / `right_id_col` to auto-detect `PRIMARY KEY` constraints, and omits `left_cols` / `right_cols` to auto-select descriptive string/`ENUM`/commented columns (excluding surrogate numeric PKs).
 - **Guardrails & 1:1 matching**: `max_pairs` (default `5000`) fails fast before scoring if candidate pairs exceed the budget; `one_to_one := true` runs exact Kuhn-Munkres (Hungarian) maximum-weight bipartite assignment; `include_unmatched := true` preserves unmatched left rows (`match_status = 'no_match'`).
 - **PEG dialect (DuckDB 2.0+)**: `FROM a DECIDE JOIN b ON '<criterion>' [WITH (...)]` lowers to `anofox_decide_join(...)`, and `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves concrete IDs and columns with 0 model calls. `EXPLAIN` performs 0 model calls and reports `Model`, `Left`, `Right`, `Block On`, `Top K`, and `Max Pairs`.
+
+### Hierarchical Taxonomy Classification (`decide_classify_tree`)
+
+Walk arbitrarily deep hierarchical taxonomies (support routing, GL accounts, UNSPSC, eCl@ss) via **level-synchronous batched beam search** with exact conditional path probabilities ($p_{\text{path}} = \prod_d p_d$), single-child deterministic advance (0 model calls), and early abstention:
+
+```sql
+SELECT row_id, leaf_id, leaf_label, path, round(confidence, 3) AS p, abstained, runner_up_path
+FROM decide_classify_tree(
+    'support_tickets', 'text', 'support_taxonomy',
+    beam_width := 2,
+    min_confidence := 0.30,
+    local_only := true
+);
+```
+
+- **Catalog auto-discovery**: auto-discovers `id_col` from `taxonomy_table`'s `PRIMARY KEY` (falling back to `id` / `node_id`), `parent_col` from a self-referencing `FOREIGN KEY` (falling back to `parent_id`), `label_col` (`label`/`name`/`title`), `desc_col` (`description`/`desc`), `row_id_col` from `source`'s `PRIMARY KEY` (falling back to 1-based row index), and `COMMENT ON TABLE` as domain framing in the `choice` instruction.
+- **Named parameters**: `id_col`, `parent_col`, `label_col`, `desc_col`, `row_id_col`, `beam_width` (default `2`, bounded `1..10`), `min_confidence` (default `0.50`, in `(0.0, 1.0)`), `max_depth` (default `8`, bounded `1..32`), `max_rows` (default `10000`), `model`, `local_only`.
+- **Graph validation & guardrails**: rejects cycles (3-color DFS naming the cycle node), orphan `parent_id`s, duplicate IDs, missing roots, `TEMP` tables, and `source` exceeding `max_rows` with actionable `Fix:` errors. `EXPLAIN` performs 0 model calls.
 
 ## Several questions at once
 

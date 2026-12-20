@@ -1,0 +1,129 @@
+# name: test/sql/decide_taxonomy_live.test
+# description: LIVE E2E tests for decide_classify_tree on BOTH local laya-multilingual and hosted Liquid d1.2
+#              using examples/data/support_tickets.csv and examples/data/support_taxonomy.csv.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+CREATE TABLE support_taxonomy (
+    node_id VARCHAR PRIMARY KEY,
+    parent_id VARCHAR REFERENCES support_taxonomy(node_id),
+    label VARCHAR NOT NULL,
+    description VARCHAR
+);
+
+statement ok
+COMMENT ON TABLE support_taxonomy IS 'SaaS customer support ticket routing taxonomy';
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, NULLIF(parent_id, ''), label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IS NULL OR parent_id = '';
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, parent_id, label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IN (SELECT node_id FROM support_taxonomy);
+
+statement ok
+INSERT INTO support_taxonomy
+SELECT node_id, parent_id, label, description
+FROM read_csv('examples/data/support_taxonomy.csv')
+WHERE parent_id IS NOT NULL AND parent_id <> ''
+  AND node_id NOT IN (SELECT node_id FROM support_taxonomy);
+
+statement ok
+CREATE TABLE support_tickets (
+    id INTEGER PRIMARY KEY,
+    text VARCHAR NOT NULL,
+    refund BOOLEAN,
+    team VARCHAR
+);
+
+statement ok
+INSERT INTO support_tickets
+SELECT id, text, refund, team
+FROM read_csv('examples/data/support_tickets.csv');
+
+# 1. Local laya-multilingual: classify all 8 support tickets
+statement ok
+SET anofox_decide_model = 'laya-multilingual';
+
+query I
+SELECT count(*) = 8
+FROM decide_classify_tree(
+    'support_tickets',
+    'text',
+    'support_taxonomy',
+    beam_width := 2,
+    min_confidence := 0.25,
+    local_only := true
+);
+----
+true
+
+# Ticket 1 (charged twice) and Ticket 6 (VAT rate) should route under Billing
+query TT
+SELECT row_id, split_part(path, ' > ', 1)
+FROM decide_classify_tree(
+    'SELECT id, text FROM support_tickets WHERE id IN (1, 6)',
+    'text',
+    'support_taxonomy',
+    row_id_col := 'id',
+    beam_width := 2,
+    min_confidence := 0.25,
+    local_only := true
+)
+ORDER BY CAST(row_id AS INTEGER);
+----
+1	Billing
+6	Billing
+
+# 2. Hosted Liquid d1.2: classify all 8 support tickets
+statement ok
+SET anofox_decide_model = 'd1.2';
+
+query I
+SELECT count(*) = 8
+FROM decide_classify_tree(
+    'support_tickets',
+    'text',
+    'support_taxonomy',
+    beam_width := 2,
+    min_confidence := 0.25
+);
+----
+true
+
+query TT
+SELECT row_id, split_part(path, ' > ', 1)
+FROM decide_classify_tree(
+    'SELECT id, text FROM support_tickets WHERE id IN (1, 2, 6)',
+    'text',
+    'support_taxonomy',
+    row_id_col := 'id',
+    beam_width := 2,
+    min_confidence := 0.25
+)
+ORDER BY CAST(row_id AS INTEGER);
+----
+1	Billing
+2	Technical
+6	Billing
