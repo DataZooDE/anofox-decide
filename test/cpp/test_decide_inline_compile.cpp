@@ -3,6 +3,7 @@
 #include "decide_inline_compile.hpp"
 #include "decide_peg_dialect.hpp"
 #include "decide_provider.hpp"
+#include "decide_stats.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
@@ -302,22 +303,26 @@ TEST_CASE("Inline DECIDE ON expr in projection & predicate, thousands numbers, s
 	    "$$SELECT order_id FROM orders WHERE DECIDE 'freight over 1,500'$$, model := 'mock_m')");
 	REQUIRE(!ea_compile->HasError());
 	const string ea_compile_txt = collect_text(*ea_compile);
-	CHECK_THAT(ea_compile_txt, Contains("Model Calls"));
-	CHECK_THAT(ea_compile_txt, Contains("Inference Time"));
-	CHECK_THAT(ea_compile_txt, Contains("Tokens"));
-	CHECK_THAT(ea_compile_txt, Contains("Device"));
-	CHECK_THAT(ea_compile_txt, Contains("Estimated Cost"));
+	if (HasDecideGetMetricsSupport()) {
+		CHECK_THAT(ea_compile_txt, Contains("Model Calls"));
+		CHECK_THAT(ea_compile_txt, Contains("Inference Time"));
+		CHECK_THAT(ea_compile_txt, Contains("Tokens"));
+		CHECK_THAT(ea_compile_txt, Contains("Device"));
+		CHECK_THAT(ea_compile_txt, Contains("Estimated Cost"));
+	}
 
 	auto ea_sql = tdb.con.Query(
 	    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_sql("
 	    "$$Count orders$$, $$FROM orders SELECT ?agg[COUNT, MAX](order_id)$$, model := 'stub', verify := false)");
 	REQUIRE(!ea_sql->HasError());
 	const string ea_sql_txt = collect_text(*ea_sql);
-	CHECK_THAT(ea_sql_txt, Contains("Model Calls"));
-	CHECK_THAT(ea_sql_txt, Contains("Inference Time"));
-	CHECK_THAT(ea_sql_txt, Contains("Tokens"));
-	CHECK_THAT(ea_sql_txt, Contains("Device"));
-	CHECK_THAT(ea_sql_txt, Contains("Estimated Cost"));
+	if (HasDecideGetMetricsSupport()) {
+		CHECK_THAT(ea_sql_txt, Contains("Model Calls"));
+		CHECK_THAT(ea_sql_txt, Contains("Inference Time"));
+		CHECK_THAT(ea_sql_txt, Contains("Tokens"));
+		CHECK_THAT(ea_sql_txt, Contains("Device"));
+		CHECK_THAT(ea_sql_txt, Contains("Estimated Cost"));
+	}
 
 	// P1 #9: SubqueryExpression & FROM (SELECT ...) subquery & JOIN ON error
 	auto sub_expr_res = tdb.con.Query(

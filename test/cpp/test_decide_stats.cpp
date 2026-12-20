@@ -142,10 +142,12 @@ TEST_CASE("decide_table EXPLAIN makes 0 HTTP requests and EXPLAIN ANALYZE report
 	    "model := 'mock-d1');");
 	REQUIRE(server.Hits() == 1);
 	const std::string analyze_text = CollectExplainText(*analyze_res);
-	REQUIRE_THAT(analyze_text, Contains("Model Calls"));
-	REQUIRE_THAT(analyze_text, Contains("Inference Time"));
-	REQUIRE_THAT(analyze_text, Contains("42 in / 7 out"));
-	REQUIRE_THAT(analyze_text, Contains("$0.000125"));
+	if (HasDecideGetMetricsSupport()) {
+		REQUIRE_THAT(analyze_text, Contains("Model Calls"));
+		REQUIRE_THAT(analyze_text, Contains("Inference Time"));
+		REQUIRE_THAT(analyze_text, Contains("42 in / 7 out"));
+		REQUIRE_THAT(analyze_text, Contains("$0.000125"));
+	}
 }
 
 TEST_CASE("decide_stats() tracks scalar and table-function calls in last_query and session scopes",

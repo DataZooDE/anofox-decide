@@ -695,11 +695,13 @@ TEST_CASE("decide_catalog and anofox_decide_catalog expose enriched metadata acr
 		);
 
 		ATTACH ':memory:' AS ext_cat;
-		CREATE TABLE ext_cat.main.ext_items (
+		USE ext_cat;
+		CREATE TABLE ext_items (
 			item_id INTEGER PRIMARY KEY,
-			parent_id INTEGER REFERENCES ext_cat.main.ext_items(item_id),
+			parent_id INTEGER REFERENCES ext_items(item_id),
 			label VARCHAR NOT NULL
 		);
+		USE memory;
 	)"));
 
 	// 0-arg decide_catalog() returns all columns across native, TEMP, and ATTACHed
