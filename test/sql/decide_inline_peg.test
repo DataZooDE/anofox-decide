@@ -67,7 +67,7 @@ FROM decide_compile_query(
 query II
 EXPLAIN SELECT * FROM decide_compile_sql($$SELECT id FROM tickets WHERE DECIDE 'refund' ON text > 0.5$$, model := 'stub');
 ----
-physical_plan	<REGEX>:[\s\S]*Plan Calls: 0[\s\S]*
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
 
 # 6. decide_stats reports session and last_query telemetry
 query I

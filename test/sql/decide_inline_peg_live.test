@@ -146,7 +146,7 @@ ORDER BY order_id;
 query II
 EXPLAIN DECIDE SQL (SELECT order_id FROM acme_orders WHERE DECIDE 'orders in North');
 ----
-physical_plan	<REGEX>:[\s\S]*Plan Calls: 0[\s\S]*
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
 
 query I
 SELECT count(*) >= 1 FROM decide_stats() WHERE scope = 'session' AND batches >= 1;
