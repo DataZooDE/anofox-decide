@@ -108,7 +108,7 @@ public:
 						          bool refuse = false;
 						          double p = scorer_ ? scorer_(req.body, refuse) : 0.5;
 						          auto *ans = yyjson_mut_obj(out_doc);
-						          yyjson_mut_obj_add_str(out_doc, ans, "name", qid);
+						          yyjson_mut_obj_add_strcpy(out_doc, ans, "name", qid);
 						          if (refuse) {
 							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
 							          yyjson_mut_obj_add_str(out_doc, ans, "reason", "policy");
