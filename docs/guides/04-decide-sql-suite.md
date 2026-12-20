@@ -188,7 +188,7 @@ FROM decide_check_summary('expenses', [
 
 Runnable script: [`examples/09_schema_mapping.sql`](../../examples/09_schema_mapping.sql).
 
-**Story**: Ingest a German vendor export (`examples/data/vendor_export_de.csv`) with columns like `Rechnungsdatum` (DD.MM.YYYY), `Betrag_EUR`, and `Kundenname` into a canonical English `invoices` table.
+**Story**: Ingest a German vendor export (`examples/data/vendor_export_de.csv`) with columns like `Lieferdatum` (DD.MM.YYYY), `Brutto_EUR`, and `Kundenname` into a canonical English `invoices` table.
 
 ```text
 -- 1. Inspect the Hungarian 1:1 column mapping & cast_sql (DuckDB 2.0 PEG)
