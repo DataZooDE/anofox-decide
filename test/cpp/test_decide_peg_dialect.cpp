@@ -530,3 +530,35 @@ TEST_CASE("DECIDE CHOOSE, PARTS, COMBINE inline syntax and contextual keyword sa
 		CHECK(BooleanValue::Get(p_chunk->GetValue(1, 0)));
 	}
 }
+
+TEST_CASE("Inline DECIDE expressions PEG and 1.5.6 token-desugarer parity", "[decide_peg_dialect][anofox_decide]") {
+	const string sql1 =
+	    "SELECT id, DECIDE CHOICE 'which team' ON text ['billing', 'defect', 'other'] AS team "
+	    "FROM tickets WHERE DECIDE 'refund requested' > 0.75 "
+	    "ORDER BY DECIDE SCORE 'frustration' ['calm', 'frustrated', 'angry'] DESC";
+	const string desugared1 = DesugarDecideTemplateToSql(sql1);
+	CHECK(desugared1.find("__anofox_inline_decide('choice', 'which team', text, list_value('billing', 'defect', 'other'))") !=
+	      string::npos);
+	CHECK(desugared1.find("__anofox_inline_decide('binary', 'refund requested', NULL, NULL)") != string::npos);
+	CHECK(desugared1.find("__anofox_inline_decide('score', 'frustration', NULL, list_value('calm', 'frustrated', 'angry'))") !=
+	      string::npos);
+
+	const string sql2 = "DECIDE SQL (SELECT id FROM tickets WHERE DECIDE 'refund' WITH (local_only = true) > 0.5)";
+	const string desugared2 = DesugarDecideTemplateToSql(sql2);
+	CHECK(desugared2.find("anofox_decide_compile_sql(") != string::npos);
+	CHECK(desugared2.find("__anofox_inline_decide") != string::npos);
+
+	if (!HasDecidePegDialectSupport()) {
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	const string peg_sql1 = ParseToSql(*con.context, sql1);
+	CHECK(peg_sql1.find("anofox_decide_compile_query(") != string::npos);
+
+	const string peg_sql2 = ParseToSql(*con.context, sql2);
+	CHECK(peg_sql2.find("anofox_decide_compile_sql(") != string::npos);
+}

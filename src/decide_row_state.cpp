@@ -253,7 +253,7 @@ void RegisterDecideRowState(ExtensionLoader &loader) {
 	               "duplicate JOIN column names and truncating string values over 1024 bytes with '...'. Returns NULL "
 	               "when all arguments on the row are NULL.",
 	               "sql",
-	               {{{{"values"}, {LogicalType::ANY}, "SELECT decide_row_state(id, name) FROM tickets;"}}}));
+	               {{{{"values"}, {LogicalType::ANY}, "SELECT decide_row_state(id, body) FROM tickets;"}}}));
 }
 
 } // namespace anofox

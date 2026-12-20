@@ -2,9 +2,11 @@
 
 #include "anofox_function_alias.hpp"
 #include "decide_function_docs.hpp"
+#include "decide_inline_compile.hpp"
 #include "decide_provider.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
+#include "decide_stats.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -15,6 +17,7 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb_compat.hpp"
 #include "telemetry.hpp"
+#include "yyjson.hpp"
 
 #include <cmath>
 
@@ -22,6 +25,7 @@ namespace duckdb {
 namespace anofox {
 
 namespace {
+using namespace duckdb_yyjson;
 
 constexpr idx_t MAX_CHOOSE_TEMPLATES = 32;
 constexpr idx_t MAX_COMPOSE_PARTS = 16;
@@ -332,7 +336,71 @@ struct DecideSqlBindData : public TableFunctionData {
 struct DecideSqlGlobalState : public GlobalTableFunctionState {
 	bool emitted = false;
 	DecideSqlResult result;
+	DecideEvalStats eval_stats;
 };
+
+string EmbedMetricsInDecisionsJson(const string &decisions_json, const DecideEvalStats &stats) {
+	if (decisions_json.find("\"metrics\"") != string::npos) {
+		return decisions_json;
+	}
+	auto *doc = yyjson_read(decisions_json.data(), decisions_json.size(), 0);
+	if (!doc) {
+		return decisions_json;
+	}
+	auto *mut_doc = yyjson_doc_mut_copy(doc, nullptr);
+	yyjson_doc_free(doc);
+	if (!mut_doc) {
+		return decisions_json;
+	}
+	auto *root = yyjson_mut_doc_get_root(mut_doc);
+	if (root && yyjson_mut_is_obj(root)) {
+		string mjson = DecideStatsToJson(stats);
+		auto *mdoc = yyjson_read(mjson.data(), mjson.size(), 0);
+		if (mdoc) {
+			auto *mval = yyjson_val_mut_copy(mut_doc, yyjson_doc_get_root(mdoc));
+			yyjson_mut_obj_add_val(mut_doc, root, "metrics", mval);
+			yyjson_doc_free(mdoc);
+		}
+	}
+	char *raw = yyjson_mut_write(mut_doc, 0, nullptr);
+	string out = raw ? string(raw) : decisions_json;
+	if (raw) {
+		free(raw);
+	}
+	yyjson_mut_doc_free(mut_doc);
+	return out;
+}
+
+InsertionOrderPreservingMap<string> DecideSqlToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	const auto &data = input.bind_data->Cast<DecideSqlBindData>();
+	result["Model"] = data.options.model.empty() ? "(default)" : data.options.model;
+	result["Local Only"] = data.options.local_only ? "true" : "false";
+	result["Verify"] = data.options.verify ? "true" : "false";
+	result["Plan Calls"] = "0 (deferred to scan)";
+	return result;
+}
+
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+InsertionOrderPreservingMap<string> DecideSqlGetMetrics(TableFunctionGetMetricsInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	if (!input.global_state) {
+		return result;
+	}
+	const auto &gstate = input.global_state->Cast<DecideSqlGlobalState>();
+	if (gstate.eval_stats.batches > 0 || gstate.eval_stats.questions_total > 0) {
+		result["Model"] = gstate.eval_stats.model_id;
+		result["Device"] = gstate.eval_stats.device;
+		result["Model Calls"] = StringUtil::Format("%lld batches (%lld questions, %lld deduped)",
+		                                           gstate.eval_stats.batches, gstate.eval_stats.questions_total,
+		                                           gstate.eval_stats.questions_deduped);
+		result["Inference Time"] = StringUtil::Format("%.2f ms", gstate.eval_stats.inference_ms);
+		result["Tokens"] = StringUtil::Format("%lld in / %lld out", gstate.eval_stats.input_tokens,
+		                                      gstate.eval_stats.output_tokens);
+	}
+	return result;
+}
+#endif
 
 unique_ptr<FunctionData> DecideSqlBind(ClientContext &context, TableFunctionBindInput &input,
                                        vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
@@ -364,7 +432,10 @@ unique_ptr<FunctionData> DecideSqlBind(ClientContext &context, TableFunctionBind
 unique_ptr<GlobalTableFunctionState> DecideSqlInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto gstate = make_uniq<DecideSqlGlobalState>();
 	const auto &data = input.bind_data->Cast<DecideSqlBindData>();
+	DecideScopedStats scoped_stats;
 	gstate->result = ExecuteDecideSql(context, data.options);
+	gstate->eval_stats = scoped_stats.Summary();
+	gstate->result.decisions_json = EmbedMetricsInDecisionsJson(gstate->result.decisions_json, gstate->eval_stats);
 	return gstate;
 }
 
@@ -432,6 +503,81 @@ unique_ptr<TableRef> DecideQueryBindReplace(ClientContext &context, TableFunctio
 	if (!stmt) {
 		throw InvalidInputException("decide_query bind verification failed: %s. Inspect with: SELECT * FROM decide_sql(%s)",
 		                            err, SQLString::ToString(opts.prompt));
+	}
+	return make_uniq<SubqueryRef>(std::move(stmt));
+}
+
+// --- decide_compile_sql / anofox_decide_compile_sql & decide_compile_query / anofox_decide_compile_query ---
+
+void AddDecideCompileNamedParams(TableFunction &tf) {
+	duckdb_compat::AddNamedParameter(tf, "model", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(tf, "local_only", LogicalType::BOOLEAN);
+	duckdb_compat::AddNamedParameter(tf, "catalog", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(tf, "schema", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(tf, "tables", LogicalType::LIST(LogicalType::VARCHAR));
+	duckdb_compat::AddNamedParameter(tf, "min_confidence", LogicalType::DOUBLE);
+	duckdb_compat::AddNamedParameter(tf, "sample_values", LogicalType::BOOLEAN);
+	duckdb_compat::AddNamedParameter(tf, "sample_limit", LogicalType::BIGINT);
+	duckdb_compat::AddNamedParameter(tf, "reference_date", LogicalType::DATE);
+}
+
+unique_ptr<FunctionData> DecideCompileSqlBind(ClientContext &context, TableFunctionBindInput &input,
+                                              vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
+	(void)context;
+	PostHogTelemetry::Instance().RecordFunctionCall("decide_compile_sql");
+	auto data = make_uniq<DecideSqlBindData>();
+	data->options = ParseDecideSqlOptions(input, "decide_compile_sql");
+
+	names.emplace_back("sql");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("status");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("confidence");
+	return_types.emplace_back(LogicalType::DOUBLE);
+	names.emplace_back("clarification");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("slots");
+	return_types.emplace_back(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	names.emplace_back("tables");
+	return_types.emplace_back(LogicalType::LIST(LogicalType::VARCHAR));
+	names.emplace_back("bind_ok");
+	return_types.emplace_back(LogicalType::BOOLEAN);
+	names.emplace_back("decisions");
+	return_types.emplace_back(LogicalType::VARCHAR);
+
+	return data;
+}
+
+unique_ptr<GlobalTableFunctionState> DecideCompileSqlInitGlobal(ClientContext &context,
+                                                                   TableFunctionInitInput &input) {
+	auto gstate = make_uniq<DecideSqlGlobalState>();
+	const auto &data = input.bind_data->Cast<DecideSqlBindData>();
+	DecideScopedStats scoped_stats;
+	gstate->result = CompileInlineDecideSql(context, data.options);
+	gstate->eval_stats = scoped_stats.Summary();
+	gstate->result.decisions_json = EmbedMetricsInDecisionsJson(gstate->result.decisions_json, gstate->eval_stats);
+	return gstate;
+}
+
+unique_ptr<TableRef> DecideCompileQueryBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+	PostHogTelemetry::Instance().RecordFunctionCall("decide_compile_query");
+	auto opts = ParseDecideSqlOptions(input, "decide_compile_query");
+	auto res = CompileInlineDecideSql(context, opts);
+	if (res.status != "ok" || !res.bind_ok) {
+		string detail = res.has_clarification ? res.clarification : res.bind_error;
+		if (detail.empty()) {
+			detail = "confidence=" + StringUtil::Format("%.2f", res.confidence);
+		}
+		throw InvalidInputException(
+		    "decide_compile_query failed with status '%s': %s. Inspect with: SELECT * FROM decide_compile_sql(%s)",
+		    res.status, detail, SQLString::ToString(opts.prompt));
+	}
+	string err;
+	auto stmt = VerifyDecideSqlBind(context, res.sql, err);
+	if (!stmt) {
+		throw InvalidInputException(
+		    "decide_compile_query bind verification failed: %s. Inspect with: SELECT * FROM decide_compile_sql(%s)", err,
+		    SQLString::ToString(opts.prompt));
 	}
 	return make_uniq<SubqueryRef>(std::move(stmt));
 }
@@ -558,10 +704,20 @@ void RegisterDecideSql(ExtensionLoader &loader) {
 		TableFunctionSet set("anofox_decide_sql");
 		TableFunction tf1("anofox_decide_sql", {V}, DecideSqlScan, DecideSqlBind, DecideSqlInitGlobal);
 		AddDecideSqlNamedParams(tf1);
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+		AttachDecideExplainHooks(tf1, DecideSqlToString, DecideSqlGetMetrics);
+#else
+		AttachDecideExplainHooks(tf1, DecideSqlToString, nullptr);
+#endif
 		set.AddFunction(std::move(tf1));
 
 		TableFunction tf2("anofox_decide_sql", {V, V}, DecideSqlScan, DecideSqlBind, DecideSqlInitGlobal);
 		AddDecideSqlNamedParams(tf2);
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+		AttachDecideExplainHooks(tf2, DecideSqlToString, DecideSqlGetMetrics);
+#else
+		AttachDecideExplainHooks(tf2, DecideSqlToString, nullptr);
+#endif
 		set.AddFunction(std::move(tf2));
 
 		RegisterTableFunctionSetWithAlias(
@@ -627,6 +783,50 @@ void RegisterDecideSql(ExtensionLoader &loader) {
 		         {{"catalog", "schema", "tables", "sample_values", "sample_limit"},
 		          {V, V, LV, B, BI},
 		          "SELECT decide_sql_template(NULL, NULL, ['tickets'], false, 25);"}}));
+	}
+
+	// 4. anofox_decide_compile_sql / decide_compile_sql
+	{
+		TableFunctionSet set("anofox_decide_compile_sql");
+		TableFunction tf("anofox_decide_compile_sql", {V}, DecideSqlScan, DecideCompileSqlBind,
+		                 DecideCompileSqlInitGlobal);
+		AddDecideCompileNamedParams(tf);
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
+		AttachDecideExplainHooks(tf, DecideSqlToString, DecideSqlGetMetrics);
+#else
+		AttachDecideExplainHooks(tf, DecideSqlToString, nullptr);
+#endif
+		set.AddFunction(std::move(tf));
+
+		RegisterTableFunctionSetWithAlias(
+		    loader, std::move(set), "decide_compile_sql",
+		    DecideDocs(
+		        "Compile a SELECT statement containing inline DECIDE '...', DECIDE CHOICE, or DECIDE SCORE expressions "
+		        "against the live DuckDB catalog into concrete column references and concrete WHERE predicates without "
+		        "executing the data query, returning the 8-column audit row.",
+		        "sql",
+		        {{{"sql"},
+		          {V},
+		          "SELECT sql, status, bind_ok FROM decide_compile_sql('SELECT id, body FROM tickets WHERE DECIDE ''refund'' > 0.75', model := 'stub');"}}));
+	}
+
+	// 5. anofox_decide_compile_query / decide_compile_query (bind_replace)
+	{
+		TableFunctionSet set("anofox_decide_compile_query");
+		TableFunction tf("anofox_decide_compile_query", {V}, nullptr, nullptr, nullptr);
+		tf.bind_replace = DecideCompileQueryBindReplace;
+		AddDecideCompileNamedParams(tf);
+		set.AddFunction(std::move(tf));
+
+		RegisterTableFunctionSetWithAlias(
+		    loader, std::move(set), "decide_compile_query",
+		    DecideDocs(
+		        "Compile and execute a SELECT statement containing inline DECIDE '...', DECIDE CHOICE, or DECIDE SCORE "
+		        "expressions against the live DuckDB catalog via bind_replace (SubqueryRef).",
+		        "sql",
+		        {{{"sql"},
+		          {V},
+		          "SELECT * FROM decide_compile_query('SELECT id, body FROM tickets WHERE DECIDE ''refund'' > 0.75', model := 'stub');"}}));
 	}
 }
 

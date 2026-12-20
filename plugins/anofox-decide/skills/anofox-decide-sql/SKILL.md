@@ -133,7 +133,14 @@ FROM decide_query(
 
 ### `decide_sql` output columns (1 row)
 
-`sql` (`VARCHAR`), `status` (`VARCHAR`: `'ok'`, `'needs_clarification'`, `'low_confidence'`, `'bind_error'`, `'fallback_recommended'`), `confidence` (`DOUBLE`), `clarification` (`VARCHAR`), `slots` (`MAP(VARCHAR, VARCHAR)`), `tables` (`VARCHAR[]`), `bind_ok` (`BOOLEAN`), `decisions` (`VARCHAR` JSON audit trace).
+`sql` (`VARCHAR`), `status` (`VARCHAR`: `'ok'`, `'needs_clarification'`, `'low_confidence'`, `'bind_error'`, `'fallback_recommended'`), `confidence` (`DOUBLE`), `clarification` (`VARCHAR`), `slots` (`MAP(VARCHAR, VARCHAR)`), `tables` (`VARCHAR[]`), `bind_ok` (`BOOLEAN`), `decisions` (`VARCHAR` JSON audit trace, including `"metrics"`).
+
+### Inline `DECIDE` expressions (`DECIDE SQL (...)`, `decide_compile_sql`, `decide_compile_query`)
+
+Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['a', 'b']`, and `DECIDE SCORE '...' ['low', 'high']` can be embedded directly in `SELECT`, `WHERE`, `GROUP BY`, or `ORDER BY`:
+- Standalone `WHERE DECIDE '...'` resolves structured predicates (`ENUM`, `DATE`, numeric, sampled strings) to pure SQL with 0 per-row model calls, or falls back to `anofox_decide_probability(<chosen_col>, ...) >= 0.5`.
+- Wrap in `DECIDE SQL (<SELECT ...>)` (or `decide_compile_sql(...)`) to inspect the concrete compiled SQL without executing; run directly (or `decide_compile_query(...)`) to execute.
+- `decide_catalog()` exposes live catalog metadata; `EXPLAIN` performs 0 model calls; `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
 
 ## Troubleshooting `needs_clarification` and status codes
 

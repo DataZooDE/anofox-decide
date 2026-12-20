@@ -37,9 +37,6 @@ template <class RESULT>
 
 TEST_CASE("decide_row_state formats scalars, NULLs, and JSON escaping", "[anofox_decide][decide_row_state]") {
 	DuckDB db(nullptr);
-	ExtensionLoader loader(*db.instance, "anofox_decide");
-	RegisterDecideRowState(loader);
-
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query(R"(
 		CREATE TABLE events (
@@ -87,9 +84,6 @@ TEST_CASE("decide_row_state formats scalars, NULLs, and JSON escaping", "[anofox
 TEST_CASE("decide_row_state deduplicates JOIN column names and supports COLUMNS(*)",
           "[anofox_decide][decide_row_state]") {
 	DuckDB db(nullptr);
-	ExtensionLoader loader(*db.instance, "anofox_decide");
-	RegisterDecideRowState(loader);
-
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query(R"(
 		CREATE TABLE a (id INTEGER, name VARCHAR);
@@ -128,9 +122,6 @@ TEST_CASE("decide_row_state deduplicates JOIN column names and supports COLUMNS(
 TEST_CASE("decide_row_state truncates string values > 1024 bytes cleanly with ellipsis",
           "[anofox_decide][decide_row_state]") {
 	DuckDB db(nullptr);
-	ExtensionLoader loader(*db.instance, "anofox_decide");
-	RegisterDecideRowState(loader);
-
 	Connection con(db);
 	std::string long_str(1500, 'x');
 	auto res = con.Query("SELECT decide_row_state(body) FROM (SELECT '" + long_str + "' AS body)");
@@ -144,9 +135,6 @@ TEST_CASE("decide_row_state truncates string values > 1024 bytes cleanly with el
 
 TEST_CASE("decide_row_state registers DecideDocs metadata", "[anofox_decide][decide_row_state]") {
 	DuckDB db(nullptr);
-	ExtensionLoader loader(*db.instance, "anofox_decide");
-	RegisterDecideRowState(loader);
-
 	Connection con(db);
 	auto res = con.Query(
 	    "SELECT function_name, categories FROM duckdb_functions() "

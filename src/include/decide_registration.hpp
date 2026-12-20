@@ -29,6 +29,9 @@ void ApplyDecideContractTags(ExtensionLoader &loader, const case_insensitive_set
 void RegisterDecideLocalDiagnostics(ExtensionLoader &loader); // decide_local_nli.cpp (__anofox_decide_local_sessions)
 void RegisterDecidePegDialect(ExtensionLoader &loader);       // decide_peg_dialect.cpp (DuckDB 2.0+ "decide" PEG dialect)
 void RegisterDecideSql(ExtensionLoader &loader);              // decide_sql.cpp (decide_sql, decide_query, decide_sql_template)
+void RegisterDecideCatalogMetadata(ExtensionLoader &loader);  // decide_sql_catalog.cpp (decide_catalog)
+void RegisterDecideStats(ExtensionLoader &loader);            // decide_stats.cpp (decide_stats)
+void RegisterDecideRowState(ExtensionLoader &loader);         // decide_row_state.cpp (decide_row_state)
 
 } // namespace anofox
 } // namespace duckdb

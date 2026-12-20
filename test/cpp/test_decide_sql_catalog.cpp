@@ -676,9 +676,6 @@ TEST_CASE("DecideIntrospectCatalog extracts ENUM, NOT NULL, UNIQUE, CHECK, DEFAU
 TEST_CASE("decide_catalog and anofox_decide_catalog expose enriched metadata across native, TEMP, and ATTACHed catalogs",
           "[decide_sql_catalog][anofox_decide]") {
 	DuckDB db(nullptr);
-	ExtensionLoader loader(*db.instance, "anofox_decide");
-	RegisterDecideCatalogMetadata(loader);
-
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query(R"(
 		CREATE SCHEMA ops;

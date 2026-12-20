@@ -198,6 +198,14 @@ FROM decide_sql('Total card spend by department from March to May 2025 over 500'
 
 -- Scaffold an editable PEG template directly from DuckDB's live catalog:
 SELECT decide_sql_template();
+
+-- Inline DECIDE expressions (structured WHERE compiles to pure SQL; semantic resolves exact column):
+SELECT * FROM decide_compile_sql(
+    $$SELECT id, text FROM tickets WHERE DECIDE 'customer requests a refund' > 0.75 ORDER BY DECIDE SCORE 'frustration' ['calm', 'frustrated', 'angry'] DESC$$
+);
+-- Or inspect catalog metadata & session telemetry:
+SELECT * FROM decide_catalog();
+SELECT * FROM decide_stats();
 ```
 
 Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):
