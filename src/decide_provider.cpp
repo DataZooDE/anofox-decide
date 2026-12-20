@@ -6,12 +6,14 @@
 #include "decide_catalog.hpp"
 #include "decide_local_nli.hpp"
 #include "decide_local_validate.hpp"
+#include "decide_stats.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/file_system.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <unordered_map>
 
@@ -674,8 +676,11 @@ static vector<DecideAnswer> DecideEvaluateRaw(ClientContext &context, const Deci
 	if (entry.provider == "local") {
 		return DecideLocalScore(context, entry, state, questions, function);
 	}
+	const auto started = std::chrono::steady_clock::now();
 	vector<DecideAnswer> out;
+	size_t total_chars = state.size();
 	for (auto &q : questions) {
+		total_chars += q.instruction.size();
 		DecideAnswer a;
 		a.id = q.id;
 		a.kind = q.kind;
@@ -697,6 +702,22 @@ static vector<DecideAnswer> DecideEvaluateRaw(ClientContext &context, const Deci
 			a.probability = 1.0;
 		}
 		out.push_back(std::move(a));
+	}
+	{
+		DecideEvalStats stats;
+		stats.model_id = entry.id;
+		stats.provider = entry.provider;
+		stats.device = "CPU";
+		stats.batches = 1;
+		stats.questions_total = static_cast<int64_t>(questions.size());
+		stats.inference_ms =
+		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+		stats.input_tokens = DecideEstimateTokensFromChars(total_chars);
+		stats.input_tokens_estimated = true;
+		stats.output_tokens = 0;
+		stats.cost_usd = 0.0;
+		stats.has_cost = true;
+		DecideRecordEvalStats(context, stats);
 	}
 	return out;
 }
@@ -801,6 +822,14 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 		auto inserted = seen.emplace(BatchRequestKey(requests[i]), firsts.size());
 		if (inserted.second) {
 			firsts.push_back(i);
+		} else {
+			DecideEvalStats dup_stats;
+			dup_stats.model_id = requests[i].entry.id;
+			dup_stats.provider = requests[i].entry.provider;
+			dup_stats.device = DecideFindRemoteProfile(requests[i].entry.provider) ? "remote" : "CPU";
+			dup_stats.questions_total = static_cast<int64_t>(requests[i].questions.size());
+			dup_stats.questions_deduped = static_cast<int64_t>(requests[i].questions.size());
+			DecideRecordEvalStats(context, dup_stats);
 		}
 		unique_of[i] = inserted.first->second;
 	}
@@ -883,6 +912,13 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 	}
 	DecideRemoteRunJobs(jobs);
 	for (idx_t j = 0; j < jobs.size(); j++) {
+		if (jobs[j].stats.batches > 0 || jobs[j].stats.http_requests > 0) {
+			const auto &entry = requests[firsts[job_unique[j]]].entry;
+			jobs[j].stats.model_id = entry.id;
+			jobs[j].stats.provider = entry.provider;
+			jobs[j].stats.device = "remote";
+			DecideRecordEvalStats(context, jobs[j].stats);
+		}
 		answers[job_unique[j]] = std::move(jobs[j].answers);
 		errors[job_unique[j]] = jobs[j].error;
 		if (!errors[job_unique[j]]) {

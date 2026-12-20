@@ -11,6 +11,7 @@
 #include "decide_catalog.hpp"
 #include "decide_devices.hpp"
 #include "decide_plugin_artifacts.hpp"
+#include "decide_stats.hpp"
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -532,6 +533,7 @@ struct DecideTableData : public TableFunctionData {
 	string state;
 	vector<DecideQuestion> questions;
 	string model;
+	string provider;
 	bool model_from_setting = true;
 	bool empty = false;
 	// Per-row (lateral) path: inputs arrive per outer row instead.
@@ -549,6 +551,7 @@ struct DecideTableGlobalState : public GlobalTableFunctionState {
 	// Per-query model pins shared across all threads of a LATERAL decide_table scan.
 	std::mutex pin_lock;
 	std::unordered_map<string, DecideModelEntry> pinned_models;
+	DecideStatsCollector stats;
 
 	DecideModelEntry ResolvePinned(ClientContext &context, const string &model_id, bool from_setting, bool local_only) {
 		std::lock_guard<std::mutex> guard(pin_lock);
@@ -694,6 +697,12 @@ unique_ptr<FunctionData> DecideTableBind(ClientContext &context, TableFunctionBi
 	// decide_many raising before any provider I/O.
 	data->questions = DecideParseManyQuestions(questions_v.ToString(), DecideMaxQuestions(context), "decide_table");
 	data->model = TableBindModel(context, input, data->model_from_setting);
+	if (!data->model.empty()) {
+		DecideModelEntry entry;
+		if (DecideRegistry::Get(context)->TryLookup(data->model, entry)) {
+			data->provider = entry.provider;
+		}
+	}
 	return std::move(data);
 }
 
@@ -705,6 +714,7 @@ unique_ptr<GlobalTableFunctionState> DecideTableInitGlobal(ClientContext &contex
 	}
 	auto entry = DecideResolveModel(context, "decide_table", bind.model, bind.model_from_setting, bind.local_only);
 	gstate->model = entry.id;
+	DecideScopedStats stats_scope(&gstate->stats);
 	gstate->answers = DecideEvaluate(context, entry, bind.state, bind.questions, "decide_table", bind.local_only);
 	return std::move(gstate);
 }
@@ -794,8 +804,11 @@ OperatorResultType DecideTableInOut(ExecutionContext &context, TableFunctionInpu
 				lstate.last_model = model;
 				lstate.have_entry = true;
 			}
-			lstate.answers =
-			    DecideEvaluate(client, lstate.last_entry, state_v.ToString(), questions, "decide_table", row_local_only);
+			{
+				DecideScopedStats stats_scope(&gstate.stats);
+				lstate.answers = DecideEvaluate(client, lstate.last_entry, state_v.ToString(), questions, "decide_table",
+				                                row_local_only);
+			}
 			lstate.model_id = lstate.last_entry.id;
 			lstate.answer_idx = 0;
 			lstate.row_open = true;
@@ -816,6 +829,27 @@ OperatorResultType DecideTableInOut(ExecutionContext &context, TableFunctionInpu
 			return OperatorResultType::HAVE_MORE_OUTPUT;
 		}
 	}
+}
+
+InsertionOrderPreservingMap<string> DecideTableToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	if (!input.bind_data) {
+		return result;
+	}
+	auto &bind = input.bind_data->Cast<DecideTableData>();
+	result["Model"] = bind.model.empty() ? string("(default)") : bind.model;
+	result["Provider"] = bind.provider.empty() ? string("(unresolved)") : bind.provider;
+	result["Local Only"] = bind.local_only ? string("true") : string("false");
+	result["Questions"] = bind.per_row ? string("per-row") : std::to_string(bind.questions.size());
+	return result;
+}
+
+void DecideTableGetMetrics(TableFunctionGetMetricsInput &input) {
+	if (!input.global_state) {
+		return;
+	}
+	auto &gstate = input.global_state->Cast<DecideTableGlobalState>();
+	PopulateDecideExplainMetrics(input.operator_metrics, gstate.stats.Summary());
 }
 
 } // namespace
@@ -919,6 +953,7 @@ void RegisterDecideTableFunctions(ExtensionLoader &loader) {
 			TableFunction tf(std::move(types), DECIDE_GUARD(DecideTableScan), DECIDE_GUARD(DecideTableBind),
 			                 DecideTableInitGlobal, DecideTableInitLocal);
 			tf.in_out_function = DECIDE_GUARD(DecideTableInOut);
+			AttachDecideExplainHooks(tf, DecideTableToString, DecideTableGetMetrics, nullptr);
 			duckdb_compat::AddNamedParameter(tf, "model", V);
 			duckdb_compat::AddNamedParameter(tf, "local_only", B);
 			set.AddFunction(std::move(tf));

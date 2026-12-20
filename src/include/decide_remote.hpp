@@ -13,6 +13,7 @@
 // never logged, and never appears in error messages or results. Error bodies
 // are truncated to 200 chars and carry status codes, never secrets.
 
+#include "decide_stats.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/types/value.hpp"
 
@@ -364,7 +365,8 @@ DecideResolvedKey DecideResolveTargetKey(ClientContext &context, const DecideRem
 // Full round trip over an explicit transport (tests inject fakes).
 vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
                                                        const vector<DecideQuestion> &questions,
-                                                       const DecideHttpPost &transport);
+                                                       const DecideHttpPost &transport,
+                                                       DecideEvalStats *stats_out = nullptr);
 // The same round trip with an already resolved config over the real httplib transport (used by tests
 // that talk to a server on loopback).
 vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state,
@@ -382,6 +384,7 @@ struct DecideRemoteJob {
 	const vector<DecideQuestion> *questions = nullptr;
 	vector<DecideAnswer> answers;
 	std::exception_ptr error;
+	DecideEvalStats stats;
 };
 // Runs the jobs with at most min(max_concurrency of the jobs, jobs.size()) requests in flight, each
 // worker reusing its connections. A job's failure is stored in `error` and stops jobs that have not
