@@ -567,3 +567,63 @@ TEST_CASE("Inline DECIDE expressions PEG and 1.5.6 token-desugarer parity", "[de
 	const string peg_sql2 = ParseToSql(*con.context, sql2);
 	CHECK(peg_sql2.find("anofox_decide_compile_sql(") != string::npos);
 }
+
+TEST_CASE("DECIDE CHECK PEG dialect rules", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	SECTION("Contextual keyword safety for tables and columns named check / summary") {
+		auto s1 = ParseToSql(*con.context, "SELECT \"check\", summary FROM \"check\"");
+		CHECK(s1.find("SELECT") != string::npos);
+		auto s2 = ParseToSql(*con.context, "SELECT summary FROM summary WHERE summary = 'ok'");
+		CHECK(s2.find("SELECT") != string::npos);
+	}
+
+	SECTION("DECIDE CHECK ON table with inline rules and WITH options") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE CHECK ON expenses WITH (id_col = 'expense_id', review_margin = 0.15) ("
+		                      "  category_match 'Matches category' (min_p = 0.75),"
+		                      "  no_pii 'Contains PII' (max_p = 0.25, column = 'notes')"
+		                      ")");
+		CHECK(sql.find("anofox_decide_check") != string::npos);
+		CHECK(sql.find("'expenses'") != string::npos);
+		CHECK(sql.find("category_match") != string::npos);
+		CHECK(sql.find("no_pii") != string::npos);
+		CHECK(sql.find("id_col := 'expense_id'") != string::npos);
+		CHECK(sql.find("review_margin := 0.15") != string::npos);
+	}
+
+	SECTION("DECIDE CHECK SUMMARY ON table (zero-boilerplate catalog-comment mode)") {
+		auto sql = ParseToSql(*con.context, "DECIDE CHECK SUMMARY ON expenses");
+		CHECK(sql.find("anofox_decide_check_summary") != string::npos);
+		CHECK(sql.find("'expenses'") != string::npos);
+	}
+
+	SECTION("DECIDE CHECK SQL and DECIDE CHECK SUMMARY SQL lower to anofox_decide_compile_sql") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE CHECK SQL ON expenses ("
+		                      "  business_only 'Valid business expense' (min_p = 0.70)"
+		                      ")");
+		CHECK(sql.find("anofox_decide_compile_sql(") != string::npos);
+		CHECK(sql.find("anofox_decide_check") != string::npos);
+
+		auto sum_sql = ParseToSql(*con.context, "DECIDE CHECK SUMMARY SQL ON expenses");
+		CHECK(sum_sql.find("anofox_decide_compile_sql(") != string::npos);
+		CHECK(sum_sql.find("anofox_decide_check_summary") != string::npos);
+	}
+
+	SECTION("DECIDE CHECK ON (SELECT ...) subquery form") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE CHECK ON (SELECT id, notes FROM expenses WHERE amount_eur > 50) "
+		                      "(no_pii 'Contains PII' (max_p = 0.25, column = 'notes'))");
+		CHECK(sql.find("anofox_decide_check(") != string::npos);
+		CHECK(sql.find("amount_eur > 50") != string::npos);
+		CHECK(sql.find("no_pii") != string::npos);
+	}
+}

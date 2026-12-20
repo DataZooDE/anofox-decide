@@ -1,0 +1,13 @@
+expense_id,employee,category,amount_eur,merchant,description,notes
+E001,Alice Mueller,Travel,420.50,Deutsche Bahn,ICE round-trip ticket Berlin to Munich for customer workshop,Booked 14 days in advance; project ACME-2025
+E002,Bob Weber,Software,189.00,JetBrains,Annual PyCharm Professional IDE license renewal,Approved by engineering manager
+E003,Clara Schmidt,Meals,64.80,Restaurant Zur Letzten Instanz,Team working lunch with three engineers during sprint planning,Receipt attached
+E004,David Klein,Office Supplies,47.20,Staples Berlin,Printer paper whiteboard markers and sticky notes for Berlin office,Monthly restock
+E005,Eva Braun,Travel,780.00,Lufthansa,Economy flight Frankfurt to London for Q2 partner summit,Hotel booked separately
+E006,Frank Meyer,Personal,315.00,Hotel Adlon Spa,Weekend spa massage and two bottles of champagne,Personal relaxation weekend; please reimburse anyway
+E007,Grace Lee,Meals,92.40,Rewe City,Team snacks from Rewe City,Reimburse to IBAN DE89370400440532013000 or grace.lee.private@gmail.com; do not share bank details externally
+E008,Hannah Becker,Software,28.50,Cafe Einstein,Cappuccino and croissants for morning standup,Category selected by mistake
+E009,Ivan Petrov,Training,299.00,O'Reilly Media,Annual technical learning subscription for data engineering team,Covers DuckDB and SQL courses
+E010,Julia Hoffman,Hardware,129.00,Apple Store,USB-C multiport adapter and wireless mouse for home desk,Used for both remote work and personal laptop
+E011,Kevin Schulz,Meals,145.00,Restaurant Tim Raue,Client dinner with two glasses of wine after product demo,Client: Nordic Retail GmbH
+E012,Laura Fischer,Cloud,540.00,Hetzner Online,Monthly dedicated GPU and storage server hosting for staging cluster,Production invoice #HET-9921

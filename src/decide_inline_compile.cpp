@@ -1,4 +1,5 @@
 #include "decide_inline_compile.hpp"
+#include "decide_check.hpp"
 
 #include "decide_peg_dialect.hpp"
 #include "decide_provider.hpp"
@@ -1260,9 +1261,24 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 		return result;
 	}
 
-	// If there were no inline DECIDE holes at all, verify and return the SQL directly.
+	// If there were no inline DECIDE holes at all, resolve any catalog-comment DECIDE CHECK SQL and verify.
 	if (holes.empty()) {
-		result.sql = stmt->ToString();
+		string resolved_check_sql;
+		vector<string> check_tables;
+		string check_err;
+		if (TryResolveDecideCheckSql(context, stmt->ToString(), resolved_check_sql, check_tables, check_err)) {
+			if (!check_err.empty()) {
+				result.status = "bind_error";
+				result.bind_error = check_err;
+				result.tables = std::move(check_tables);
+				result.decisions_json = BuildDecisionsJson(result, scoped_stats.Summary(), {});
+				return result;
+			}
+			result.sql = std::move(resolved_check_sql);
+			result.tables = std::move(check_tables);
+		} else {
+			result.sql = stmt->ToString();
+		}
 		result.has_sql = true;
 		string bind_err;
 		auto verified = VerifyDecideSqlBind(context, result.sql, bind_err);

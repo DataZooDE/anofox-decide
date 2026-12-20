@@ -50,6 +50,8 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_catalog([catalog, schema, tables])` | table | inspect live catalog metadata (`table`, `column`, `type`, `comment`, `enum_values`, `constraints`, `foreign_keys`) |
 | `decide_row_state(col1, ...)` | `VARCHAR` | format non-NULL row columns into compact JSON (`{"col": val, ...}`) |
 | `decide_stats()` | table | inspect last-query and cumulative session telemetry (batches, questions, dedup hits, tokens, latency, device, cost) |
+| `decide_check(source[, rules][, ...])` | table | audit a table, view, or `SELECT` query against semantic policy rules (`pass`/`review`/`fail`) in batched calls; omits `rules` to derive them from `COMMENT ON COLUMN` |
+| `decide_check_summary(source[, rules][, ...])` | table | aggregate `decide_check` results per rule (`total_rows`, `pass_count`, `review_count`, `fail_count`, `pass_rate`, `worst_row_id`); tagged `anofox.family = 'decide'` |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -275,6 +277,31 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - **Semantic `WHERE DECIDE '...' > 0.75`, `DECIDE CHOICE`, `DECIDE SCORE`**: honors explicit `ON <expr>`, or resolves the concrete target column (e.g. `tickets.text`) via a compile-time `choice` over `FROM` columns.
 - **Inspect vs execute**: wrap in `DECIDE SQL (<SELECT ...>)` (or call `decide_compile_sql(...)`) to inspect the concrete compiled SQL without executing; run the `SELECT` directly (or call `decide_compile_query(...)`) to execute it.
 - **Catalog & observability**: `decide_catalog()` exposes the live metadata feeding compilation; `EXPLAIN DECIDE SQL (...)` and `EXPLAIN SELECT * FROM decide_compile_sql(...)` perform 0 model calls (whereas direct `SELECT ... WHERE DECIDE '...'` uses `bind_replace` and compiles at bind time because DuckDB requires the output schema during bind); `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
+
+### Semantic Policy Audits (`DECIDE CHECK`, `decide_check`, `decide_check_summary`)
+
+Run multi-rule semantic data-quality and policy assertions in one batched `DecideEvaluateBatch` call per chunk:
+
+```sql
+SELECT row_id, rule_name, verdict, probability, threshold, direction
+FROM decide_check(
+    'tickets',
+    [
+        {'name': 'refund_req', 'rule': 'Customer requests a refund', 'min_p': 0.70, 'column': 'body'},
+        {'name': 'no_pii',     'rule': 'Contains IBAN or private email', 'max_p': 0.25}
+    ],
+    id_col := 'id',
+    review_margin := 0.10,
+    model := 'stub'
+);
+
+SELECT rule_name, total_rows, pass_count, review_count, fail_count, pass_rate
+FROM decide_check_summary('tickets', MAP {'refund_req': 'Customer requests a refund'}, model := 'stub');
+```
+
+- **Catalog-comment mode**: omit `rules` (`DECIDE CHECK ON expenses;` or `decide_check('expenses')`) to automatically derive rules from `COMMENT ON COLUMN` metadata and auto-detect `PRIMARY KEY` as `id_col`.
+- **Refusals and guardrails**: model refusals (or non-finite probabilities) classify as `verdict = 'review'` with `probability = NULL` and are excluded from `mean_probability` and `worst_row_id`. `max_rows` (default `10000`) enforces a strict upper bound rather than silently truncating: sources exceeding `max_rows` raise an error with a `Fix:` hint.
+- **PEG dialect (DuckDB 2.0+)**: `DECIDE CHECK [SUMMARY] [SQL] ON <source> [WITH (...)] [(rule_name 'rule' [(min_p = ..., max_p = ..., column = ...)], ...)]` requires DuckDB 2.0+ (`SET current_dialect = 'decide'`); DuckDB 1.5.x uses `decide_check(...)` / `decide_check_summary(...)`. `EXPLAIN` performs 0 model calls and reports `Model`, `Provider/Device`, `Local Only`, `Source`, and `Rules`.
 
 ## Several questions at once
 
