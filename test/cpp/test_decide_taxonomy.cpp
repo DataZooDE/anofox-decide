@@ -1,0 +1,587 @@
+#include "catch.hpp"
+#include "anofox_decide_extension.hpp"
+#include "decide_provider.hpp"
+#include "decide_stats.hpp"
+
+#include "duckdb.hpp"
+#include "duckdb_compat.hpp"
+
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+#include "yyjson.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace duckdb;
+using namespace duckdb::anofox;
+using Catch::Matchers::Contains;
+
+namespace {
+
+class MockTaxonomyServer {
+public:
+	// Handler receives (state, instruction, options) and returns (is_refusal, [(opt, prob), ...]).
+	using Handler = std::function<std::pair<bool, std::vector<std::pair<std::string, double>>>(
+	    const std::string &state, const std::string &instruction, const std::vector<std::string> &options)>;
+
+	explicit MockTaxonomyServer(Handler handler, bool shuffle_keys = false)
+	    : handler_(std::move(handler)), shuffle_keys_(shuffle_keys) {
+		svr_.Post("/decisions/v1/systemone",
+		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
+			          hits_++;
+			          using namespace duckdb_yyjson;
+			          yyjson_doc *in_doc = yyjson_read(req.body.data(), req.body.size(), 0);
+			          yyjson_mut_doc *out_doc = yyjson_mut_doc_new(nullptr);
+			          auto *root = yyjson_mut_obj(out_doc);
+			          yyjson_mut_doc_set_root(out_doc, root);
+			          yyjson_mut_obj_add_str(out_doc, root, "model", "mock-taxonomy");
+			          auto *answers = yyjson_mut_obj(out_doc);
+			          yyjson_mut_obj_add_val(out_doc, root, "answers", answers);
+
+			          if (in_doc) {
+				          auto *in_root = yyjson_doc_get_root(in_doc);
+				          auto *state_v = yyjson_obj_get(in_root, "state");
+				          std::string state = state_v && yyjson_is_str(state_v)
+				                                  ? std::string(yyjson_get_str(state_v), yyjson_get_len(state_v))
+				                                  : "";
+				          {
+					          std::lock_guard<std::mutex> lk(mu_);
+					          last_states_.push_back(state);
+				          }
+				          auto *qs = yyjson_obj_get(in_root, "questions");
+				          if (qs && yyjson_is_obj(qs)) {
+					          size_t idx = 0;
+					          size_t max = 0;
+					          yyjson_val *key_val = nullptr;
+					          yyjson_val *q = nullptr;
+					          yyjson_obj_foreach(qs, idx, max, key_val, q) {
+						          const char *qid = key_val ? yyjson_get_str(key_val) : "q0";
+						          auto *inst_v = yyjson_obj_get(q, "instructions");
+						          if (!inst_v) {
+							          inst_v = yyjson_obj_get(q, "instruction");
+						          }
+						          std::string inst =
+						              inst_v && yyjson_is_str(inst_v)
+						                  ? std::string(yyjson_get_str(inst_v), yyjson_get_len(inst_v))
+						                  : "";
+						          {
+							          std::lock_guard<std::mutex> lk(mu_);
+							          last_instructions_.push_back(inst);
+						          }
+
+						          std::vector<std::string> opts;
+						          auto *opts_v = yyjson_obj_get(q, "options");
+						          if (!opts_v) {
+							          opts_v = yyjson_obj_get(q, "criteria");
+						          }
+						          if (opts_v && yyjson_is_arr(opts_v)) {
+							          size_t oidx = 0, omax = 0;
+							          yyjson_val *ov = nullptr;
+							          yyjson_arr_foreach(opts_v, oidx, omax, ov) {
+								          if (yyjson_is_str(ov)) {
+									          opts.emplace_back(yyjson_get_str(ov), yyjson_get_len(ov));
+								          }
+							          }
+						          } else if (opts_v && yyjson_is_obj(opts_v)) {
+							          size_t oidx = 0, omax = 0;
+							          yyjson_val *ok = nullptr, *ov = nullptr;
+							          yyjson_obj_foreach(opts_v, oidx, omax, ok, ov) {
+								          if (ok && yyjson_is_str(ok)) {
+									          opts.emplace_back(yyjson_get_str(ok), yyjson_get_len(ok));
+								          }
+							          }
+						          }
+
+						          auto result = handler_(state, inst, opts);
+						          auto *ans = yyjson_mut_obj(out_doc);
+						          if (result.first) {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
+							          yyjson_mut_obj_add_str(out_doc, ans, "reason", "policy");
+						          } else {
+							          auto dist = result.second;
+							          std::string top_opt = dist.empty() ? "" : dist[0].first;
+							          double top_p = -1.0;
+							          for (const auto &kv : dist) {
+								          if (kv.second > top_p) {
+									          top_p = kv.second;
+									          top_opt = kv.first;
+								          }
+							          }
+							          if (shuffle_keys_ && dist.size() >= 2) {
+								          std::reverse(dist.begin(), dist.end());
+							          }
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "choice");
+							          yyjson_mut_obj_add_strcpy(out_doc, ans, "choice", top_opt.c_str());
+							          auto *probs = yyjson_mut_obj(out_doc);
+							          for (const auto &kv : dist) {
+								          yyjson_mut_obj_add(
+								              probs, yyjson_mut_strcpy(out_doc, kv.first.c_str()),
+								              yyjson_mut_real(out_doc, kv.second));
+							          }
+							          yyjson_mut_obj_add_val(out_doc, ans, "probabilities", probs);
+						          }
+						          yyjson_mut_obj_add(answers, yyjson_mut_strcpy(out_doc, qid), ans);
+					          }
+				          }
+				          yyjson_doc_free(in_doc);
+			          }
+
+			          auto *usage = yyjson_mut_obj(out_doc);
+			          yyjson_mut_obj_add_int(out_doc, usage, "prompt_tokens", 25);
+			          yyjson_mut_obj_add_int(out_doc, usage, "completion_tokens", 5);
+			          yyjson_mut_obj_add_real(out_doc, usage, "cost", 0.0001);
+			          yyjson_mut_obj_add_val(out_doc, root, "usage", usage);
+
+			          char *raw = yyjson_mut_write(out_doc, 0, nullptr);
+			          res.status = 200;
+			          res.set_content(raw ? raw : "{}", "application/json");
+			          if (raw) {
+				          free(raw);
+			          }
+			          yyjson_mut_doc_free(out_doc);
+		          });
+		svr_.Post("/v1/decisions",
+		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
+			          hits_++;
+			          using namespace duckdb_yyjson;
+			          yyjson_doc *in_doc = yyjson_read(req.body.data(), req.body.size(), 0);
+			          yyjson_mut_doc *out_doc = yyjson_mut_doc_new(nullptr);
+			          auto *root = yyjson_mut_obj(out_doc);
+			          yyjson_mut_doc_set_root(out_doc, root);
+			          yyjson_mut_obj_add_str(out_doc, root, "model", "mock-taxonomy-openai");
+			          auto *answers = yyjson_mut_arr(out_doc);
+			          yyjson_mut_obj_add_val(out_doc, root, "answers", answers);
+
+			          if (in_doc) {
+				          auto *in_root = yyjson_doc_get_root(in_doc);
+				          auto *qs = yyjson_obj_get(in_root, "questions");
+				          if (qs && yyjson_is_arr(qs)) {
+					          size_t idx = 0, max = 0;
+					          yyjson_val *q = nullptr;
+					          yyjson_arr_foreach(qs, idx, max, q) {
+						          auto *name_v = yyjson_obj_get(q, "name");
+						          const char *qid = name_v ? yyjson_get_str(name_v) : "q0";
+						          std::vector<std::string> opts;
+						          auto *opts_v = yyjson_obj_get(q, "choices");
+						          if (!opts_v) {
+							          opts_v = yyjson_obj_get(q, "options");
+						          }
+						          if (opts_v && yyjson_is_arr(opts_v)) {
+							          size_t oidx = 0, omax = 0;
+							          yyjson_val *ov = nullptr;
+							          yyjson_arr_foreach(opts_v, oidx, omax, ov) {
+								          if (yyjson_is_str(ov)) {
+									          opts.emplace_back(yyjson_get_str(ov), yyjson_get_len(ov));
+								          } else if (yyjson_is_obj(ov)) {
+									          auto *val_v = yyjson_obj_get(ov, "value");
+									          if (val_v && yyjson_is_str(val_v)) {
+										          opts.emplace_back(yyjson_get_str(val_v), yyjson_get_len(val_v));
+									          }
+								          }
+							          }
+						          }
+						          auto result = handler_("", "", opts);
+						          auto *ans = yyjson_mut_obj(out_doc);
+						          yyjson_mut_obj_add_strcpy(out_doc, ans, "name", qid);
+						          if (result.first) {
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
+						          } else {
+							          auto dist = result.second;
+							          std::string top_opt = dist.empty() ? "" : dist[0].first;
+							          double top_p = -1.0;
+							          for (const auto &kv : dist) {
+								          if (kv.second > top_p) {
+									          top_p = kv.second;
+									          top_opt = kv.first;
+								          }
+							          }
+							          yyjson_mut_obj_add_str(out_doc, ans, "type", "choice");
+							          yyjson_mut_obj_add_strcpy(out_doc, ans, "choice", top_opt.c_str());
+							          auto *probs = yyjson_mut_arr(out_doc);
+							          for (const auto &kv : dist) {
+								          auto *pobj = yyjson_mut_obj(out_doc);
+								          yyjson_mut_obj_add_strcpy(out_doc, pobj, "value", kv.first.c_str());
+								          yyjson_mut_obj_add_real(out_doc, pobj, "probability", kv.second);
+								          yyjson_mut_arr_add_val(probs, pobj);
+							          }
+							          yyjson_mut_obj_add_val(out_doc, ans, "probabilities", probs);
+						          }
+						          yyjson_mut_arr_add_val(answers, ans);
+					          }
+				          }
+				          yyjson_doc_free(in_doc);
+			          }
+
+			          char *raw = yyjson_mut_write(out_doc, 0, nullptr);
+			          res.status = 200;
+			          res.set_content(raw ? raw : "{}", "application/json");
+			          if (raw) {
+				          free(raw);
+			          }
+			          yyjson_mut_doc_free(out_doc);
+		          });
+		port_ = svr_.bind_to_any_port("127.0.0.1");
+		thread_ = std::thread([this]() { svr_.listen_after_bind(); });
+		svr_.wait_until_ready();
+	}
+
+	~MockTaxonomyServer() {
+		svr_.stop();
+		if (thread_.joinable()) {
+			thread_.join();
+		}
+	}
+
+	int Port() const {
+		return port_;
+	}
+	int Hits() const {
+		return hits_.load();
+	}
+	void ResetHits() {
+		hits_.store(0);
+	}
+	std::vector<std::string> LastStates() const {
+		std::lock_guard<std::mutex> lk(mu_);
+		return last_states_;
+	}
+	std::vector<std::string> LastInstructions() const {
+		std::lock_guard<std::mutex> lk(mu_);
+		return last_instructions_;
+	}
+
+private:
+	Handler handler_;
+	bool shuffle_keys_ = false;
+	duckdb_httplib_openssl::Server svr_;
+	std::thread thread_;
+	std::atomic<int> hits_ {0};
+	int port_ = 0;
+	mutable std::mutex mu_;
+	std::vector<std::string> last_states_;
+	std::vector<std::string> last_instructions_;
+};
+
+void RegisterMockModel(Connection &con, const std::string &name, int port,
+                       const std::string &provider = "liquid") {
+	con.Query("SET anofox_decide_allow_remote = true;");
+	con.Query("CREATE SECRET mock_tax_sec (TYPE anofox_decide, SERVICE '" + provider +
+	          "', API_KEY 'mock_secret_key_123', SCOPE '127.0.0.1');");
+	auto res = con.Query("SELECT decide_register_model('" + name + "', '" + provider +
+	                     "', MAP {'endpoint': 'http://127.0.0.1:" + std::to_string(port) + "'})");
+	REQUIRE(res);
+	REQUIRE(!res->HasError());
+}
+
+} // namespace
+
+TEST_CASE("decide_classify_tree validates taxonomy graph invariants", "[anofox_decide][decide_taxonomy]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+	con.Query("INSERT INTO tickets VALUES ('T1', 'Double charge on my invoice')");
+
+	SECTION("Cycle detection names the cycle node") {
+		con.Query("CREATE TABLE tax_cycle (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax_cycle VALUES ('A', NULL, 'Root'), ('B', 'C', 'Node B'), ('C', 'B', 'Node C')");
+		auto res = con.Query("SELECT * FROM decide_classify_tree('tickets', 'text', 'tax_cycle', model := 'stub')");
+		REQUIRE(res->HasError());
+		REQUIRE_THAT(res->GetError(), Contains("cycle"));
+	}
+
+	SECTION("Orphan parent_id detection") {
+		con.Query("CREATE TABLE tax_orphan (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax_orphan VALUES ('A', NULL, 'Root'), ('B', 'MISSING', 'Orphan')");
+		auto res = con.Query("SELECT * FROM decide_classify_tree('tickets', 'text', 'tax_orphan', model := 'stub')");
+		REQUIRE(res->HasError());
+		REQUIRE_THAT(res->GetError(), Contains("MISSING"));
+	}
+
+	SECTION("Duplicate node_id rejection") {
+		con.Query("CREATE TABLE tax_dup (node_id VARCHAR, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax_dup VALUES ('A', NULL, 'Root 1'), ('A', NULL, 'Root 2')");
+		auto res = con.Query("SELECT * FROM decide_classify_tree('tickets', 'text', 'tax_dup', model := 'stub')");
+		REQUIRE(res->HasError());
+		REQUIRE_THAT(res->GetError(), Contains("duplicate"));
+	}
+
+	SECTION("No root nodes rejection") {
+		con.Query("CREATE TABLE tax_noroot (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax_noroot VALUES ('A', 'B', 'A'), ('B', 'A', 'B')");
+		auto res = con.Query("SELECT * FROM decide_classify_tree('tickets', 'text', 'tax_noroot', model := 'stub')");
+		REQUIRE(res->HasError());
+	}
+}
+
+TEST_CASE("decide_classify_tree single-child deterministic advance uses 0 model calls",
+          "[anofox_decide][decide_taxonomy]") {
+	MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+		std::vector<std::pair<std::string, double>> dist;
+		for (size_t i = 0; i < opts.size(); i++) {
+			dist.emplace_back(opts[i], i == 0 ? 1.0 : 0.0);
+		}
+		return std::make_pair(false, dist);
+	});
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterMockModel(con, "mock_tax", svr.Port());
+
+	con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+	con.Query("INSERT INTO tickets VALUES ('T1', 'Slow query on dashboard')");
+
+	// Linear chain: Root -> Performance -> Slow Query (every level has exactly 1 child!)
+	con.Query("CREATE TABLE tax_chain (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR, description VARCHAR)");
+	con.Query("INSERT INTO tax_chain VALUES "
+	          "('tech', NULL, 'Technical', 'Technical issues'), "
+	          "('perf', 'tech', 'Performance', 'Speed issues'), "
+	          "('slow', 'perf', 'Slow Query', 'Queries take too long')");
+
+	auto res = con.Query(
+	    "SELECT row_id, leaf_id, leaf_label, path, confidence, abstained, runner_up_path "
+	    "FROM decide_classify_tree('tickets', 'text', 'tax_chain', model := 'mock_tax')");
+	REQUIRE(!res->HasError());
+	REQUIRE(res->RowCount() == 1);
+	REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "T1");
+	REQUIRE(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "slow");
+	REQUIRE(duckdb_compat::ResultValue(*res, 2, 0).ToString() == "Slow Query");
+	REQUIRE(duckdb_compat::ResultValue(*res, 3, 0).ToString() == "Technical > Performance > Slow Query");
+	REQUIRE(duckdb_compat::ResultValue(*res, 4, 0).GetValue<double>() == Approx(1.0).epsilon(1e-6));
+	REQUIRE(duckdb_compat::ResultValue(*res, 5, 0).GetValue<bool>() == false);
+	REQUIRE(duckdb_compat::ResultValue(*res, 6, 0).IsNull());
+	REQUIRE(svr.Hits() == 0);
+}
+
+TEST_CASE("decide_classify_tree beam search computes exact conditional product, runner-up, and shuffled keys",
+          "[anofox_decide][decide_taxonomy]") {
+	// Shuffled JSON keys in response! Tests exact label-keyed distribution lookup.
+	MockTaxonomyServer svr(
+	    [](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+		    std::vector<std::pair<std::string, double>> dist;
+		    for (const auto &opt : opts) {
+			    if (opt.rfind("Billing", 0) == 0) {
+				    dist.emplace_back(opt, 0.80);
+			    } else if (opt.rfind("Technical", 0) == 0) {
+				    dist.emplace_back(opt, 0.20);
+			    } else if (opt.rfind("Refunds", 0) == 0) {
+				    dist.emplace_back(opt, 0.75);
+			    } else if (opt.rfind("Invoices", 0) == 0) {
+				    dist.emplace_back(opt, 0.25);
+			    } else if (opt.rfind("Crash", 0) == 0) {
+				    dist.emplace_back(opt, 0.90);
+			    } else if (opt.rfind("Auth", 0) == 0) {
+				    dist.emplace_back(opt, 0.10);
+			    } else if (opt.rfind("Duplicate Charge", 0) == 0) {
+				    dist.emplace_back(opt, 0.90);
+			    } else if (opt.rfind("Product Refund", 0) == 0) {
+				    dist.emplace_back(opt, 0.10);
+			    } else {
+				    dist.emplace_back(opt, 1.0 / static_cast<double>(opts.size()));
+			    }
+		    }
+		    return std::make_pair(false, dist);
+	    },
+	    /*shuffle_keys=*/true);
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterMockModel(con, "mock_tax", svr.Port());
+
+	con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+	con.Query("INSERT INTO tickets VALUES ('T1', 'Charged twice on March invoice')");
+
+	con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR REFERENCES tax(node_id), "
+	          "label VARCHAR, description VARCHAR)");
+	con.Query("COMMENT ON TABLE tax IS 'SaaS customer support routing taxonomy'");
+	con.Query("INSERT INTO tax VALUES "
+	          "('billing', NULL, 'Billing', 'Payments and refunds'), "
+	          "('tech', NULL, 'Technical', 'Bugs and crashes')");
+	con.Query("INSERT INTO tax VALUES "
+	          "('refunds', 'billing', 'Refunds', 'Money back'), "
+	          "('invoices', 'billing', 'Invoices', 'VAT and receipts'), "
+	          "('crash', 'tech', 'Crash', 'App crash'), "
+	          "('auth', 'tech', 'Auth', 'Login issues')");
+	con.Query("INSERT INTO tax VALUES "
+	          "('dup', 'refunds', 'Duplicate Charge', 'Billed twice'), "
+	          "('prod_ref', 'refunds', 'Product Refund', 'Dissatisfied')");
+
+	// Notice: no id_col, parent_col, row_id_col passed -> catalog PK & self-FK auto-discovered!
+	auto res = con.Query(
+	    "SELECT row_id, leaf_id, leaf_label, path, path_ids, confidence, level_probs, abstained, "
+	    "runner_up_path, runner_up_confidence "
+	    "FROM decide_classify_tree('tickets', 'text', 'tax', beam_width := 2, min_confidence := 0.30, model := 'mock_tax')");
+	INFO(res->GetError());
+	REQUIRE(!res->HasError());
+	REQUIRE(res->RowCount() == 1);
+	REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "T1");
+	REQUIRE(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "dup");
+	REQUIRE(duckdb_compat::ResultValue(*res, 2, 0).ToString() == "Duplicate Charge");
+	REQUIRE(duckdb_compat::ResultValue(*res, 3, 0).ToString() == "Billing > Refunds > Duplicate Charge");
+	// Exact conditional product: 0.80 * 0.75 * 0.90 = 0.54
+	REQUIRE(duckdb_compat::ResultValue(*res, 5, 0).GetValue<double>() == Approx(0.54).epsilon(1e-6));
+	REQUIRE(duckdb_compat::ResultValue(*res, 7, 0).GetValue<bool>() == false);
+	// Runner-up: Billing > Invoices = 0.80 * 0.25 = 0.20 (or Technical > Crash = 0.20 * 0.90 = 0.18)
+	REQUIRE(duckdb_compat::ResultValue(*res, 8, 0).ToString() == "Billing > Invoices");
+	REQUIRE(duckdb_compat::ResultValue(*res, 9, 0).GetValue<double>() == Approx(0.20).epsilon(1e-6));
+
+	// Verify COMMENT ON TABLE framing is in instruction, NOT in row state!
+	REQUIRE(!svr.LastInstructions().empty());
+	REQUIRE_THAT(svr.LastInstructions()[0], Contains("SaaS customer support routing taxonomy"));
+	for (const auto &st : svr.LastStates()) {
+		REQUIRE(st == "Charged twice on March invoice");
+	}
+}
+
+TEST_CASE("decide_classify_tree early abstention and refusal handling", "[anofox_decide][decide_taxonomy]") {
+	SECTION("Early abstention stops at parent when child drops below min_confidence") {
+		MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+			std::vector<std::pair<std::string, double>> dist;
+			for (const auto &opt : opts) {
+				if (opt.rfind("Billing", 0) == 0) {
+					dist.emplace_back(opt, 0.90);
+				} else if (opt.rfind("Technical", 0) == 0) {
+					dist.emplace_back(opt, 0.10);
+				} else if (opt.rfind("Refunds", 0) == 0) {
+					dist.emplace_back(opt, 0.50); // 0.90 * 0.50 = 0.45 < min_confidence (0.60)
+				} else if (opt.rfind("Invoices", 0) == 0) {
+					dist.emplace_back(opt, 0.50);
+				} else {
+					dist.emplace_back(opt, 1.0 / static_cast<double>(opts.size()));
+				}
+			}
+			return std::make_pair(false, dist);
+		});
+
+		DuckDB db(nullptr);
+		Connection con(db);
+		RegisterMockModel(con, "mock_tax", svr.Port(), "liquid");
+		con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+		con.Query("INSERT INTO tickets VALUES ('T1', 'Something about billing')");
+		con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax VALUES "
+		          "('billing', NULL, 'Billing'), ('tech', NULL, 'Technical'), "
+		          "('refunds', 'billing', 'Refunds'), ('invoices', 'billing', 'Invoices')");
+
+		auto res = con.Query(
+		    "SELECT leaf_id, path, confidence, abstained FROM decide_classify_tree("
+		    "'tickets', 'text', 'tax', beam_width := 1, min_confidence := 0.60, model := 'mock_tax')");
+		INFO(res->GetError());
+		REQUIRE(!res->HasError());
+		REQUIRE(res->RowCount() == 1);
+		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "billing");
+		REQUIRE(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "Billing");
+		REQUIRE(duckdb_compat::ResultValue(*res, 2, 0).GetValue<double>() == Approx(0.90).epsilon(1e-6));
+		REQUIRE(duckdb_compat::ResultValue(*res, 3, 0).GetValue<bool>() == true);
+	}
+
+	SECTION("Refusal at level 2 preserves parent beam with abstained = true") {
+		MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+			if (opts.size() == 2 && opts[0].rfind("Billing", 0) == 0) {
+				return std::make_pair(false, std::vector<std::pair<std::string, double>> {{opts[0], 0.85}, {opts[1], 0.15}});
+			}
+			return std::make_pair(true, std::vector<std::pair<std::string, double>> {});
+		});
+
+		DuckDB db(nullptr);
+		Connection con(db);
+		RegisterMockModel(con, "mock_tax", svr.Port(), "openai");
+		con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+		con.Query("INSERT INTO tickets VALUES ('T1', 'Refused at L2')");
+		con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax VALUES "
+		          "('billing', NULL, 'Billing'), ('tech', NULL, 'Technical'), "
+		          "('refunds', 'billing', 'Refunds'), ('invoices', 'billing', 'Invoices')");
+
+		auto res = con.Query(
+		    "SELECT leaf_id, confidence, abstained FROM decide_classify_tree("
+		    "'tickets', 'text', 'tax', beam_width := 1, min_confidence := 0.50, model := 'mock_tax')");
+		INFO(res->GetError());
+		REQUIRE(!res->HasError());
+		REQUIRE(res->RowCount() == 1);
+		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "billing");
+		REQUIRE(duckdb_compat::ResultValue(*res, 1, 0).GetValue<double>() == Approx(0.85).epsilon(1e-6));
+		REQUIRE(duckdb_compat::ResultValue(*res, 2, 0).GetValue<bool>() == true);
+	}
+}
+
+TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection, EXPLAIN/EXPLAIN ANALYZE",
+          "[anofox_decide][decide_taxonomy]") {
+	MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+		std::vector<std::pair<std::string, double>> dist;
+		for (size_t i = 0; i < opts.size(); i++) {
+			dist.emplace_back(opts[i], i == 0 ? 0.8 : 0.2);
+		}
+		return std::make_pair(false, dist);
+	});
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterMockModel(con, "mock_tax", svr.Port());
+
+	con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+	con.Query("INSERT INTO tickets VALUES ('T1', 'a'), ('T2', 'b'), ('T3', 'c')");
+	con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+	con.Query("INSERT INTO tax VALUES ('billing', NULL, 'Billing'), ('tech', NULL, 'Technical')");
+
+	SECTION("max_rows guardrail rejects oversized source") {
+		auto res = con.Query(
+		    "SELECT * FROM decide_classify_tree('tickets', 'text', 'tax', max_rows := 2, model := 'mock_tax')");
+		REQUIRE(res->HasError());
+		REQUIRE_THAT(res->GetError(), Contains("max_rows"));
+		REQUIRE_THAT(res->GetError(), Contains("Fix:"));
+	}
+
+	SECTION("TEMP table rejected with actionable Fix message") {
+		con.Query("CREATE TEMP TABLE tmp_tickets (id VARCHAR, text VARCHAR)");
+		con.Query("INSERT INTO tmp_tickets VALUES ('1', 'hello')");
+		auto res = con.Query("SELECT * FROM decide_classify_tree('tmp_tickets', 'text', 'tax', model := 'stub')");
+		REQUIRE(res->HasError());
+		REQUIRE_THAT(res->GetError(), Contains("TEMP"));
+		REQUIRE_THAT(res->GetError(), Contains("Fix:"));
+	}
+
+	SECTION("SQL injection in source or taxonomy_table rejected") {
+		auto r1 = con.Query(
+		    "SELECT * FROM decide_classify_tree('tickets; DROP TABLE tickets', 'text', 'tax', model := 'stub')");
+		REQUIRE(r1->HasError());
+		auto r2 = con.Query(
+		    "SELECT * FROM decide_classify_tree('tickets', 'text', 'tax; DROP TABLE tax', model := 'stub')");
+		REQUIRE(r2->HasError());
+	}
+
+	SECTION("EXPLAIN makes 0 model calls and EXPLAIN ANALYZE + decide_stats work") {
+		svr.ResetHits();
+		auto exp = con.Query(
+		    "EXPLAIN SELECT * FROM decide_classify_tree('tickets', 'text', 'tax', model := 'mock_tax')");
+		REQUIRE(!exp->HasError());
+		REQUIRE(svr.Hits() == 0);
+		const std::string plan = duckdb_compat::ResultValue(*exp, 1, 0).ToString();
+		REQUIRE_THAT(plan, Contains("Model"));
+		REQUIRE_THAT(plan, Contains("Plan Calls"));
+		REQUIRE_THAT(plan, Contains("0 (deferred to scan)"));
+
+		auto ea = con.Query(
+		    "EXPLAIN ANALYZE SELECT * FROM decide_classify_tree('tickets', 'text', 'tax', model := 'mock_tax')");
+		REQUIRE(!ea->HasError());
+		REQUIRE(svr.Hits() >= 1);
+		if (HasDecideGetMetricsSupport()) {
+			const std::string ea_str = duckdb_compat::ResultValue(*ea, 1, 0).ToString();
+			REQUIRE_THAT(ea_str, Contains("Model Calls"));
+		}
+
+		auto stats = con.Query("SELECT scope, batches, questions FROM decide_stats() WHERE scope = 'last_query'");
+		INFO(stats->GetError());
+		REQUIRE(!stats->HasError());
+		REQUIRE(stats->RowCount() >= 1);
+		REQUIRE(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() >= 1);
+	}
+}

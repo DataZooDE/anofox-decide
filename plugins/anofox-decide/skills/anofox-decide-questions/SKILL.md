@@ -95,6 +95,11 @@ decide_table(state, questions_json VARCHAR[, model := ...][, local_only := ...])
 decide_answers(state, questions_json[, model := ...][, local_only := ...])                       -> LIST(STRUCT(<the decide_table columns>))
 decide_many(state, questions_json[, model := ...][, local_only := ...])                          -> VARCHAR (JSON {"model", "results": [...]})
 decide_row_state(col1, ...)                                                                      -> VARCHAR (compact JSON {"col": val, ...})
+decide_classify_tree(source, text_col, taxonomy_table[, id_col := ...][, parent_col := ...]
+                     [, label_col := ...][, desc_col := ...][, row_id_col := ...]
+                     [, beam_width := 2][, min_confidence := 0.50][, max_depth := 8]
+                     [, max_rows := 10000][, model := ...][, local_only := ...])                 -> TABLE(row_id, text, leaf_id, leaf_label, path, path_ids,
+                                                                                                         confidence, level_probs, abstained, runner_up_path, runner_up_confidence)
 decide_stats()                                                                                   -> TABLE(scope, model, provider, device, batches, questions, ...)
 ```
 
