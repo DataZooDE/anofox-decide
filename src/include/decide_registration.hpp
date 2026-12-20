@@ -34,6 +34,7 @@ void RegisterDecideStats(ExtensionLoader &loader);            // decide_stats.cp
 void RegisterDecideRowState(ExtensionLoader &loader);         // decide_row_state.cpp (decide_row_state)
 void RegisterDecideCheck(ExtensionLoader &loader);            // decide_check.cpp (decide_check, decide_check_summary)
 void RegisterDecideMap(ExtensionLoader &loader);              // decide_map.cpp (decide_map, decide_map_columns)
+void RegisterDecideJoin(ExtensionLoader &loader);             // decide_join.cpp (decide_join)
 
 } // namespace anofox
 } // namespace duckdb

@@ -60,6 +60,7 @@ constexpr const char *SENTINEL_OPT_WHERE = "__anofox_opt_where";
 constexpr const char *SENTINEL_OPT_AND = "__anofox_opt_and";
 constexpr const char *SENTINEL_OPT_LIMIT = "__anofox_opt_limit";
 constexpr const char *SENTINEL_INLINE_DECIDE = "__anofox_inline_decide";
+constexpr const char *SENTINEL_SEMANTIC_JOIN = "__anofox_semantic_join";
 
 // Shape-based SFINAE helpers for 1.5.6 vs 2.0 AST accessors
 template <class ID>
@@ -836,11 +837,114 @@ static bool ContainsInlineDecideInNode(const QueryNode *node) {
 	return false;
 }
 
+static string ExtractSemanticJoinSource(const TableRef &tr) {
+	if (tr.type == TableReferenceType::BASE_TABLE) {
+		const auto &btr = tr.Cast<BaseTableRef>();
+		return QualifiedNameToString(btr.GetQualifiedName());
+	}
+	if (tr.type == TableReferenceType::SUBQUERY) {
+		const auto &sr = tr.Cast<SubqueryRef>();
+		if (sr.subquery) {
+			return sr.subquery->ToString();
+		}
+	}
+	return "SELECT * FROM " + tr.ToString();
+}
+
+static const ParsedExpression &PegDerefExpr(const ParsedExpression &e) {
+	return e;
+}
+static const ParsedExpression &PegDerefExpr(const unique_ptr<ParsedExpression> &e) {
+	return *e;
+}
+
+static void RewriteSemanticJoinsInNode(QueryNode *node);
+
+static void RewriteSemanticJoinsInTableRef(unique_ptr<TableRef> &ref) {
+	if (!ref) {
+		return;
+	}
+	if (ref->type == TableReferenceType::JOIN) {
+		auto &jr = ref->Cast<JoinRef>();
+		RewriteSemanticJoinsInTableRef(jr.left);
+		RewriteSemanticJoinsInTableRef(jr.right);
+		if (jr.condition && jr.condition->GetExpressionType() == ExpressionType::FUNCTION) {
+			auto &fn = jr.condition->Cast<FunctionExpression>();
+			if (GetFnName(fn) == SENTINEL_SEMANTIC_JOIN && jr.left && jr.right) {
+				const string left_src = ExtractSemanticJoinSource(*jr.left);
+				const string right_src = ExtractSemanticJoinSource(*jr.right);
+
+				vector<FunctionArgument> tf_args;
+				tf_args.emplace_back(ConstantExpression::String(left_src));
+				tf_args.emplace_back(ConstantExpression::String(right_src));
+
+				idx_t i = 0;
+				for (const auto &ch_raw : GetFnChildren(fn)) {
+					const auto &ch = PegDerefExpr(ch_raw);
+					auto cp = ch.Copy();
+					const string alias = duckdb_compat::Str(cp->GetAlias());
+					if (i > 0 && !alias.empty()) {
+						tf_args.emplace_back(Identifier(alias), std::move(cp));
+					} else {
+						tf_args.emplace_back(std::move(cp));
+					}
+					i++;
+				}
+
+				auto tf_ref = make_uniq<TableFunctionRef>();
+				tf_ref->function =
+				    make_uniq<FunctionExpression>(Identifier("anofox_decide_join"), std::move(tf_args));
+				ref = std::move(tf_ref);
+				return;
+			}
+		}
+	} else if (ref->type == TableReferenceType::SUBQUERY) {
+		auto &sr = ref->Cast<SubqueryRef>();
+		if (sr.subquery && sr.subquery->node) {
+			RewriteSemanticJoinsInNode(sr.subquery->node.get());
+		}
+	} else if (ref->type == TableReferenceType::PIVOT) {
+		auto &pr = ref->Cast<PivotRef>();
+		RewriteSemanticJoinsInTableRef(pr.source);
+	}
+}
+
+static void RewriteSemanticJoinsInNode(QueryNode *node) {
+	if (!node) {
+		return;
+	}
+	for (auto &kv : node->cte_map.map) {
+		if (kv.second) {
+			if (auto *cte_node = const_cast<QueryNode *>(GetCteNodeImpl(*kv.second, 0))) {
+				RewriteSemanticJoinsInNode(cte_node);
+			}
+		}
+	}
+	if (node->type == QueryNodeType::SELECT_NODE) {
+		auto &sn = node->Cast<SelectNode>();
+		RewriteSemanticJoinsInTableRef(sn.from_table);
+	} else if (node->type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &setop = node->Cast<SetOperationNode>();
+		for (auto &ch : setop.children) {
+			RewriteSemanticJoinsInNode(ch.get());
+		}
+	}
+}
+
+static void RewriteSemanticJoinsInStatement(SelectStatement &stmt) {
+	if (stmt.node) {
+		RewriteSemanticJoinsInNode(stmt.node.get());
+	}
+}
+
 static arena_ptr<TransformResultValue> TransformDecideCompileSelectAtomExpr(PEGTransformer &transformer,
                                                                              ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	auto &inner_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(2));
 	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(inner_pr);
+	if (inner_stmt) {
+		RewriteSemanticJoinsInStatement(*inner_stmt);
+	}
 
 	vector<FunctionArgument> fn_args;
 	fn_args.emplace_back(ConstantExpression::String(inner_stmt->ToString()));
@@ -1072,6 +1176,9 @@ static arena_ptr<TransformResultValue> TransformDecideTopSelectStatementExpr(PEG
                                                                              ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
 	auto stmt = transformer.Transform<unique_ptr<SelectStatement>>(list_pr, 0);
+	if (stmt) {
+		RewriteSemanticJoinsInStatement(*stmt);
+	}
 	if (stmt && stmt->node && ContainsInlineDecideInNode(stmt->node.get())) {
 		vector<FunctionArgument> fn_args;
 		fn_args.emplace_back(ConstantExpression::String(stmt->ToString()));
@@ -1229,6 +1336,43 @@ static arena_ptr<TransformProcess> TransformDecideTableSlotRefProcess(PEGTransfo
                                                                       ParseResult &parse_result) {
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
 	                                                         TransformDecideTableSlotRefExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideSemanticJoinExpr(PEGTransformer &transformer,
+                                                                       ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto right_ref = transformer.Transform<unique_ptr<TableRef>>(list_pr, 1);
+	const string criterion = transformer.Transform<string>(list_pr, 3);
+
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(criterion));
+
+	auto &with_opt = list_pr.Child<OptionalParseResult>(4);
+	if (with_opt.HasResult()) {
+		auto &with_list = with_opt.GetResult().Cast<ListParseResult>();
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(with_list.GetChild(1));
+		auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		for (auto &opt_pr : opt_prs) {
+			auto fa = transformer.Transform<FunctionArgument>(opt_pr.get());
+			auto expr = std::move(fa.GetExpressionMutable());
+			if (fa.HasName()) {
+				expr->SetAlias(fa.GetName());
+			}
+			args.push_back(std::move(expr));
+		}
+	}
+
+	auto result = make_uniq<JoinRef>();
+	result->type = JoinType::INNER;
+	result->right = std::move(right_ref);
+	result->condition = make_uniq<FunctionExpression>(Identifier(SENTINEL_SEMANTIC_JOIN), std::move(args));
+	return transformer.MakeResult<unique_ptr<TableRef>>(unique_ptr<TableRef>(std::move(result)));
+}
+
+static arena_ptr<TransformProcess> TransformDecideSemanticJoinProcess(PEGTransformer &transformer,
+                                                                      ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideSemanticJoinExpr);
 }
 
 static arena_ptr<TransformResultValue> TransformDecideOptionalJoinExpr(PEGTransformer &transformer,
@@ -1542,6 +1686,13 @@ public:
 					continue;
 				}
 			}
+			if (i + 1 < tokens.size() && StringUtil::CIEquals(tokens[i].text, "DECIDE") &&
+			    StringUtil::CIEquals(tokens[i + 1].text, "JOIN") &&
+			    (merged.empty() || !StringUtil::CIEquals(merged.back().text, "AS"))) {
+				merged.emplace_back("?DECIDE_JOIN", tokens[i].offset, TokenType::OPERATOR);
+				i++;
+				continue;
+			}
 			merged.push_back(std::move(tokens[i]));
 		}
 		tokens = std::move(merged);
@@ -1623,7 +1774,10 @@ public:
 		          TransformDecideTableSlotRefProcess);
 		g.PrependChoice("InnerTableRef", "DecideTableSlotRef");
 
-		// 3. Optional JOINs
+		// 3. Optional JOINs & Semantic DECIDE JOIN
+		g.AddRule("DecideSemanticJoin <- '?DECIDE_JOIN' InnerTableRef 'ON' StringLiteral DecideWithOptions?",
+		          TransformDecideSemanticJoinProcess);
+		g.PrependChoice("JoinClause", "DecideSemanticJoin");
 		g.AddRule("DecideOptionalJoin <- Asof? JoinType? 'JOIN' '?' TableRef JoinQualifier",
 		          TransformDecideOptionalJoinProcess);
 		g.PrependChoice("JoinClause", "DecideOptionalJoin");

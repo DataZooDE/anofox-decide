@@ -54,6 +54,7 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_check_summary(source[, rules][, ...])` | table | aggregate `decide_check` results per rule (`total_rows`, `pass_count`, `review_count`, `fail_count`, `pass_rate`, `worst_row_id`); tagged `anofox.family = 'decide'` |
 | `decide_map_columns(source, target[, ...])` | table | audit & generate verified 1-to-1 Hungarian schema mapping (`source_col`, `target_col`, `confidence`, `status`, `cast_sql`, `projected_sql`) |
 | `decide_map(source, target[, ...])` | table | execute verified 1-to-1 `TRY_CAST` schema mapping projection via `bind_replace` (`INSERT INTO target SELECT * FROM decide_map(...)`) |
+| `decide_join(left_source, right_source, criterion[, ...])` | table | two-stage semantic join & entity resolution: Stage 1 blocks & shortlists `top_k` lexical candidates; Stage 2 reranks pairs in batched calls with `match`/`review`/`no_match` bands and optional 1:1 Hungarian assignment |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -322,6 +323,30 @@ SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', min_c
 - **Named parameters**: `sample_rows` (default `10`, bounded `1..100`), `min_confidence` (default `0.70`), `allow_partial` (default `false`; when `true`, skips `needs_review` / optional unfilled target columns), `model`, `local_only`.
 - **Statuses & guardrails**: `mapped` (`p >= min_confidence`), `needs_review` (`0.40 <= p < min_confidence`), `unmapped` (`NONE` or `p < 0.40`), and `missing_required` (`NOT NULL` target column without `DEFAULT` that received no `mapped` source column). `decide_map` raises an actionable `Fix:` error on `missing_required`, `needs_review` (unless `allow_partial := true`), or zero mapped columns.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (...)]`. `EXPLAIN DECIDE MAP SQL ...` performs 0 model calls.
+
+### Semantic Joins & Entity Resolution (`DECIDE JOIN`, `decide_join`)
+
+Join two tables, views, or read-only `SELECT` queries without a shared key using a fast blocking + ASCII-folded 3-gram/token shortlist followed by batched pairwise `DecideEvaluateBatch` reranking:
+
+```sql
+SELECT left_id, right_id, match_p, match_status, lexical_score, candidate_rank
+FROM decide_join(
+    'crm_accounts',
+    'erp_vendors',
+    'Same company or legal entity',
+    block_on := ['country'],
+    top_k := 5,
+    threshold := 0.80,
+    review_threshold := 0.55,
+    one_to_one := true,
+    model := 'stub'
+)
+WHERE match_status IN ('match', 'review');
+```
+
+- **Catalog auto-discovery**: omits `left_id_col` / `right_id_col` to auto-detect `PRIMARY KEY` constraints, and omits `left_cols` / `right_cols` to auto-select descriptive string/`ENUM`/commented columns (excluding surrogate numeric PKs).
+- **Guardrails & 1:1 matching**: `max_pairs` (default `5000`) fails fast before scoring if candidate pairs exceed the budget; `one_to_one := true` runs exact Kuhn-Munkres (Hungarian) maximum-weight bipartite assignment; `include_unmatched := true` preserves unmatched left rows (`match_status = 'no_match'`).
+- **PEG dialect (DuckDB 2.0+)**: `FROM a DECIDE JOIN b ON '<criterion>' [WITH (...)]` lowers to `anofox_decide_join(...)`, and `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves concrete IDs and columns with 0 model calls. `EXPLAIN` performs 0 model calls and reports `Model`, `Left`, `Right`, `Block On`, `Top K`, and `Max Pairs`.
 
 ## Several questions at once
 

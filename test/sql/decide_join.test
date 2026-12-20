@@ -1,0 +1,122 @@
+# name: test/sql/decide_join.test
+# description: Portable offline SQL tests for decide_join and anofox_decide_join
+#              (compatible with DuckDB 1.5.6 and 2.0.1; no unconditional SET current_dialect = 'decide').
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE crm_accounts (
+    account_id VARCHAR PRIMARY KEY,
+    account_name VARCHAR NOT NULL,
+    city VARCHAR,
+    country VARCHAR,
+    industry VARCHAR
+);
+
+statement ok
+CREATE TABLE erp_vendors (
+    vendor_id VARCHAR PRIMARY KEY,
+    vendor_name VARCHAR NOT NULL,
+    city VARCHAR,
+    country VARCHAR,
+    category VARCHAR
+);
+
+statement ok
+INSERT INTO crm_accounts
+SELECT account_id, account_name, city, country, industry
+FROM read_csv('examples/data/crm_accounts.csv')
+LIMIT 5;
+
+statement ok
+INSERT INTO erp_vendors
+SELECT vendor_id, vendor_name, city, country, category
+FROM read_csv('examples/data/erp_vendors.csv')
+LIMIT 6;
+
+# 1. Basic decide_join with block_on, top_k, review_threshold (stub returns 0.5)
+query TTTTII
+SELECT left_id, right_id, match_status, round(match_p, 2) = 0.5, lexical_score > 0, candidate_rank
+FROM decide_join(
+    'crm_accounts',
+    'erp_vendors',
+    'Same company or legal entity',
+    block_on := ['country'],
+    top_k := 1,
+    threshold := 0.80,
+    review_threshold := 0.45,
+    model := 'stub'
+)
+ORDER BY left_id;
+----
+CRM-001	ERP-101	review	true	true	1
+CRM-002	ERP-102	review	true	true	1
+CRM-003	ERP-103	review	true	true	1
+CRM-004	ERP-104	review	true	true	1
+CRM-005	ERP-105	review	true	true	1
+
+# 2. Subquery sources + one_to_one + include_unmatched
+query I
+SELECT count(*)
+FROM decide_join(
+    'SELECT account_id, account_name, country FROM crm_accounts WHERE country = ''DE''',
+    'SELECT vendor_id, vendor_name, country FROM erp_vendors WHERE country = ''DE''',
+    'Same company',
+    left_id_col := 'account_id',
+    right_id_col := 'vendor_id',
+    left_cols := ['account_name'],
+    right_cols := ['vendor_name'],
+    top_k := 2,
+    threshold := 0.80,
+    review_threshold := 0.45,
+    one_to_one := true,
+    include_unmatched := true,
+    model := 'stub'
+);
+----
+2
+
+# 3. Auto-discovered concrete SQL via decide_compile_sql (0 model calls)
+query TI
+SELECT status, bind_ok
+FROM decide_compile_sql($$
+    SELECT left_id, right_id, match_p, match_status
+    FROM anofox_decide_join('crm_accounts', 'erp_vendors', 'Same company', block_on := ['country'])
+    WHERE match_status = 'match'
+$$);
+----
+ok	true
+
+query I
+SELECT sql LIKE '%left_id_col := ''account_id''%' AND sql LIKE '%right_id_col := ''vendor_id''%'
+FROM decide_compile_sql($$
+    SELECT left_id, right_id FROM decide_join('crm_accounts', 'erp_vendors', 'Same company')
+$$);
+----
+true
+
+# 4. EXPLAIN renders Model, Local Only, Left, Right, Block On, Top K, Max Pairs, Plan Calls
+query II
+EXPLAIN SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same company', block_on := ['country'], model := 'stub');
+----
+physical_plan	<REGEX>:(?s).*Model.*stub.*Left.*crm_accounts.*Right.*erp_vendors.*Block On.*country.*Plan Calls.*0.*deferred.*
+
+# 5. Guardrails: invalid threshold / max_pairs / unknown column
+statement error
+SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', threshold := 0.50, review_threshold := 0.60, model := 'stub');
+----
+0 < review_threshold <= threshold < 1
+
+statement error
+SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', max_pairs := 2, model := 'stub');
+----
+max_pairs
+
+statement error
+SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', block_on := ['no_such_col'], model := 'stub');
+----
+not found

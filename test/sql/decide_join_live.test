@@ -1,0 +1,102 @@
+# name: test/sql/decide_join_live.test
+# description: LIVE E2E tests for DECIDE JOIN and DECIDE SQL (... DECIDE JOIN ...)
+#              on BOTH local laya-multilingual and hosted Liquid d1.2.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+SET current_dialect = 'decide';
+
+statement ok
+CREATE TABLE crm_accounts (
+    account_id VARCHAR PRIMARY KEY,
+    account_name VARCHAR NOT NULL,
+    city VARCHAR,
+    country VARCHAR,
+    industry VARCHAR
+);
+
+statement ok
+CREATE TABLE erp_vendors (
+    vendor_id VARCHAR PRIMARY KEY,
+    vendor_name VARCHAR NOT NULL,
+    city VARCHAR,
+    country VARCHAR,
+    category VARCHAR
+);
+
+statement ok
+INSERT INTO crm_accounts
+SELECT account_id, account_name, city, country, industry
+FROM read_csv('examples/data/crm_accounts.csv');
+
+statement ok
+INSERT INTO erp_vendors
+SELECT vendor_id, vendor_name, city, country, category
+FROM read_csv('examples/data/erp_vendors.csv');
+
+# 1. Local laya-multilingual: inline DECIDE JOIN with block_on and one_to_one
+statement ok
+SET anofox_decide_model = 'laya-multilingual';
+
+query TT
+SELECT left_id, right_id
+FROM crm_accounts DECIDE JOIN erp_vendors
+  ON 'Same company or legal entity'
+  WITH (block_on = ['country'], top_k = 3, threshold = 0.70, review_threshold = 0.50, one_to_one = true, local_only = true)
+WHERE match_status = 'match'
+  AND left_id IN ('CRM-001', 'CRM-002', 'CRM-004')
+ORDER BY left_id;
+----
+CRM-001	ERP-101
+CRM-002	ERP-102
+CRM-004	ERP-104
+
+# 2. DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...') resolves concrete IDs & columns
+query TI
+SELECT status, bind_ok
+FROM (
+    DECIDE SQL (
+        SELECT left_id, right_id, match_p, match_status
+        FROM crm_accounts DECIDE JOIN erp_vendors
+          ON 'Same company or legal entity'
+          WITH (block_on = ['country'], top_k = 5, threshold = 0.80)
+        WHERE match_status = 'match'
+    )
+);
+----
+ok	true
+
+# 3. Hosted Liquid d1.2: DECIDE JOIN
+statement ok
+SET anofox_decide_model = 'd1.2';
+
+query I
+SELECT count(*) >= 5
+FROM crm_accounts DECIDE JOIN erp_vendors
+  ON 'Same company or legal entity'
+  WITH (block_on = ['country'], top_k = 3, threshold = 0.75, one_to_one = true)
+WHERE match_status = 'match';
+----
+true
+
+# 4. Telemetry check
+query I
+SELECT count(*) >= 1 FROM decide_stats() WHERE model IN ('laya-multilingual', 'd1.2');
+----
+true

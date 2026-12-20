@@ -1,0 +1,11 @@
+account_id,account_name,city,country,industry
+CRM-001,Acme Corp.,New York,US,Manufacturing
+CRM-002,Müller Logistik AG,Hamburg,DE,Logistics
+CRM-003,Shiftboard Inc,Austin,US,Software
+CRM-004,Ledgerly SAS,Paris,FR,FinTech
+CRM-005,PayRoll Pro GmbH,Munich,DE,HR Tech
+CRM-006,Nordwind Cloud GmbH,Berlin,DE,Cloud Infrastructure
+CRM-007,Helios Robotics Inc,San Jose,US,Robotics
+CRM-008,Verve Commerce SAS,Lyon,FR,E-Commerce
+CRM-009,Kestrel Analytics Inc,Chicago,US,Data Analytics
+CRM-010,Orchid BioLabs Inc,Boston,US,Biotech

@@ -638,6 +638,7 @@ TEST_CASE("DECIDE MAP PEG dialect rules", "[decide_peg_dialect][anofox_decide]")
 	Connection con(db);
 	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
 
+<<<<<<< HEAD
 	SECTION("Contextual keyword safety for tables and columns named map / into") {
 		auto s1 = ParseToSql(*con.context, "SELECT \"map\", \"into\" FROM \"map\"");
 		CHECK(s1.find("SELECT") != string::npos);
@@ -670,5 +671,57 @@ TEST_CASE("DECIDE MAP PEG dialect rules", "[decide_peg_dialect][anofox_decide]")
 		CHECK(sql.find("anofox_decide_map(") != string::npos);
 		CHECK(sql.find("RechnungsNr") != string::npos);
 		CHECK(sql.find("'invoices'") != string::npos);
+	}
+}
+
+TEST_CASE("DECIDE JOIN PEG dialect rules", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	SECTION("FROM a DECIDE JOIN b ON '...' WITH (...) lowers to anofox_decide_join") {
+		auto sql = ParseToSql(*con.context,
+		                      "SELECT left_id, right_id, match_p, match_status "
+		                      "FROM crm_accounts DECIDE JOIN erp_vendors "
+		                      "ON 'Same company or legal entity' "
+		                      "WITH (block_on = ['country'], top_k = 5, threshold = 0.80) "
+		                      "WHERE match_status = 'match'");
+		CHECK(sql.find("anofox_decide_join(") != string::npos);
+		CHECK(sql.find("'crm_accounts'") != string::npos);
+		CHECK(sql.find("'erp_vendors'") != string::npos);
+		CHECK(sql.find("'Same company or legal entity'") != string::npos);
+		CHECK(sql.find("block_on :=") != string::npos);
+		CHECK(sql.find("'country'") != string::npos);
+		CHECK(sql.find("top_k := 5") != string::npos);
+		CHECK(sql.find("threshold := 0.80") != string::npos);
+		CHECK(sql.find("match_status = 'match'") != string::npos);
+	}
+
+	SECTION("Aliased FROM a AS la DECIDE JOIN b AS rb ON '...'") {
+		auto sql = ParseToSql(*con.context,
+		                      "SELECT left_id, right_id FROM crm_accounts AS la "
+		                      "DECIDE JOIN erp_vendors AS rb ON 'Same company'");
+		CHECK(sql.find("anofox_decide_join(") != string::npos);
+		CHECK(sql.find("'crm_accounts'") != string::npos);
+		CHECK(sql.find("'erp_vendors'") != string::npos);
+	}
+
+	SECTION("DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...') lowers to anofox_decide_compile_sql") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE SQL (SELECT left_id, right_id FROM crm_accounts "
+		                      "DECIDE JOIN erp_vendors ON 'Same company')");
+		CHECK(sql.find("anofox_decide_compile_sql(") != string::npos);
+		CHECK(sql.find("anofox_decide_join(") != string::npos);
+	}
+
+	SECTION("Contextual safety: AS decide JOIN still parses as normal SQL JOIN") {
+		auto sql = ParseToSql(*con.context, "SELECT * FROM crm_accounts AS decide JOIN erp_vendors AS v ON decide.id = v.id");
+		CHECK(sql.find("JOIN") != string::npos);
+		CHECK(sql.find("anofox_decide_join") == string::npos);
 	}
 }
