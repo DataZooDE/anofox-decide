@@ -140,12 +140,12 @@ unique_ptr<ParsedExpression> InlineTakeFnArgExpr(ARG &arg) {
 }
 
 template <class E>
-auto InlineGetExprAliasImpl(const E &e, int) -> decltype((void)e.GetAlias(), string()) {
+auto InlineGetExprAliasImpl(const E &e, int) -> decltype((void)e.GetAlias().GetIdentifierName(), string()) {
 	return e.GetAlias().empty() ? string() : e.GetAlias().GetIdentifierName();
 }
 template <class E>
-auto InlineGetExprAliasImpl(const E &e, long) -> decltype(e.alias) {
-	return e.alias;
+auto InlineGetExprAliasImpl(const E &e, long) -> decltype((void)e.GetAlias(), string()) {
+	return e.GetAlias();
 }
 string InlineGetExprAlias(const ParsedExpression &e) {
 	return InlineGetExprAliasImpl(e, 0);

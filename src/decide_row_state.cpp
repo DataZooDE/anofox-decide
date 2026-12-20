@@ -243,8 +243,9 @@ void DecideRowStateExecute(DataChunk &args, ExpressionState &state, Vector &resu
 } // namespace
 
 void RegisterDecideRowState(ExtensionLoader &loader) {
-	ScalarFunction func("anofox_decide_row_state", {}, LogicalType::VARCHAR, DECIDE_GUARD(DecideRowStateExecute),
-	                    &ScalarBindAdapter<bind_scalar_function_t>::Call, nullptr, nullptr, LogicalType::ANY);
+	ScalarFunction func("anofox_decide_row_state", {}, LogicalType::VARCHAR, DECIDE_GUARD(DecideRowStateExecute));
+	func.varargs = LogicalType::ANY;
+	SetScalarBind(func, &ScalarBindAdapter<bind_scalar_function_t>::Call, 0);
 	duckdb_compat::SetNullHandling(func, FunctionNullHandling::SPECIAL_HANDLING);
 
 	RegisterScalarFunctionWithAlias(
