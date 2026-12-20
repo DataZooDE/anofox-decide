@@ -155,9 +155,9 @@ inline string InlineGetExprAlias(const unique_ptr<ParsedExpression> &e) {
 }
 
 template <class E>
-auto InlineSetExprAliasImpl(E &e, const string &a, int) -> decltype(e.SetAlias(Identifier(a)), void()) {
+auto InlineSetExprAliasImpl(E &e, const string &a, int) -> decltype(e.SetAlias(MakeCompatIdent(a)), void()) {
 	if (!a.empty()) {
-		e.SetAlias(Identifier(a));
+		e.SetAlias(MakeCompatIdent(a));
 	}
 }
 template <class E>
