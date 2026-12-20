@@ -97,6 +97,16 @@ auto SetScalarBind(SF &func, bind_scalar_function_t fn, long) -> decltype((func.
 	func.bind = fn;
 }
 
+template <class F>
+auto SetScalarVarargsImpl(F &f, LogicalType t, int) -> decltype(f.SetVarargs(std::move(t)), void()) {
+	f.SetVarargs(std::move(t));
+}
+
+template <class F>
+void SetScalarVarargsImpl(F &f, LogicalType t, long) {
+	f.varargs = std::move(t);
+}
+
 string TruncateUtf8Clean(const string &s, size_t max_bytes) {
 	if (s.size() <= max_bytes) {
 		return s;
@@ -244,7 +254,7 @@ void DecideRowStateExecute(DataChunk &args, ExpressionState &state, Vector &resu
 
 void RegisterDecideRowState(ExtensionLoader &loader) {
 	ScalarFunction func("anofox_decide_row_state", {}, LogicalType::VARCHAR, DECIDE_GUARD(DecideRowStateExecute));
-	func.varargs = LogicalType::ANY;
+	SetScalarVarargsImpl(func, LogicalType::ANY, 0);
 	SetScalarBind(func, &ScalarBindAdapter<bind_scalar_function_t>::Call, 0);
 	duckdb_compat::SetNullHandling(func, FunctionNullHandling::SPECIAL_HANDLING);
 
