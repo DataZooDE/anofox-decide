@@ -1,0 +1,74 @@
+# name: test/sql/decide_plot.test
+# description: Portable offline SQL tests for decide_plot and decide_plot_query
+#              (compatible with DuckDB 1.5.6 and 2.0.1; no unconditional SET current_dialect = 'decide').
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE sales_summary (
+    month DATE,
+    channel VARCHAR,
+    revenue DOUBLE,
+    refund_rate DOUBLE
+);
+
+statement ok
+COMMENT ON TABLE sales_summary IS 'Monthly channel sales and refund metrics';
+
+statement ok
+COMMENT ON COLUMN sales_summary.refund_rate IS 'Refund percentage rate';
+
+statement ok
+INSERT INTO sales_summary VALUES
+    (DATE '2025-01-01', 'web', 12000.0, 0.04),
+    (DATE '2025-01-01', 'app', 8500.0, 0.02),
+    (DATE '2025-02-01', 'web', 14200.0, 0.03),
+    (DATE '2025-02-01', 'app', 9900.0, 0.02);
+
+# 1. decide_plot from_source produces valid ::ROLE SQL and bind_ok = true
+query TTTI
+SELECT chart_type, status, encodings['TITLE'], bind_ok
+FROM decide_plot('Monthly revenue by channel', source := 'sales_summary', model := 'stub');
+----
+LINECHART	ok	Monthly revenue by channel	true
+
+# 2. Generated plot_sql contains ::XAXIS, ::CATEGORY, ::LINECHART, and ::TITLE
+query I
+SELECT plot_sql LIKE '%::XAXIS%' AND plot_sql LIKE '%::LINECHART%' AND plot_sql LIKE '%::TITLE%'
+FROM decide_plot('Monthly revenue by channel', source := 'sales_summary', model := 'stub');
+----
+true
+
+# 3. End-to-end Text -> SQL -> Plot using stub + explicit template
+query TTI
+SELECT chart_type, status, bind_ok
+FROM decide_plot(
+    'Monthly revenue by channel',
+    template := 'FROM sales_summary SELECT month, channel, SUM(revenue) AS total_revenue GROUP BY ALL',
+    model := 'stub',
+    verify := false
+);
+----
+LINECHART	ok	true
+
+# 4. EXPLAIN makes 0 model calls and reports Plan Calls: 0
+query TT
+EXPLAIN SELECT * FROM decide_plot('Monthly revenue by channel', source := 'sales_summary', model := 'stub');
+----
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
+
+# 5. decide_plot_query throws actionable Fix: when anofox_visualization is not loaded
+statement error
+SELECT * FROM decide_plot_query('Monthly revenue by channel', source := 'sales_summary', model := 'stub');
+----
+Fix: LOAD anofox_visualization
+
+# 6. SQL-injection and invalid source rejection
+statement error
+SELECT * FROM decide_plot('Test', source := 'sales_summary; DROP TABLE sales_summary', model := 'stub');
+----
+Fix:

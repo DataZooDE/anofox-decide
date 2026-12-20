@@ -56,6 +56,8 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_map(source, target[, ...])` | table | execute verified 1-to-1 `TRY_CAST` schema mapping projection via `bind_replace` (`INSERT INTO target SELECT * FROM decide_map(...)`) |
 | `decide_join(left_source, right_source, criterion[, ...])` | table | two-stage semantic join & entity resolution: Stage 1 blocks & shortlists `top_k` lexical candidates; Stage 2 reranks pairs in batched calls with `match`/`review`/`no_match` bands and optional 1:1 Hungarian assignment |
 | `decide_classify_tree(source, text_col, taxonomy_table[, ...])` | table | classify text down a hierarchical taxonomy via level-synchronous batched beam search with exact conditional path probabilities and early abstention |
+| `decide_plot(prompt[, template][, ...])` | table (1 row) | synthesize and verify an `anofox-visualization` `::ROLE` chart SQL query (`plot_sql`, `data_sql`, `chart_type`, `encodings`, `title`, `status`, `confidence`, `bind_ok`, `decisions`) |
+| `decide_plot_query(prompt[, template][, ...])` | table | synthesize and execute an `anofox-visualization` `::ROLE` chart query via `bind_replace` when `anofox_visualization` role types are loaded |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -366,6 +368,25 @@ FROM decide_classify_tree(
 - **Catalog auto-discovery**: auto-discovers `id_col` from `taxonomy_table`'s `PRIMARY KEY` (falling back to `id` / `node_id`), `parent_col` from a self-referencing `FOREIGN KEY` (falling back to `parent_id`), `label_col` (`label`/`name`/`title`), `desc_col` (`description`/`desc`), `row_id_col` from `source`'s `PRIMARY KEY` (falling back to 1-based row index), and `COMMENT ON TABLE` as domain framing in the `choice` instruction.
 - **Named parameters**: `id_col`, `parent_col`, `label_col`, `desc_col`, `row_id_col`, `beam_width` (default `2`, bounded `1..10`), `min_confidence` (default `0.50`, in `(0.0, 1.0)`), `max_depth` (default `8`, bounded `1..32`), `max_rows` (default `10000`), `model`, `local_only`.
 - **Graph validation & guardrails**: rejects cycles (3-color DFS naming the cycle node), orphan `parent_id`s, duplicate IDs, missing roots, `TEMP` tables, and `source` exceeding `max_rows` with actionable `Fix:` errors. `EXPLAIN` performs 0 model calls.
+
+### Text to Visualization (`DECIDE PLOT`, `decide_plot`, `decide_plot_query`)
+
+Synthesize verified [`anofox-visualization`](https://github.com/DataZooDE/anofox-visualization) `::ROLE` SQL (`::XAXIS`, `::YAXIS`, `::CATEGORY`, `::BARCHART`, `::BARCHART_STACKED`, `::LINECHART`, `::SCATTER`, `::HEATMAP`, `::BOXPLOT`, `::KPI`, `::TABLE`, `::DATALABELS`, `::YFORMAT`, `::TITLE`) from a natural-language prompt — either end-to-end via `decide_sql` or from an existing `source` relation / `SELECT` query:
+
+```sql
+-- Inspect generated ::ROLE SQL (works standalone without anofox_visualization loaded):
+SELECT chart_type, encodings, bind_ok, plot_sql
+FROM decide_plot('Compare refund rate by team and language', source := 'ticket_summary');
+
+-- Execute directly when anofox_visualization is loaded (bind_replace):
+SELECT * FROM decide_plot_query('Compare refund rate by team and language', source := 'ticket_summary');
+```
+
+- **Schema-constrained chart selection**: profiles `data_sql` (`LIMIT 200`) on a read-only connection and restricts the single batched `DecideEvaluateBatch` call to structurally valid chart roles (`LINECHART` only with a temporal column, `HEATMAP` only with `>= 2` categorical columns + numeric measure, `SCATTER` only with `>= 2` numeric measures, `KPI` on 1-row numeric results, `BARCHART`/`BARCHART_STACKED`/`BOXPLOT` on categorical + numeric, `TABLE` always available).
+- **Named parameters**: `source` (table, view, or read-only `SELECT` query), `template`, `tables`, `catalog`, `schema`, `model`, `local_only`, `min_confidence` (default `0.50`), `verify` (default `true`).
+- **Catalog enrichment & verification**: reads `COMMENT ON TABLE` / `COMMENT ON COLUMN` to build escaped `::TITLE` and smart `'percent'::YFORMAT` hints. `bind_ok` verifies AST parsing, uncasted bind, and (when `anofox_visualization` role types exist in DuckDB's `TypeCatalogEntry`) full `::ROLE` bind.
+- **Contract discovery**: `anofox_decide_plot` / `decide_plot` is tagged `anofox.family = 'decide'` in `duckdb_functions().tags` with category `viz`.
+- **PEG dialect (DuckDB 2.0+)**: `DECIDE PLOT [SQL] '<prompt>' [FROM <source>] [WITH (...)] [template]`. `EXPLAIN DECIDE PLOT SQL ...` performs 0 model calls.
 
 ## Several questions at once
 

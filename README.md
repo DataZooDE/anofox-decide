@@ -231,6 +231,9 @@ SELECT left_id, right_id, match_p, match_status FROM decide_join(
 -- Hierarchical taxonomy classification (level-batched beam search + early abstention):
 SELECT row_id, leaf_id, path, round(confidence, 3) AS p, abstained, runner_up_path
 FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', beam_width := 2, local_only := true);
+
+-- Text -> SQL -> Verified anofox-visualization ::ROLE Chart SQL:
+SELECT chart_type, encodings, bind_ok, plot_sql FROM decide_plot('Monthly revenue by channel in 2025');
 ```
 
 Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):

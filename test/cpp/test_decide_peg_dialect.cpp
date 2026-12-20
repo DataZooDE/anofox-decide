@@ -738,3 +738,66 @@ TEST_CASE("DECIDE JOIN PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 		CHECK(s3.find("anofox_decide_join") == string::npos);
 	}
 }
+
+TEST_CASE("DECIDE PLOT PEG dialect rules", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	SECTION("Contextual keyword safety for columns/tables named plot") {
+		auto s1 = ParseToSql(*con.context, "SELECT \"plot\" FROM \"plot\" WHERE plot = 1");
+		CHECK(s1.find("SELECT") != string::npos);
+
+		auto s2 = ParseToSql(*con.context, "SELECT plot FROM decide");
+		CHECK(s2.find("SELECT") != string::npos);
+		CHECK(s2.find("anofox_decide_plot") == string::npos);
+
+		auto s3 = ParseToSql(*con.context, "SELECT decide, plot FROM t");
+		CHECK(s3.find("SELECT") != string::npos);
+		CHECK(s3.find("anofox_decide_plot") == string::npos);
+	}
+
+	SECTION("DECIDE PLOT SQL end-to-end") {
+		auto sql = ParseToSql(*con.context, "DECIDE PLOT SQL 'Monthly revenue by channel in 2025'");
+		CHECK(sql.find("anofox_decide_plot(") != string::npos);
+		CHECK(sql.find("'Monthly revenue by channel in 2025'") != string::npos);
+	}
+
+	SECTION("DECIDE PLOT direct execution") {
+		auto sql = ParseToSql(*con.context, "DECIDE PLOT 'Monthly revenue by channel in 2025'");
+		CHECK(sql.find("anofox_decide_plot_query(") != string::npos);
+		CHECK(sql.find("'Monthly revenue by channel in 2025'") != string::npos);
+	}
+
+	SECTION("DECIDE PLOT SQL FROM table WITH options") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE PLOT SQL 'Compare frustration by language' FROM scored_tickets "
+		                      "WITH (local_only = true, min_confidence = 0.6)");
+		CHECK(sql.find("anofox_decide_plot(") != string::npos);
+		CHECK(sql.find("source") != string::npos);
+		CHECK(sql.find("'scored_tickets'") != string::npos);
+		CHECK(sql.find("local_only := true") != string::npos);
+		CHECK(sql.find("min_confidence := 0.6") != string::npos);
+	}
+
+	SECTION("DECIDE PLOT FROM (SELECT ...) subquery") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE PLOT 'Revenue by region' FROM (SELECT region, sum(rev) AS r FROM orders GROUP BY 1)");
+		CHECK(sql.find("anofox_decide_plot_query(") != string::npos);
+		CHECK(sql.find("source") != string::npos);
+		CHECK(sql.find("orders") != string::npos);
+	}
+
+	SECTION("DECIDE PLOT SQL FROM '<sql>' string source") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE PLOT SQL 'Revenue by region' FROM 'SELECT region, sum(rev) AS r FROM orders GROUP BY 1'");
+		CHECK(sql.find("anofox_decide_plot(") != string::npos);
+		CHECK(sql.find("source") != string::npos);
+		CHECK(sql.find("orders") != string::npos);
+	}
+}

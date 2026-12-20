@@ -1141,6 +1141,101 @@ static arena_ptr<TransformProcess> TransformDecideMapSelectAtomSubqueryProcess(P
 	                                                         TransformDecideMapSelectAtomSubqueryExpr);
 }
 
+static arena_ptr<TransformResultValue> BuildDecidePlotSelectAtom(PEGTransformer &transformer, ListParseResult &list_pr,
+                                                                 const string *source_str, idx_t with_idx,
+                                                                 idx_t tmpl_idx) {
+	const bool is_sql = list_pr.Child<OptionalParseResult>(2).HasResult();
+	const string prompt = transformer.Transform<string>(list_pr, 3);
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String(prompt));
+	if (source_str != nullptr) {
+		fn_args.push_back(MakeNamedStringArg("source", *source_str));
+	}
+
+	auto &with_opt = list_pr.Child<OptionalParseResult>(with_idx);
+	if (with_opt.HasResult()) {
+		auto &with_list = with_opt.GetResult().Cast<ListParseResult>();
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(with_list.GetChild(1));
+		auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		for (auto &opt_pr : opt_prs) {
+			fn_args.push_back(transformer.Transform<FunctionArgument>(opt_pr.get()));
+		}
+	}
+
+	auto &tmpl_opt = list_pr.Child<OptionalParseResult>(tmpl_idx);
+	if (tmpl_opt.HasResult()) {
+		auto tmpl_stmt = transformer.Transform<unique_ptr<SelectStatement>>(tmpl_opt.GetResult());
+		fn_args.push_back(MakeNamedStringArg("template", tmpl_stmt->ToString()));
+	}
+
+	auto tf_ref = make_uniq<TableFunctionRef>();
+	tf_ref->function = make_uniq<FunctionExpression>(
+	    Identifier(is_sql ? "anofox_decide_plot" : "anofox_decide_plot_query"), std::move(fn_args));
+
+	auto select_node = make_uniq<SelectNode>();
+	select_node->select_list.push_back(make_uniq<StarExpression>());
+	select_node->from_table = std::move(tf_ref);
+
+	auto stmt = make_uniq<SelectStatement>();
+	stmt->node = std::move(select_node);
+	return transformer.MakeResult<unique_ptr<SelectStatement>>(std::move(stmt));
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePlotSelectAtomNoFromExpr(PEGTransformer &transformer,
+                                                                               ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	return BuildDecidePlotSelectAtom(transformer, list_pr, nullptr, 4, 5);
+}
+
+static arena_ptr<TransformProcess> TransformDecidePlotSelectAtomNoFromProcess(PEGTransformer &transformer,
+                                                                              ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecidePlotSelectAtomNoFromExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePlotSelectAtomTableExpr(PEGTransformer &transformer,
+                                                                              ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto qname = transformer.Transform<QualifiedName>(list_pr, 5);
+	const string src = QualifiedNameToString(qname);
+	return BuildDecidePlotSelectAtom(transformer, list_pr, &src, 6, 7);
+}
+
+static arena_ptr<TransformProcess> TransformDecidePlotSelectAtomTableProcess(PEGTransformer &transformer,
+                                                                             ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecidePlotSelectAtomTableExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePlotSelectAtomSqlExpr(PEGTransformer &transformer,
+                                                                            ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	const string src = transformer.Transform<string>(list_pr, 5);
+	return BuildDecidePlotSelectAtom(transformer, list_pr, &src, 6, 7);
+}
+
+static arena_ptr<TransformProcess> TransformDecidePlotSelectAtomSqlProcess(PEGTransformer &transformer,
+                                                                           ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecidePlotSelectAtomSqlExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecidePlotSelectAtomSubqueryExpr(PEGTransformer &transformer,
+                                                                                 ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &inner_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(5));
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(inner_pr);
+	const string src = inner_stmt->ToString();
+	return BuildDecidePlotSelectAtom(transformer, list_pr, &src, 6, 7);
+}
+
+static arena_ptr<TransformProcess> TransformDecidePlotSelectAtomSubqueryProcess(PEGTransformer &transformer,
+                                                                                ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecidePlotSelectAtomSubqueryExpr);
+}
+
 static arena_ptr<TransformResultValue> TransformDecideCheckRuleEntryExpr(PEGTransformer &transformer,
                                                                          ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -1811,6 +1906,22 @@ public:
 		g.PrependChoice("SelectAtom", "DecideMapSelectAtomSubquery");
 		g.PrependChoice("SelectAtom", "DecideMapSelectAtomSql");
 		g.PrependChoice("SelectAtom", "DecideMapSelectAtomTable");
+		g.AddRule("DecidePlotSelectAtomNoFrom <- 'DECIDE' 'PLOT' DecideSqlFlag? StringLiteral "
+		          "DecideWithOptions? SelectStatementInternal?",
+		          TransformDecidePlotSelectAtomNoFromProcess);
+		g.AddRule("DecidePlotSelectAtomTable <- 'DECIDE' 'PLOT' DecideSqlFlag? StringLiteral 'FROM' "
+		          "QualifiedName DecideWithOptions? SelectStatementInternal?",
+		          TransformDecidePlotSelectAtomTableProcess);
+		g.AddRule("DecidePlotSelectAtomSql <- 'DECIDE' 'PLOT' DecideSqlFlag? StringLiteral 'FROM' "
+		          "StringLiteral DecideWithOptions? SelectStatementInternal?",
+		          TransformDecidePlotSelectAtomSqlProcess);
+		g.AddRule("DecidePlotSelectAtomSubquery <- 'DECIDE' 'PLOT' DecideSqlFlag? StringLiteral 'FROM' "
+		          "Parens(SelectStatementInternal) DecideWithOptions? SelectStatementInternal?",
+		          TransformDecidePlotSelectAtomSubqueryProcess);
+		g.PrependChoice("SelectAtom", "DecidePlotSelectAtomNoFrom");
+		g.PrependChoice("SelectAtom", "DecidePlotSelectAtomSubquery");
+		g.PrependChoice("SelectAtom", "DecidePlotSelectAtomSql");
+		g.PrependChoice("SelectAtom", "DecidePlotSelectAtomTable");
 		g.AddRule("DecideEmptyOpt <- 'NO_SUCH_DECIDE_KW'?");
 		g.ReplaceRule("SelectStatement <- SelectStatementInternal DecideEmptyOpt",
 		              TransformDecideTopSelectStatementProcess);

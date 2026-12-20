@@ -1,0 +1,141 @@
+# name: test/sql/decide_plot_live.test
+# description: LIVE E2E tests for DECIDE PLOT / DECIDE PLOT SQL on BOTH local laya-multilingual and hosted Liquid d1.2
+#              across bar, line, stacked bar, heatmap, scatter, and KPI prompts.
+# group: [anofox_decide]
+
+require anofox_decide
+
+require-env LIQUID_API_KEY
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+SET anofox_decide_allow_remote = true;
+
+statement ok
+SELECT decide_register_model('d1.2', 'liquid');
+
+statement ok
+SELECT * FROM decide_download('laya-multilingual');
+
+statement ok
+SET current_dialect = 'decide';
+
+statement ok
+CREATE TABLE acme_orders (
+    order_id INTEGER PRIMARY KEY,
+    order_date DATE NOT NULL,
+    channel VARCHAR NOT NULL,
+    region VARCHAR NOT NULL,
+    revenue DOUBLE NOT NULL,
+    margin DOUBLE NOT NULL
+);
+
+statement ok
+COMMENT ON TABLE acme_orders IS 'ACME orders by date, channel, region, revenue, and margin';
+
+statement ok
+INSERT INTO acme_orders VALUES
+    (1, DATE '2025-01-10', 'web', 'DACH', 4200.0, 1260.0),
+    (2, DATE '2025-01-18', 'partner', 'EMEA', 3100.0, 890.0),
+    (3, DATE '2025-02-05', 'web', 'DACH', 5400.0, 1620.0),
+    (4, DATE '2025-02-22', 'direct', 'NA', 6800.0, 2100.0),
+    (5, DATE '2025-03-09', 'web', 'EMEA', 6100.0, 1830.0);
+
+statement ok
+CREATE TABLE ticket_matrix (
+    team VARCHAR,
+    language VARCHAR,
+    ticket_count BIGINT,
+    refund_rate DOUBLE,
+    avg_frustration DOUBLE
+);
+
+statement ok
+COMMENT ON COLUMN ticket_matrix.refund_rate IS 'Percentage of tickets requesting refund';
+
+statement ok
+INSERT INTO ticket_matrix VALUES
+    ('billing', 'en', 12, 0.75, 1.6),
+    ('billing', 'de', 8, 0.62, 1.4),
+    ('defect', 'en', 10, 0.20, 1.2),
+    ('defect', 'fr', 6, 0.17, 1.1);
+
+# 1. Local laya-multilingual: bar / line / stacked bar / heatmap / scatter / KPI
+statement ok
+SET anofox_decide_model = 'laya-multilingual';
+
+query II
+SELECT bind_ok, plot_sql LIKE '%::%' AND plot_sql LIKE '%::TITLE%'
+FROM (
+    DECIDE PLOT SQL 'Monthly revenue by channel in 2025'
+    FROM (SELECT date_trunc('month', order_date) AS month, channel, sum(revenue) AS total_revenue FROM acme_orders GROUP BY ALL)
+    WITH (local_only = true, min_confidence = 0.45)
+);
+----
+true	true
+
+query II
+SELECT bind_ok, chart_type IN ('BARCHART', 'BARCHART_STACKED', 'HEATMAP', 'BOXPLOT')
+FROM (
+    DECIDE PLOT SQL 'Compare refund rate across teams and languages as a stacked bar chart'
+    FROM ticket_matrix
+    WITH (local_only = true, min_confidence = 0.45)
+);
+----
+true	true
+
+query II
+SELECT bind_ok, chart_type IN ('HEATMAP', 'BARCHART', 'BARCHART_STACKED')
+FROM (
+    DECIDE PLOT SQL 'Show a heatmap of ticket_count by team and language'
+    FROM ticket_matrix
+    WITH (local_only = true, min_confidence = 0.45)
+);
+----
+true	true
+
+query II
+SELECT bind_ok, chart_type IN ('SCATTER', 'BARCHART', 'LINECHART')
+FROM (
+    DECIDE PLOT SQL 'Scatter plot of revenue vs margin'
+    FROM (SELECT revenue, margin FROM acme_orders)
+    WITH (local_only = true, min_confidence = 0.45)
+);
+----
+true	true
+
+query TT
+SELECT chart_type, bind_ok::VARCHAR
+FROM (
+    DECIDE PLOT SQL 'Total revenue KPI'
+    FROM (SELECT sum(revenue) AS total_revenue FROM acme_orders)
+    WITH (local_only = true, min_confidence = 0.45)
+);
+----
+KPI	true
+
+# 2. Hosted Liquid d1.2: end-to-end Text -> SQL -> Plot & from_source
+statement ok
+SET anofox_decide_model = 'd1.2';
+
+query II
+SELECT bind_ok, plot_sql LIKE '%::LINECHART%' OR plot_sql LIKE '%::BARCHART%' OR plot_sql LIKE '%::BARCHART_STACKED%'
+FROM (
+    DECIDE PLOT SQL 'Show total revenue by channel'
+    FROM (SELECT channel, sum(revenue) AS total_revenue FROM acme_orders GROUP BY ALL)
+    WITH (min_confidence = 0.45)
+);
+----
+true	true
+
+query II
+SELECT bind_ok, chart_type IN ('KPI', 'TABLE')
+FROM (
+    DECIDE PLOT SQL 'Total revenue KPI'
+    FROM (SELECT sum(revenue) AS total_revenue FROM acme_orders)
+    WITH (min_confidence = 0.45)
+);
+----
+true	true

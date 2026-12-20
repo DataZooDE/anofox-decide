@@ -142,6 +142,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	anofox::RegisterDecideMap(loader);
 	anofox::RegisterDecideJoin(loader);
 	anofox::RegisterDecideTaxonomy(loader);
+	anofox::RegisterDecidePlot(loader);
 	anofox::RegisterDecideContract(loader);
 	anofox::ApplyDecideContractTags(loader, preexisting);
 	anofox::RegisterDecideLocalDiagnostics(loader);
