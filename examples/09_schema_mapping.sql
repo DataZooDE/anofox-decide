@@ -28,11 +28,11 @@ CREATE OR REPLACE TABLE invoices (
     imported_at   TIMESTAMP DEFAULT current_timestamp
 );
 COMMENT ON TABLE invoices IS 'Canonical customer invoices table';
-COMMENT ON COLUMN invoices.invoice_id IS 'Unique invoice number (RechnungsNr)';
-COMMENT ON COLUMN invoices.ship_date IS 'Delivery or shipment date (Lieferdatum)';
-COMMENT ON COLUMN invoices.customer_name IS 'Customer or company name (Kundenname)';
-COMMENT ON COLUMN invoices.total_amount IS 'Gross invoice amount (Brutto_EUR)';
-COMMENT ON COLUMN invoices.currency IS 'ISO 4217 currency code (Waehrung)';
+COMMENT ON COLUMN invoices.invoice_id IS 'Unique invoice number';
+COMMENT ON COLUMN invoices.ship_date IS 'Delivery or shipment date';
+COMMENT ON COLUMN invoices.customer_name IS 'Customer or company name';
+COMMENT ON COLUMN invoices.total_amount IS 'Gross invoice amount';
+COMMENT ON COLUMN invoices.currency IS 'ISO 4217 currency code';
 
 -- ---------------------------------------------------------------------------
 -- 1. Audit the proposed 1-to-1 mapping (German/English supplier export -> invoices)

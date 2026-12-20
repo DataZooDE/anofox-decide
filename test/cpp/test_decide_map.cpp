@@ -165,12 +165,12 @@ TEST_CASE("decide_map_columns and decide_map end-to-end with mock HTTP server", 
 	// and returns calibrated SystemOne choice distribution JSON.
 	MockSystemOneMapServer svr([](const std::string &body) -> std::string {
 		std::vector<std::string> opts = {
-		    "invoice_id (VARCHAR, PRIMARY KEY)",
-		    "ship_date (DATE, NOT NULL)",
-		    "customer_name (VARCHAR, NOT NULL)",
-		    "total_amount (DOUBLE, NOT NULL)",
-		    "currency (ENUM('EUR', 'USD', 'GBP'), NOT NULL)",
-		    "imported_at (TIMESTAMP, DEFAULT current_timestamp)",
+		    "invoice_id",
+		    "ship_date",
+		    "customer_name",
+		    "total_amount",
+		    "currency [EUR, USD, GBP]",
+		    "imported_at",
 		    "NONE (no matching target column)",
 		};
 		std::vector<double> probs = {0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.94};
@@ -236,7 +236,8 @@ TEST_CASE("decide_map_columns and decide_map end-to-end with mock HTTP server", 
 	REQUIRE(svr.Hits() == hits_before);
 	std::string explain_text = CollectExplainText(*explain_res);
 	REQUIRE_THAT(explain_text, Contains("mock-map"));
-	REQUIRE_THAT(explain_text, Contains("Plan Calls: 0"));
+	REQUIRE_THAT(explain_text, Contains("Plan Calls:"));
+	REQUIRE_THAT(explain_text, Contains("0 (deferred to scan)"));
 
 	// 2. EXPLAIN (ANALYZE, FORMAT JSON) executes and populates stats
 	auto analyze_res = tdb.Query(
@@ -276,11 +277,12 @@ TEST_CASE("decide_map_columns and decide_map end-to-end with mock HTTP server", 
 	REQUIRE(unmapped_count == 1);
 	REQUIRE_THAT(projected_sql, Contains("TRY_CAST("));
 
-	// 4. decide_map bind_replace -> INSERT INTO invoices
+	// 4. decide_map bind_replace -> INSERT INTO invoices (including non-NULL DEFAULT imported_at)
 	tdb.Query("INSERT INTO invoices SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices');");
-	auto inv_count = tdb.Query("SELECT count(*), min(invoice_id), max(total_amount) FROM invoices;");
+	auto inv_count = tdb.Query("SELECT count(*), min(invoice_id), max(total_amount), count(*) FILTER (WHERE imported_at IS NULL) FROM invoices;");
 	REQUIRE(duckdb_compat::ResultValue(*inv_count, 0, 0).GetValue<int64_t>() == 5);
 	REQUIRE(duckdb_compat::ResultValue(*inv_count, 1, 0).ToString() == "RE-2026-001");
+	REQUIRE(duckdb_compat::ResultValue(*inv_count, 3, 0).GetValue<int64_t>() == 0);
 }
 
 TEST_CASE("decide_map missing_required, allow_partial, and guardrails", "[anofox_decide][decide_map]") {
@@ -329,4 +331,150 @@ TEST_CASE("decide_map missing_required, allow_partial, and guardrails", "[anofox
 	auto tmp_err = tdb.con.Query("SELECT * FROM decide_map_columns('tmp_src', 'strict_tgt', model := 'stub');");
 	REQUIRE(tmp_err->HasError());
 	REQUIRE_THAT(tmp_err->GetError(), Contains("Fix:"));
+
+	// min_confidence below NEEDS_REVIEW_FLOOR (0.40) rejected
+	auto conf_err = tdb.con.Query("SELECT * FROM decide_map_columns('small_src', 'strict_tgt', min_confidence := 0.30, model := 'stub');");
+	REQUIRE(conf_err->HasError());
+	REQUIRE_THAT(conf_err->GetError(), Contains("Fix:"));
+}
+
+TEST_CASE("decide_map DEFAULT NOT NULL, refusal, NaN, shuffled JSON, allow_partial, and DD.MM.YYYY dates",
+          "[anofox_decide][decide_map]") {
+	// 1. SolveHungarianMapAssignment handles NaN, negative, all-zero, and <2 columns safely
+	{
+		double nan_v = std::numeric_limits<double>::quiet_NaN();
+		vector<vector<double>> nan_probs = {{nan_v, -1.0, 0.0}, {0.0, nan_v, 0.0}};
+		auto a1 = SolveHungarianMapAssignment(nan_probs);
+		REQUIRE(a1.size() == 2);
+		REQUIRE(a1[0] == -1);
+		REQUIRE(a1[1] == -1);
+
+		vector<vector<double>> narrow = {{0.5}, {0.5}};
+		auto a2 = SolveHungarianMapAssignment(narrow);
+		REQUIRE(a2.size() == 2);
+		REQUIRE(a2[0] == -1);
+	}
+
+	// 2. Mock server returning:
+	//    - shuffled JSON key order in probabilities
+	//    - refusal for 'refused_col' (must become unmapped, NOT poisoned by Type/ENUM prior)
+	//    - needs_review confidence (0.55) for 'review_col' -> 'note'
+	//    - DD.MM.YYYY date column 'datum' -> 'order_date'
+	MockSystemOneMapServer svr([](const std::string &body) -> std::string {
+		const std::vector<std::string> opts = {
+		    "order_id",
+		    "order_date",
+		    "note",
+		    "state",
+		    "NONE (no matching target column)",
+		};
+		auto find_opt = [&](const std::string &prefix) -> std::string {
+			for (const auto &o : opts) {
+				if (o.rfind(prefix, 0) == 0) {
+					return o;
+				}
+			}
+			return "";
+		};
+
+		std::string qid = "col_0";
+		if (body.find("'datum'") != std::string::npos) {
+			qid = "col_1";
+		} else if (body.find("'review_col'") != std::string::npos) {
+			qid = "col_2";
+		} else if (body.find("'refused_col'") != std::string::npos) {
+			qid = "col_3";
+		}
+
+		if (body.find("'refused_col'") != std::string::npos) {
+			return "{\"answers\":[{\"name\":\"" + qid + "\",\"type\":\"refusal\"}]}";
+		}
+
+		std::string target_opt;
+		double main_p = 0.96;
+		if (body.find("'datum'") != std::string::npos) {
+			target_opt = find_opt("order_date");
+		} else if (body.find("'review_col'") != std::string::npos) {
+			target_opt = find_opt("note");
+			main_p = 0.55;
+		} else if (body.find("'ref_id'") != std::string::npos) {
+			target_opt = find_opt("order_id");
+		}
+
+		std::string none_opt = find_opt("NONE");
+		// Intentionally emit probabilities in REVERSE option order to test key-based matching
+		std::string probs_json = "[";
+		for (size_t idx = opts.size(); idx > 0; idx--) {
+			const auto &o = opts[idx - 1];
+			if (idx < opts.size()) {
+				probs_json += ",";
+			}
+			double p = 0.01;
+			if (!target_opt.empty() && o == target_opt) {
+				p = main_p;
+			} else if (target_opt.empty() && o == none_opt) {
+				p = 0.95;
+			} else if (!target_opt.empty() && o == none_opt) {
+				p = 1.0 - main_p - 0.01 * (opts.size() > 2 ? static_cast<double>(opts.size() - 2) : 0.0);
+				if (p < 0.0) {
+					p = 0.0;
+				}
+			}
+			probs_json += "{\"label\":\"" + o + "\",\"probability\":" + std::to_string(p) + "}";
+		}
+		probs_json += "]";
+		return "{\"answers\":[{\"name\":\"" + qid + "\",\"type\":\"choice\",\"choice\":\"" +
+		       (target_opt.empty() ? none_opt : target_opt) + "\",\"probabilities\":" + probs_json + "}]}";
+	});
+
+	MapTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_edge_sec (TYPE anofox_decide, SERVICE 'openai', API_KEY 'test-key', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-edge', 'openai', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(svr.Port()) + "', 'path': '/decisions/v1/systemone'});");
+	tdb.Query("SET anofox_decide_model = 'mock-edge';");
+
+	tdb.Query(
+	    "CREATE TABLE orders_tgt ("
+	    "order_id VARCHAR PRIMARY KEY, "
+	    "order_date DATE NOT NULL, "
+	    "note VARCHAR NOT NULL, "
+	    "state VARCHAR NOT NULL DEFAULT 'pending'"
+	    ");");
+	tdb.Query("CREATE TABLE orders_src (ref_id VARCHAR, datum VARCHAR, review_col VARCHAR, refused_col VARCHAR);");
+	tdb.Query("INSERT INTO orders_src VALUES ('O-1', '14.03.2026', 'urgent', 'ignore');");
+
+	// Verify refused_col is unmapped even though orders_tgt has VARCHAR columns
+	auto audit = tdb.Query(
+	    "SELECT source_col, target_col, status FROM decide_map_columns('orders_src', 'orders_tgt', allow_partial := true) "
+	    "ORDER BY source_col;");
+	std::string refused_status;
+	std::string review_status;
+	for (idx_t r = 0; r < audit->RowCount(); r++) {
+		std::string src = duckdb_compat::ResultValue(*audit, 0, r).ToString();
+		std::string st = duckdb_compat::ResultValue(*audit, 2, r).ToString();
+		if (src == "refused_col") {
+			refused_status = st;
+		} else if (src == "review_col") {
+			review_status = st;
+		}
+	}
+	REQUIRE(refused_status == "unmapped");
+	REQUIRE(review_status == "needs_review");
+
+	// Without allow_partial, decide_map fails on needs_review
+	auto fail_partial = tdb.con.Query("SELECT * FROM decide_map('orders_src', 'orders_tgt');");
+	REQUIRE(fail_partial->HasError());
+
+	// With allow_partial := true:
+	// - review_col (needs_review) is included in projection -> satisfies NOT NULL 'note'
+	// - state (NOT NULL DEFAULT 'pending') receives DEFAULT 'pending'
+	// - datum ('14.03.2026') is parsed via TRY_STRPTIME into DATE 2026-03-14
+	tdb.Query("INSERT INTO orders_tgt SELECT * FROM decide_map('orders_src', 'orders_tgt', allow_partial := true);");
+	auto inserted = tdb.Query("SELECT order_id, order_date::VARCHAR, note, state FROM orders_tgt;");
+	REQUIRE(inserted->RowCount() == 1);
+	REQUIRE(duckdb_compat::ResultValue(*inserted, 0, 0).ToString() == "O-1");
+	REQUIRE(duckdb_compat::ResultValue(*inserted, 1, 0).ToString() == "2026-03-14");
+	REQUIRE(duckdb_compat::ResultValue(*inserted, 2, 0).ToString() == "urgent");
+	REQUIRE(duckdb_compat::ResultValue(*inserted, 3, 0).ToString() == "pending");
 }

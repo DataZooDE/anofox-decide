@@ -25,19 +25,19 @@ statement ok
 COMMENT ON TABLE invoices IS 'Canonical customer invoices table';
 
 statement ok
-COMMENT ON COLUMN invoices.invoice_id IS 'Unique invoice or bill identifier (RechnungsNr)';
+COMMENT ON COLUMN invoices.invoice_id IS 'Unique invoice or bill identifier';
 
 statement ok
-COMMENT ON COLUMN invoices.ship_date IS 'Delivery or shipment date (Lieferdatum)';
+COMMENT ON COLUMN invoices.ship_date IS 'Delivery or shipment date';
 
 statement ok
-COMMENT ON COLUMN invoices.customer_name IS 'Customer or company name (Kundenname)';
+COMMENT ON COLUMN invoices.customer_name IS 'Customer or company name';
 
 statement ok
-COMMENT ON COLUMN invoices.total_amount IS 'Gross invoice amount (Brutto_EUR)';
+COMMENT ON COLUMN invoices.total_amount IS 'Gross invoice amount';
 
 statement ok
-COMMENT ON COLUMN invoices.currency IS 'ISO 4217 currency code (Waehrung)';
+COMMENT ON COLUMN invoices.currency IS 'ISO 4217 currency code';
 
 # 1. Stub model returns [1.0, 0.0, ...] for choice -> 1st source column maps to 1st target column,
 #    remaining 5 source columns are unmapped, and remaining 4 NOT NULL without DEFAULT columns emit missing_required
@@ -65,7 +65,7 @@ true	true
 query TT
 EXPLAIN SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', model := 'stub');
 ----
-physical_plan	<REGEX>:.*Plan Calls: 0.*
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
 
 # 4. decide_map fails cleanly with Fix: when required columns are missing
 statement error

@@ -104,7 +104,7 @@ string SanitizeSampleValue(const string &s) {
 		unsigned char c = static_cast<unsigned char>(s[i]);
 		if (c == '\n' || c == '\r' || c == '\t') {
 			cleaned.push_back(' ');
-		} else if (!std::iscntrl(c)) {
+		} else if (c >= 0x20 && c != 0x7f) {
 			cleaned.push_back(static_cast<char>(c));
 		}
 	}
@@ -339,6 +339,12 @@ void ResolveSourceAndTarget(ClientContext &context, const string &raw_source, co
 		data.source_from_sql = quoted_rel;
 		data.source_sql = rel_sql;
 		has_src_rel = LookupCatalogRelation(context, src_parts, src_rel);
+		if (has_src_rel && StringUtil::CIEquals(src_rel.catalog, "temp")) {
+			throw InvalidInputException(
+			    DecideMsg(fn_name,
+			              "TEMP table '" + src_trimmed + "' is not visible to the separate read-only scan connection",
+			              "COMMIT or materialize into a non-TEMP table first"));
+		}
 	} else {
 		string bind_err;
 		auto verified = VerifyDecideSqlBind(context, src_trimmed, bind_err);
@@ -370,7 +376,7 @@ void ResolveSourceAndTarget(ClientContext &context, const string &raw_source, co
 	vector<string> tgt_parts;
 	if (!ParseRelationParts(tgt_trimmed, tgt_parts)) {
 		throw InvalidInputException(
-		    DecideMsg(fn_name, "target must be a valid table name (e.g. 'invoices' or 'main.invoices')",
+		    DecideMsg(fn_name, "target must be a valid table name (e.g. 'my_table' or 'main.my_table')",
 		              "pass an existing catalog table name"));
 	}
 	if (!LookupCatalogRelation(context, tgt_parts, data.target_rel) || data.target_rel.columns.empty()) {
@@ -432,46 +438,70 @@ bool IsNumericSample(const string &s) {
 	return has_digit;
 }
 
+string DetectNonIsoDateFormat(const DecideSqlColumn &src_col) {
+	size_t dot_count = 0;
+	size_t slash_count = 0;
+	for (const auto &s : src_col.sample_values) {
+		if (s.size() < 10) {
+			continue;
+		}
+		if (IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' &&
+		    IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+			dot_count++;
+		} else if (IsDigitsRange(s, 0, 2) && s[2] == '/' && IsDigitsRange(s, 3, 2) && s[5] == '/' &&
+		           IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+			slash_count++;
+		}
+	}
+	if (dot_count > 0 && dot_count >= slash_count) {
+		return "%d.%m.%Y";
+	}
+	if (slash_count > 0) {
+		return "%m/%d/%Y";
+	}
+	return "";
+}
+
+string BuildCastExpr(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_col) {
+	const string q_src = "src." + KeywordHelper::WriteQuoted(src_col.name, '"');
+	const string q_tgt = KeywordHelper::WriteQuoted(tgt_col.name, '"');
+	string cast_expr = "TRY_CAST(" + q_src + " AS " + tgt_col.type_name + ")";
+	if (tgt_col.category == "temporal") {
+		string fmt = DetectNonIsoDateFormat(src_col);
+		if (!fmt.empty()) {
+			cast_expr = "COALESCE(" + cast_expr + ", CAST(TRY_STRPTIME(CAST(" + q_src + " AS VARCHAR), '" + fmt +
+			            "') AS " + tgt_col.type_name + "))";
+		}
+	}
+	return cast_expr + " AS " + q_tgt;
+}
+
 string BuildTargetOptionText(const DecideSqlColumn &col) {
-	string out = col.name + " (" + col.type_name;
-	if (col.is_pk) {
-		out += ", PRIMARY KEY";
-	} else if (col.is_not_null) {
-		out += ", NOT NULL";
-	}
-	if (col.is_unique && !col.is_pk) {
-		out += ", UNIQUE";
-	}
-	if (col.has_default && !col.default_sql.empty()) {
-		out += ", DEFAULT " + TruncateUtf8(col.default_sql, 24);
-	}
-	if (!col.enum_values.empty() && !StringUtil::StartsWith(StringUtil::Upper(col.type_name), "ENUM(")) {
-		out += ", ENUM(";
+	string out = col.comment.empty() ? col.name : (col.comment + " (" + col.name + ")");
+	if (!col.enum_values.empty()) {
+		out += " [";
 		for (size_t i = 0; i < col.enum_values.size() && i < 8; i++) {
 			if (i > 0) {
 				out += ", ";
 			}
-			out += "'" + col.enum_values[i] + "'";
+			out += col.enum_values[i];
 		}
 		if (col.enum_values.size() > 8) {
 			out += ", ...";
 		}
-		out += ")";
+		out += "]";
 	}
-	if (!col.comment.empty()) {
-		out += ": " + col.comment;
-	}
-	out += ")";
 	return out;
 }
 
 string BuildSourceStateText(const DecideSqlColumn &col) {
-	string out = "Source column '" + col.name + "' (type: " + col.type_name;
+	string kind = col.category == "other" ? col.type_name : (col.category == "string" ? "text" : col.category);
+	string out = "Source column '" + col.name + "' (" + kind;
 	if (!col.comment.empty()) {
-		out += ", comment: " + col.comment;
+		out += ", " + col.comment;
 	}
 	if (!col.sample_values.empty()) {
-		out += ", sample values: ";
+		out += ", examples: ";
 		for (size_t i = 0; i < col.sample_values.size() && i < 6; i++) {
 			if (i > 0) {
 				out += ", ";
@@ -583,28 +613,32 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		batch_answers = DecideEvaluateBatch(context, requests, fn_name);
 	}
 
-	const bool is_stub = (entry.provider == "stub");
+	const bool is_stub = StringUtil::CIEquals(entry.provider, "stub");
 	vector<vector<double>> prob_matrix(M, vector<double>(N + 1, 0.0));
 	for (size_t i = 0; i < M; i++) {
 		vector<double> raw(N + 1, 0.0);
-		if (i < batch_answers.size() && !batch_answers[i].empty() && !batch_answers[i][0].refused) {
+		bool has_valid_dist = false;
+		if (i < batch_answers.size() && !batch_answers[i].empty() && !batch_answers[i][0].refused &&
+		    !batch_answers[i][0].distribution.empty()) {
 			const auto &ans = batch_answers[i][0];
-			if (ans.distribution.size() == N + 1) {
+			double raw_sum = 0.0;
+			for (const auto &kv : ans.distribution) {
 				for (size_t j = 0; j < N + 1; j++) {
-					raw[j] = ans.distribution[j].second;
-				}
-			} else {
-				for (const auto &kv : ans.distribution) {
-					for (size_t j = 0; j < N + 1; j++) {
-						if (kv.first == options[j]) {
-							raw[j] = kv.second;
-							break;
-						}
+					if (kv.first == options[j]) {
+						double v = (std::isfinite(kv.second) && kv.second > 0.0) ? kv.second : 0.0;
+						raw[j] = v;
+						raw_sum += v;
+						break;
 					}
 				}
 			}
+			has_valid_dist = (raw_sum > 0.0);
 		}
-		if (!is_stub) {
+		if (!has_valid_dist) {
+			raw.assign(N + 1, 0.0);
+			raw[N] = 1.0;
+			prob_matrix[i] = std::move(raw);
+		} else if (!is_stub) {
 			prob_matrix[i] = ApplyMapTypeEnumPrior(src_cols[i], tgt_cols, raw);
 		} else {
 			prob_matrix[i] = std::move(raw);
@@ -632,7 +666,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			target_to_src[static_cast<size_t>(tgt_idx)] = static_cast<int>(i);
 		} else if (p >= NEEDS_REVIEW_FLOOR) {
 			src_status[i] = "needs_review";
-			if (!bind.allow_partial) {
+			if (bind.allow_partial) {
 				target_to_src[static_cast<size_t>(tgt_idx)] = static_cast<int>(i);
 			}
 		} else {
@@ -648,10 +682,11 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		}
 		const string q_tgt = KeywordHelper::WriteQuoted(tgt_cols[j].name, '"');
 		if (target_to_src[j] >= 0) {
-			const string q_src = KeywordHelper::WriteQuoted(src_cols[static_cast<size_t>(target_to_src[j])].name, '"');
-			select_list += "TRY_CAST(src." + q_src + " AS " + tgt_cols[j].type_name + ") AS " + q_tgt;
+			select_list += BuildCastExpr(src_cols[static_cast<size_t>(target_to_src[j])], tgt_cols[j]);
+		} else if (tgt_cols[j].has_default && !tgt_cols[j].default_sql.empty()) {
+			select_list += "CAST((" + tgt_cols[j].default_sql + ") AS " + tgt_cols[j].type_name + ") AS " + q_tgt;
 		} else {
-			select_list += "NULL::" + tgt_cols[j].type_name + " AS " + q_tgt;
+			select_list += "CAST(NULL AS " + tgt_cols[j].type_name + ") AS " + q_tgt;
 		}
 	}
 	const string projected_sql = "SELECT " + select_list + " FROM " + bind.source_from_sql + " AS src";
@@ -683,8 +718,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			row.has_target = true;
 			row.target_col = tc.name;
 			row.target_type = tc.type_name;
-			row.cast_sql = "TRY_CAST(src." + KeywordHelper::WriteQuoted(src_cols[i].name, '"') + " AS " + tc.type_name +
-			               ") AS " + KeywordHelper::WriteQuoted(tc.name, '"');
+			row.cast_sql = BuildCastExpr(src_cols[i], tc);
 		} else {
 			row.has_target = false;
 		}
@@ -698,8 +732,11 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			continue;
 		}
 		bool has_mapped = false;
-		if (target_to_src[j] >= 0 && src_status[static_cast<size_t>(target_to_src[j])] == "mapped") {
-			has_mapped = true;
+		if (target_to_src[j] >= 0) {
+			const string &st = src_status[static_cast<size_t>(target_to_src[j])];
+			if (st == "mapped" || (bind.allow_partial && st == "needs_review")) {
+				has_mapped = true;
+			}
 		}
 		if (!has_mapped) {
 			DecideMapRowOut row;
@@ -709,7 +746,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			row.target_type = tc.type_name;
 			row.has_confidence = false;
 			row.status = "missing_required";
-			row.cast_sql = "NULL::" + tc.type_name + " AS " + KeywordHelper::WriteQuoted(tc.name, '"');
+			row.cast_sql = "CAST(NULL AS " + tc.type_name + ") AS " + KeywordHelper::WriteQuoted(tc.name, '"');
 			row.projected_sql = projected_sql;
 			out_rows.push_back(std::move(row));
 		}
@@ -723,24 +760,26 @@ void ParseNamedParams(const TableFunctionBindInput &input, const char *fn_name, 
 		if (kv.second.IsNull()) {
 			continue;
 		}
-		if (kv.first == "sample_rows") {
+		const string key = StringUtil::Lower(duckdb_compat::Str(kv.first));
+		if (key == "sample_rows") {
 			data.sample_rows = kv.second.GetValue<int64_t>();
 			if (data.sample_rows < MIN_SAMPLE_ROWS || data.sample_rows > MAX_SAMPLE_ROWS) {
 				throw InvalidInputException(
 				    DecideMsg(fn_name, "sample_rows must be between 1 and 100", "pass sample_rows := 10"));
 			}
-		} else if (kv.first == "min_confidence") {
+		} else if (key == "min_confidence") {
 			data.min_confidence = kv.second.GetValue<double>();
-			if (!std::isfinite(data.min_confidence) || data.min_confidence <= 0.0 || data.min_confidence > 1.0) {
+			if (!std::isfinite(data.min_confidence) || data.min_confidence < NEEDS_REVIEW_FLOOR ||
+			    data.min_confidence > 1.0) {
 				throw InvalidInputException(
-				    DecideMsg(fn_name, "min_confidence must be in (0.0, 1.0]", "pass min_confidence := 0.70"));
+				    DecideMsg(fn_name, "min_confidence must be in [0.40, 1.0]", "pass min_confidence := 0.70"));
 			}
-		} else if (kv.first == "allow_partial") {
+		} else if (key == "allow_partial") {
 			data.allow_partial = BooleanValue::Get(kv.second.DefaultCastAs(LogicalType::BOOLEAN));
-		} else if (kv.first == "model") {
+		} else if (key == "model") {
 			data.model = kv.second.ToString();
 			data.model_from_setting = false;
-		} else if (kv.first == "local_only") {
+		} else if (key == "local_only") {
 			data.local_only = BooleanValue::Get(kv.second.DefaultCastAs(LogicalType::BOOLEAN));
 		}
 	}
@@ -759,10 +798,7 @@ unique_ptr<FunctionData> DecideMapColumnsBind(ClientContext &context, TableFunct
 	data->target_raw = input.inputs[1].ToString();
 	ParseNamedParams(input, "decide_map_columns", *data);
 	if (data->model_from_setting) {
-		Value setting_val;
-		if (context.TryGetCurrentSetting("anofox_decide_model", setting_val) && !setting_val.IsNull()) {
-			data->model = setting_val.ToString();
-		}
+		data->model = DecideDefaultModel(context);
 	}
 	ResolveSourceAndTarget(context, data->source_raw, data->target_raw, "decide_map_columns", *data);
 
@@ -857,10 +893,7 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 	data.target_raw = input.inputs[1].ToString();
 	ParseNamedParams(input, "decide_map", data);
 	if (data.model_from_setting) {
-		Value setting_val;
-		if (context.TryGetCurrentSetting("anofox_decide_model", setting_val) && !setting_val.IsNull()) {
-			data.model = setting_val.ToString();
-		}
+		data.model = DecideDefaultModel(context);
 	}
 	ResolveSourceAndTarget(context, data.source_raw, data.target_raw, "decide_map", data);
 
@@ -963,15 +996,18 @@ vector<double> ApplyMapTypeEnumPrior(const DecideSqlColumn &src_col, const vecto
 
 		if (src_is_temporal) {
 			if (tgt_is_temporal) {
-				bonus += 1.2;
+				bonus += 3.0;
 			} else if (tgt_is_numeric || tgt_is_boolean) {
-				bonus -= 0.8;
+				bonus -= 1.5;
 			}
 		} else if (src_is_numeric) {
 			if (tgt_is_numeric) {
-				bonus += 0.8;
+				bonus += 3.5;
 			} else if (tgt_is_temporal) {
-				bonus -= 0.8;
+				bonus -= 1.5;
+			}
+			if (!tgt.enum_values.empty()) {
+				bonus -= 4.5;
 			}
 		} else if (src_is_boolean) {
 			if (tgt_is_boolean) {
@@ -995,9 +1031,9 @@ vector<double> ApplyMapTypeEnumPrior(const DecideSqlColumn &src_col, const vecto
 				}
 			}
 			if (enum_matches > 0) {
-				bonus += 1.8 * (static_cast<double>(enum_matches) / static_cast<double>(non_empty_samples));
+				bonus += 3.5 * (static_cast<double>(enum_matches) / static_cast<double>(non_empty_samples));
 			} else {
-				bonus -= 0.8;
+				bonus -= 4.5;
 			}
 		}
 
@@ -1025,25 +1061,34 @@ vector<int> SolveHungarianMapAssignment(const vector<vector<double>> &probs) {
 	if (M == 0) {
 		return {};
 	}
+	if (probs[0].size() < 2) {
+		return vector<int>(M, -1);
+	}
 	const size_t N = probs[0].size() - 1;
 	const size_t W = N + M; // N target slots + M dedicated per-row NONE dummy slots
 
+	vector<vector<double>> sanitized(M, vector<double>(N + 1, 0.0));
 	double max_w = 0.0;
 	for (size_t i = 0; i < M; i++) {
 		for (size_t j = 0; j <= N; j++) {
-			if (probs[i][j] > max_w) {
-				max_w = probs[i][j];
+			double w = (j < probs[i].size() && std::isfinite(probs[i][j]) && probs[i][j] > 0.0) ? probs[i][j] : 0.0;
+			sanitized[i][j] = w;
+			if (w > max_w) {
+				max_w = w;
 			}
 		}
+	}
+	if (max_w <= 0.0) {
+		return vector<int>(M, -1);
 	}
 
 	const double FORBIDDEN_COST = max_w + 1e9;
 	vector<vector<double>> cost(M, vector<double>(W, FORBIDDEN_COST));
 	for (size_t i = 0; i < M; i++) {
 		for (size_t j = 0; j < N; j++) {
-			cost[i][j] = max_w - probs[i][j];
+			cost[i][j] = max_w - sanitized[i][j];
 		}
-		cost[i][N + i] = max_w - probs[i][N];
+		cost[i][N + i] = max_w - sanitized[i][N];
 	}
 
 	const double INF = std::numeric_limits<double>::infinity();
