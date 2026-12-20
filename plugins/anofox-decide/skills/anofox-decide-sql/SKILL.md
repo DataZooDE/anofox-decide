@@ -148,6 +148,11 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - Omit `rules` to automatically derive semantic audit rules from `COMMENT ON COLUMN` metadata and auto-detect `PRIMARY KEY` as `id_col`.
 - `decide_check_summary` is tagged `anofox.contract = '1'`, `anofox.output = 'summary'` for `anofox-visualization` auto-discovery.
 
+### Semantic Schema Mapping (`DECIDE MAP`, `decide_map_columns`, `decide_map`)
+
+- Use `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (min_confidence = 0.70, allow_partial = false, sample_rows = 10)]` or portable `decide_map_columns` / `decide_map`.
+- Uses 1-to-1 Kuhn-Munkres (Hungarian) bipartite matching with type + `ENUM` overlap priors; emits `missing_required` for `NOT NULL` target columns without `DEFAULT`.
+
 ## Troubleshooting `needs_clarification` and status codes
 
 | `status` | Meaning | What to do |

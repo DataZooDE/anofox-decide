@@ -33,6 +33,7 @@ void RegisterDecideCatalogMetadata(ExtensionLoader &loader);  // decide_sql_cata
 void RegisterDecideStats(ExtensionLoader &loader);            // decide_stats.cpp (decide_stats)
 void RegisterDecideRowState(ExtensionLoader &loader);         // decide_row_state.cpp (decide_row_state)
 void RegisterDecideCheck(ExtensionLoader &loader);            // decide_check.cpp (decide_check, decide_check_summary)
+void RegisterDecideMap(ExtensionLoader &loader);              // decide_map.cpp (decide_map, decide_map_columns)
 
 } // namespace anofox
 } // namespace duckdb

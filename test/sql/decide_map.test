@@ -1,0 +1,91 @@
+# name: test/sql/decide_map.test
+# description: Portable offline SQL tests for decide_map_columns and decide_map
+#              (compatible with DuckDB 1.5.6 and 2.0.1; no unconditional SET current_dialect = 'decide').
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TYPE curr_enum AS ENUM ('EUR', 'USD', 'GBP');
+
+statement ok
+CREATE TABLE invoices (
+    invoice_id VARCHAR PRIMARY KEY,
+    ship_date DATE NOT NULL,
+    customer_name VARCHAR NOT NULL,
+    total_amount DOUBLE NOT NULL,
+    currency curr_enum NOT NULL,
+    imported_at TIMESTAMP DEFAULT current_timestamp
+);
+
+statement ok
+COMMENT ON TABLE invoices IS 'Canonical customer invoices table';
+
+statement ok
+COMMENT ON COLUMN invoices.invoice_id IS 'Unique invoice or bill identifier';
+
+statement ok
+COMMENT ON COLUMN invoices.ship_date IS 'Delivery or shipment date';
+
+statement ok
+COMMENT ON COLUMN invoices.customer_name IS 'Customer or company name';
+
+statement ok
+COMMENT ON COLUMN invoices.total_amount IS 'Gross invoice amount';
+
+statement ok
+COMMENT ON COLUMN invoices.currency IS 'ISO 4217 currency code';
+
+# 1. Stub model returns [1.0, 0.0, ...] for choice -> 1st source column maps to 1st target column,
+#    remaining 5 source columns are unmapped, and remaining 4 NOT NULL without DEFAULT columns emit missing_required
+query II
+SELECT count(*) FILTER (WHERE status = 'mapped'), count(*) FILTER (WHERE status = 'unmapped')
+FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', model := 'stub');
+----
+1	5
+
+query I
+SELECT count(*) FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', model := 'stub')
+WHERE status = 'missing_required';
+----
+4
+
+# 2. sample_preview and projected_sql are populated and non-empty
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE projected_sql LIKE 'SELECT %FROM read_csv(%') = 6
+FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', model := 'stub')
+WHERE status IN ('mapped', 'unmapped');
+----
+true	true
+
+# 3. EXPLAIN makes 0 model calls and renders Model / Plan Calls: 0
+query TT
+EXPLAIN SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', model := 'stub');
+----
+physical_plan	<REGEX>:[\s\S]*Plan Calls:[\s\S]*0 \(deferred to scan\)[\s\S]*
+
+# 4. decide_map fails cleanly with Fix: when required columns are missing
+statement error
+SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', model := 'stub');
+----
+Fix:
+
+# 5. sample_rows bounds validation
+statement error
+SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := 0, model := 'stub');
+----
+sample_rows
+
+statement error
+SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := 101, model := 'stub');
+----
+sample_rows
+
+# 6. SQL injection rejection
+statement error
+SELECT * FROM decide_map_columns('invoices; DROP TABLE invoices', 'invoices', model := 'stub');
+----
+Fix:
