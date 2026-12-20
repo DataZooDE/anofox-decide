@@ -367,10 +367,12 @@ TEST_CASE("decide_check catalog-comment mode, ATTACHed table, and EXPLAIN/EXPLAI
 	auto ana = tdb.Query("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_check('ext_db.main.policies', model := 'mock-chk2');");
 	REQUIRE(server.Hits() == 2);
 	const std::string ana_text = CollectExplainText(*ana);
-	REQUIRE_THAT(ana_text, Contains("Model Calls"));
-	REQUIRE_THAT(ana_text, Contains("Inference Time"));
-	REQUIRE_THAT(ana_text, Contains("Tokens"));
-	REQUIRE_THAT(ana_text, Contains("Estimated Cost"));
+	if (HasDecideGetMetricsSupport()) {
+		REQUIRE_THAT(ana_text, Contains("Model Calls"));
+		REQUIRE_THAT(ana_text, Contains("Inference Time"));
+		REQUIRE_THAT(ana_text, Contains("Tokens"));
+		REQUIRE_THAT(ana_text, Contains("Estimated Cost"));
+	}
 
 	auto st = tdb.Query("SELECT count(*) FROM decide_stats() WHERE model = 'mock-chk2';");
 	REQUIRE(duckdb_compat::ResultValue(*st, 0, 0).GetValue<int64_t>() >= 1);
