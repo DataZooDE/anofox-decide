@@ -1735,20 +1735,35 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 							idx_t rp = FindMatchingBracket(toks, lp, "(", ")");
 							vector<SqlToken> w_toks(toks.begin() + static_cast<std::ptrdiff_t>(lp + 1),
 							                        toks.begin() + static_cast<std::ptrdiff_t>(rp));
+							int paren_d = 0;
+							int bracket_d = 0;
+							for (idx_t wi = 0; wi < w_toks.size(); wi++) {
+								if (w_toks[wi].kind == SqlToken::Kind::PUNCT) {
+									if (w_toks[wi].text == "(") {
+										paren_d++;
+									} else if (w_toks[wi].text == ")" && paren_d > 0) {
+										paren_d--;
+									} else if (w_toks[wi].text == "[") {
+										bracket_d++;
+									} else if (w_toks[wi].text == "]" && bracket_d > 0) {
+										bracket_d--;
+									} else if (paren_d == 0 && bracket_d == 0 && w_toks[wi].text == "=") {
+										bool prev_op = (wi > 0 && w_toks[wi - 1].kind == SqlToken::Kind::PUNCT &&
+										                (w_toks[wi - 1].text == ":" || w_toks[wi - 1].text == "<" ||
+										                 w_toks[wi - 1].text == ">" || w_toks[wi - 1].text == "!" ||
+										                 w_toks[wi - 1].text == "="));
+										bool next_eq = (wi + 1 < w_toks.size() && w_toks[wi + 1].kind == SqlToken::Kind::PUNCT &&
+										                w_toks[wi + 1].text == "=");
+										if (!prev_op && !next_eq) {
+											w_toks[wi].text = ":=";
+										}
+									}
+								}
+							}
 							string w_str = DesugarTokens(w_toks);
 							StringUtil::Trim(w_str);
 							if (!w_str.empty()) {
-								// Normalize '=' to ':=' for DuckDB named args
-								string norm;
-								for (size_t wi = 0; wi < w_str.size(); wi++) {
-									if (w_str[wi] == '=' && (wi == 0 || w_str[wi - 1] != ':') &&
-									    (wi + 1 >= w_str.size() || w_str[wi + 1] != '=')) {
-										norm += ":=";
-									} else {
-										norm += w_str[wi];
-									}
-								}
-								with_args_sql = ", " + norm;
+								with_args_sql = ", " + w_str;
 							}
 							cur = NextSig(toks, rp + 1);
 						}

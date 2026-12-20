@@ -89,7 +89,8 @@ ORDER BY DECIDE SCORE 'how frustrated is the writer' ['calm', 'frustrated', 'ang
 LIMIT 5;
 
 -- ---------------------------------------------------------------------------
--- 3. Observability: EXPLAIN (0 model calls) and session telemetry
+-- 3. Observability: EXPLAIN DECIDE SQL (...) (0 model calls; note direct
+--    SELECT ... WHERE DECIDE '...' uses bind_replace and compiles at bind time)
 -- ---------------------------------------------------------------------------
 EXPLAIN DECIDE SQL (
     SELECT order_id FROM acme_orders WHERE DECIDE 'orders in North'

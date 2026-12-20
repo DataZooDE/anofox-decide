@@ -18,6 +18,7 @@
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -60,6 +61,26 @@ inline const string &InlineIdToStrImpl(const string &id, long) {
 template <class ID>
 string InlineIdToStr(const ID &id) {
 	return InlineIdToStrImpl(id, 0);
+}
+
+template <class P = ParserOptions>
+auto MakeBuiltinParserOptionsImpl(int) -> decltype(P::Builtin()) {
+	return P::Builtin();
+}
+template <class P = ParserOptions>
+P MakeBuiltinParserOptionsImpl(long) {
+	return P();
+}
+inline ParserOptions MakeBuiltinParserOptions() {
+	return MakeBuiltinParserOptionsImpl(0);
+}
+
+inline duckdb_compat::IdentifierType MakeCompatIdent(const string &s) {
+	return duckdb_compat::IdentifierType(s);
+}
+
+inline unique_ptr<ParsedExpression> MakeStringConstExpr(const string &s) {
+	return duckdb_compat::ParsedConstant(Value(s));
 }
 
 template <class FN>
@@ -269,53 +290,27 @@ string QuoteIdentIfNeeded(const string &ident) {
 	if (ident.empty()) {
 		return "\"\"";
 	}
-	bool simple = true;
-	for (size_t i = 0; i < ident.size(); i++) {
-		unsigned char c = static_cast<unsigned char>(ident[i]);
-		if (i == 0) {
-			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) {
-				simple = false;
-				break;
-			}
-		} else {
-			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-				simple = false;
-				break;
-			}
-		}
-	}
-	if (simple) {
-		return ident;
-	}
-	string out = "\"";
-	for (char ch : ident) {
-		if (ch == '"') {
-			out += "\"\"";
-		} else {
-			out += ch;
-		}
-	}
-	out += "\"";
-	return out;
+	return KeywordHelper::WriteOptionallyQuoted(ident);
 }
 
 unique_ptr<ParsedExpression> MakeColumnRefExpr(const string &qualifier, const string &col_name) {
 	if (qualifier.empty()) {
-		return make_uniq<ColumnRefExpression>(Identifier(col_name));
+		return make_uniq<ColumnRefExpression>(MakeCompatIdent(col_name));
 	}
-	return make_uniq<ColumnRefExpression>(Identifier(col_name), Identifier(qualifier));
+	return make_uniq<ColumnRefExpression>(MakeCompatIdent(col_name), MakeCompatIdent(qualifier));
 }
 
 unique_ptr<ParsedExpression> ParseSingleExpressionSql(const string &expr_sql) {
-	Parser parser(ParserOptions::Builtin());
+	Parser parser(MakeBuiltinParserOptions());
 	parser.ParseQuery("SELECT " + expr_sql);
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("decide_compile_sql: failed to parse compiled expression '%s'", expr_sql);
 	}
 	auto &stmt = parser.statements[0]->Cast<SelectStatement>();
 	auto &node = stmt.node->Cast<SelectNode>();
-	if (node.select_list.empty()) {
-		throw InvalidInputException("decide_compile_sql: empty compiled expression '%s'", expr_sql);
+	if (node.select_list.size() != 1) {
+		throw InvalidInputException("decide_compile_sql: expected single compiled expression, got %llu in '%s'",
+		                            static_cast<unsigned long long>(node.select_list.size()), expr_sql);
 	}
 	return std::move(node.select_list[0]);
 }
@@ -543,8 +538,10 @@ void ExtractInlineHoleFromFunction(FunctionExpression &fn, idx_t hole_id, idx_t 
 		throw InvalidInputException("decide_compile_sql: DECIDE %s requires at least 2 options",
 		                            StringUtil::Upper(out.kind));
 	}
-	// If ON expr was provided on binary in predicate position, treat as scoring expr.
-	if (out.on_expr && out.position == HolePosition::STANDALONE_PREDICATE) {
+	// Keep STANDALONE_PREDICATE when ON <expr> is set in predicate position (compiles to probability(...) >= 0.5).
+	// Flip PROJECTION_OR_GROUP_INTENT to SCORING_EXPR when ON <expr> is set so SELECT DECIDE '...' ON col emits
+	// anofox_decide_probability(col, '...'), not bare col.
+	if (out.on_expr && out.position == HolePosition::PROJECTION_OR_GROUP_INTENT) {
 		out.position = HolePosition::SCORING_EXPR;
 	}
 	if ((out.kind == "choice" || out.kind == "score") && out.position != HolePosition::SCORING_EXPR) {
@@ -571,8 +568,9 @@ void CollectAndReplaceHolesInExpr(unique_ptr<ParsedExpression> &expr, idx_t node
 			ExtractInlineHoleFromFunction(fn, hid, node_id, pos, hole);
 			const string alias = InlineGetExprAlias(*expr);
 			holes.push_back(std::move(hole));
-			auto placeholder = make_uniq<FunctionExpression>(Identifier(HOLE_PLACEHOLDER_PREFIX + std::to_string(hid)),
-			                                                 vector<unique_ptr<ParsedExpression>> {});
+			auto placeholder = make_uniq<FunctionExpression>(
+			    MakeCompatIdent(HOLE_PLACEHOLDER_PREFIX + std::to_string(hid)),
+			    vector<unique_ptr<ParsedExpression>> {});
 			InlineSetExprAlias(*placeholder, alias);
 			expr = std::move(placeholder);
 			return;
@@ -649,10 +647,40 @@ void CollectFromBindings(ClientContext &context, const TableRef *ref, const Deci
 		bindings.push_back(std::move(b));
 	} else if (ref->type == TableReferenceType::JOIN) {
 		const auto &jr = ref->Cast<JoinRef>();
+		if (jr.condition && ContainsInlineSentinelInExpr(jr.condition.get())) {
+			throw InvalidInputException(
+			    "decide_compile_sql: inline DECIDE expressions are not supported inside JOIN ON conditions; "
+			    "place them in WHERE or SELECT instead");
+		}
 		CollectFromBindings(context, jr.left.get(), options, cte_rels, bindings, referenced_tables, seen_tables);
 		CollectFromBindings(context, jr.right.get(), options, cte_rels, bindings, referenced_tables, seen_tables);
 	} else if (ref->type == TableReferenceType::SUBQUERY) {
-		// Subquery in FROM: introspect its alias/columns if needed, handled recursively.
+		const auto &sr = ref->Cast<SubqueryRef>();
+		const string sub_alias = InlineGetTableAlias(sr);
+		DecideSqlRelation sub_rel;
+		sub_rel.name = sub_alias.empty() ? "subquery" : sub_alias;
+		sub_rel.display_name = sub_rel.name;
+		sub_rel.qualified_sql = QuoteIdentIfNeeded(sub_rel.name);
+		sub_rel.is_view = true;
+		if (sr.subquery && sr.subquery->node && sr.subquery->node->type == QueryNodeType::SELECT_NODE) {
+			const auto &sub_sn = sr.subquery->node->Cast<SelectNode>();
+			for (const auto &expr : sub_sn.select_list) {
+				DecideSqlColumn col;
+				const string ealias = InlineGetExprAlias(*expr);
+				col.name = ealias.empty() ? InlineIdToStr(expr->GetName()) : ealias;
+				col.type_name = "ANY";
+				col.category = "string";
+				if (!col.name.empty()) {
+					sub_rel.columns.push_back(std::move(col));
+				}
+			}
+		}
+		if (!sub_rel.columns.empty()) {
+			FromRelationBinding b;
+			b.qualifier = sub_rel.name;
+			b.relation = std::move(sub_rel);
+			bindings.push_back(std::move(b));
+		}
 	}
 }
 
@@ -746,6 +774,17 @@ bool ContainsTokenCaseInsensitive(const string &haystack_lower, const string &ne
 	return false;
 }
 
+string StripCommasFromNumericLiteral(const string &raw) {
+	string out;
+	out.reserve(raw.size());
+	for (char ch : raw) {
+		if (ch != ',') {
+			out += ch;
+		}
+	}
+	return out;
+}
+
 vector<StructuredCandidate> BuildStructuredCandidates(const InlineDecideHole &hole, const SelectNodeContext &nctx,
                                                       const string &reference_date_iso) {
 	vector<StructuredCandidate> out;
@@ -779,11 +818,29 @@ vector<StructuredCandidate> BuildStructuredCandidates(const InlineDecideHole &ho
 					continue;
 				}
 				const string op = InferNumericOperator(num, prompt_lower);
+				const string clean_num = StripCommasFromNumericLiteral(num.raw);
 				StructuredCandidate sc;
 				sc.col_key = qual_col;
-				sc.sql_expr = qual_col + " " + op + " " + num.raw;
-				sc.human_desc = col_label + " " + OperatorToWords(op) + " " + num.raw;
+				sc.sql_expr = qual_col + " " + op + " " + clean_num;
+				sc.human_desc = col_label + " " + OperatorToWords(op) + " " + clean_num;
 				out.push_back(std::move(sc));
+			}
+		} else if (col.column.category == "boolean") {
+			if (out.size() + 2 <= MAX_STRUCTURED_CANDIDATES_PER_HOLE &&
+			    (ContainsTokenCaseInsensitive(prompt_lower, col.column.name) ||
+			     prompt_lower.find("true") != string::npos || prompt_lower.find("false") != string::npos ||
+			     prompt_lower.find("not ") != string::npos || prompt_lower.find("is ") != string::npos)) {
+				StructuredCandidate sc_true;
+				sc_true.col_key = qual_col;
+				sc_true.sql_expr = qual_col + " = TRUE";
+				sc_true.human_desc = col_label + " is true";
+				out.push_back(std::move(sc_true));
+
+				StructuredCandidate sc_false;
+				sc_false.col_key = qual_col;
+				sc_false.sql_expr = qual_col + " = FALSE";
+				sc_false.human_desc = col_label + " is false";
+				out.push_back(std::move(sc_false));
 			}
 		} else if (col.column.category == "string" || !col.column.enum_values.empty()) {
 			unordered_set<string> seen_vals;
@@ -791,14 +848,16 @@ vector<StructuredCandidate> BuildStructuredCandidates(const InlineDecideHole &ho
 				if (out.size() >= MAX_STRUCTURED_CANDIDATES_PER_HOLE) {
 					return;
 				}
-				string clean = SanitizeLiteralForQuestion(raw_val);
-				if (clean.empty() || !seen_vals.insert(StringUtil::Lower(clean)).second) {
+				string clean_q = SanitizeLiteralForQuestion(raw_val);
+				if (clean_q.empty() || !seen_vals.insert(StringUtil::Lower(raw_val)).second) {
 					return;
 				}
-				bool matches_prompt = ContainsTokenCaseInsensitive(prompt_lower, clean);
+				bool matches_prompt = ContainsTokenCaseInsensitive(prompt_lower, raw_val) ||
+				                      ContainsTokenCaseInsensitive(prompt_lower, clean_q);
 				if (!matches_prompt) {
 					for (const auto &lit_str : literals.strings) {
-						if (StringUtil::CIEquals(lit_str.value, clean)) {
+						if (StringUtil::CIEquals(lit_str.value, raw_val) ||
+						    StringUtil::CIEquals(lit_str.value, clean_q)) {
 							matches_prompt = true;
 							break;
 						}
@@ -807,8 +866,8 @@ vector<StructuredCandidate> BuildStructuredCandidates(const InlineDecideHole &ho
 				if (matches_prompt) {
 					StructuredCandidate sc;
 					sc.col_key = qual_col;
-					sc.sql_expr = qual_col + " = " + EscapeSqlLiteral(clean);
-					sc.human_desc = col_label + " equals '" + clean + "'";
+					sc.sql_expr = qual_col + " = " + EscapeSqlLiteral(raw_val);
+					sc.human_desc = col_label + " equals '" + clean_q + "'";
 					out.push_back(std::move(sc));
 				}
 			};
@@ -831,7 +890,7 @@ unique_ptr<ParsedExpression> BuildRowStateExpression(const SelectNodeContext &nc
 	if (args.empty()) {
 		throw InvalidInputException("decide_compile_sql: no columns available for anofox_decide_row_state");
 	}
-	return make_uniq<FunctionExpression>(Identifier("anofox_decide_row_state"), std::move(args));
+	return make_uniq<FunctionExpression>(MakeCompatIdent("anofox_decide_row_state"), std::move(args));
 }
 
 unique_ptr<ParsedExpression> BuildCompiledScoringExpr(const InlineDecideHole &hole,
@@ -839,16 +898,16 @@ unique_ptr<ParsedExpression> BuildCompiledScoringExpr(const InlineDecideHole &ho
                                                       const string &explicit_model, bool local_only) {
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(std::move(target_expr));
-	args.push_back(ConstantExpression::String(hole.prompt));
+	args.push_back(MakeStringConstExpr(hole.prompt));
 	if (hole.kind != "binary") {
 		vector<unique_ptr<ParsedExpression>> list_elems;
 		for (const auto &oe : hole.option_exprs) {
 			list_elems.push_back(oe->Copy());
 		}
-		args.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), std::move(list_elems)));
+		args.push_back(make_uniq<FunctionExpression>(MakeCompatIdent("list_value"), std::move(list_elems)));
 	}
 	if (!explicit_model.empty()) {
-		auto m_arg = ConstantExpression::String(explicit_model);
+		auto m_arg = MakeStringConstExpr(explicit_model);
 		InlineSetExprAlias(*m_arg, "model");
 		args.push_back(std::move(m_arg));
 	}
@@ -859,8 +918,11 @@ unique_ptr<ParsedExpression> BuildCompiledScoringExpr(const InlineDecideHole &ho
 	}
 	const char *fn_name = hole.kind == "binary" ? "anofox_decide_probability"
 	                                            : (hole.kind == "choice" ? "anofox_decide_choice" : "anofox_decide_score");
-	return make_uniq<FunctionExpression>(Identifier(fn_name), std::move(args));
+	return make_uniq<FunctionExpression>(MakeCompatIdent(fn_name), std::move(args));
 }
+
+void ReplaceHolePlaceholdersInNode(QueryNode *node,
+                                   const unordered_map<string, unique_ptr<ParsedExpression>> &replacements);
 
 void ReplaceHolePlaceholdersInExpr(unique_ptr<ParsedExpression> &expr,
                                    const unordered_map<string, unique_ptr<ParsedExpression>> &replacements) {
@@ -876,6 +938,13 @@ void ReplaceHolePlaceholdersInExpr(unique_ptr<ParsedExpression> &expr,
 			expr = it->second->Copy();
 			InlineSetExprAlias(*expr, alias);
 			return;
+		}
+	}
+	if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
+		auto &sub_expr = expr->Cast<SubqueryExpression>();
+		auto *sub_stmt = InlineGetSubqueryStmtImpl(sub_expr, 0);
+		if (sub_stmt) {
+			ReplaceHolePlaceholdersInNode(sub_stmt->node.get(), replacements);
 		}
 	}
 	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
@@ -988,6 +1057,29 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 	}
 
 	auto &sn = node->Cast<SelectNode>();
+	auto walk_subqueries_in_expr = [&](auto &self, ParsedExpression *expr) -> void {
+		if (!expr) {
+			return;
+		}
+		if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
+			auto &sub_expr = expr->Cast<SubqueryExpression>();
+			auto *sub_stmt = InlineGetSubqueryStmtImpl(sub_expr, 0);
+			if (sub_stmt) {
+				WalkAndCollectSelectNodes(context, sub_stmt->node.get(), options, cte_rels, node_contexts, holes,
+				                          referenced_tables, seen_tables);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ParsedExpression &child) { self(self, &child); });
+	};
+	for (auto &e : sn.select_list) {
+		walk_subqueries_in_expr(walk_subqueries_in_expr, e.get());
+	}
+	walk_subqueries_in_expr(walk_subqueries_in_expr, sn.where_clause.get());
+	walk_subqueries_in_expr(walk_subqueries_in_expr, sn.having.get());
+	walk_subqueries_in_expr(walk_subqueries_in_expr, sn.qualify.get());
+	for (auto &g : sn.groups.group_expressions) {
+		walk_subqueries_in_expr(walk_subqueries_in_expr, g.get());
+	}
 	auto walk_table_ref = [&](auto &self, TableRef *ref) -> void {
 		if (!ref) {
 			return;
@@ -1016,6 +1108,9 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 			    "decide_compile_sql: no catalog tables found in FROM clause to resolve inline DECIDE expression");
 		}
 		for (const auto &b : nctx.bindings) {
+			if (nctx.columns.size() >= MAX_COLUMN_CHOICES_PER_NODE) {
+				break;
+			}
 			for (const auto &c : b.relation.columns) {
 				if (nctx.columns.size() >= MAX_COLUMN_CHOICES_PER_NODE) {
 					break;
@@ -1098,7 +1193,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 	unique_ptr<SelectStatement> stmt;
 	try {
 		if (sql.find(SENTINEL_INLINE_DECIDE) != string::npos) {
-			Parser parser(ParserOptions::Builtin());
+			Parser parser(MakeBuiltinParserOptions());
 			parser.ParseQuery(sql);
 			if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
 				result.status = "bind_error";
@@ -1123,7 +1218,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 							if (!targs.empty()) {
 								string inner_sql = ExtractConstStringOrEmpty(targs[0].get());
 								if (!inner_sql.empty()) {
-									Parser parser(ParserOptions::Builtin());
+									Parser parser(MakeBuiltinParserOptions());
 									parser.ParseQuery(inner_sql);
 									if (parser.statements.size() == 1 &&
 									    parser.statements[0]->type == StatementType::SELECT_STATEMENT) {
@@ -1207,7 +1302,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 		const bool local_only = options.local_only || (hole.has_local_only_override && hole.local_only_override);
 		auto entry = DecideResolveModel(context, "decide_compile_sql", model_id, from_setting, local_only);
 
-		if (hole.position == HolePosition::STANDALONE_PREDICATE) {
+		if (hole.position == HolePosition::STANDALONE_PREDICATE && !hole.on_expr) {
 			plan.structured_candidates = BuildStructuredCandidates(hole, nctx, options.reference_date_iso);
 			if (!plan.structured_candidates.empty()) {
 				DecideBatchRequest req;
@@ -1231,7 +1326,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 		if (!hole.on_expr) {
 			plan.has_col_choice = true;
 			const bool need_varchar = (hole.position != HolePosition::PROJECTION_OR_GROUP_INTENT);
-			// Put commented / prose string columns first so both real models and stub pick valid text columns.
+			// Order commented and non-PK string columns first in candidate options.
 			for (idx_t ci = 0; ci < nctx.columns.size(); ci++) {
 				const auto &cc = nctx.columns[ci];
 				if (need_varchar && cc.column.category != "string") {
@@ -1287,108 +1382,131 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 	vector<string> decision_entries;
 	double min_conf = 1.0;
 
-	for (idx_t hi = 0; hi < holes.size(); hi++) {
-		const auto &hole = holes[hi];
-		const auto &nctx = node_contexts[hole.node_id];
-		const auto &plan = plans[hi];
-		const string placeholder_key = HOLE_PLACEHOLDER_PREFIX + std::to_string(hole.hole_id);
+	try {
+		for (idx_t hi = 0; hi < holes.size(); hi++) {
+			const auto &hole = holes[hi];
+			const auto &nctx = node_contexts[hole.node_id];
+			const auto &plan = plans[hi];
+			const string placeholder_key = HOLE_PLACEHOLDER_PREFIX + std::to_string(hole.hole_id);
 
-		const string explicit_model = hole.model_override.empty() ? options.model : hole.model_override;
-		const bool local_only = options.local_only || (hole.has_local_only_override && hole.local_only_override);
-		auto pick_column_expr = [&](string &chosen_label, double &col_prob) -> unique_ptr<ParsedExpression> {
-			if (!plan.has_col_choice) {
-				chosen_label = hole.on_expr->ToString();
-				col_prob = 1.0;
-				return hole.on_expr->Copy();
-			}
-			if (plan.col_choice_options.empty()) {
-				chosen_label = "anofox_decide_row_state(...)";
-				col_prob = 1.0;
-				return BuildRowStateExpression(nctx);
-			}
-			const auto &ans = batch_answers[plan.col_choice_req_idx][0];
-			col_prob = std::isfinite(ans.probability) ? ans.probability : 1.0;
-			idx_t chosen_idx = 0;
-			for (idx_t oi = 0; oi < plan.col_choice_options.size(); oi++) {
-				if (plan.col_choice_options[oi] == ans.choice) {
-					chosen_idx = oi;
-					break;
+			const string explicit_model = hole.model_override.empty() ? options.model : hole.model_override;
+			const bool local_only = options.local_only || (hole.has_local_only_override && hole.local_only_override);
+			auto pick_column_expr = [&](string &chosen_label, double &col_prob) -> unique_ptr<ParsedExpression> {
+				if (!plan.has_col_choice) {
+					chosen_label = hole.on_expr->ToString();
+					col_prob = 1.0;
+					return hole.on_expr->Copy();
 				}
-			}
-			if ((plan.allow_multi_col && chosen_idx == plan.col_choice_indices.size()) ||
-			    plan.col_choice_indices.empty()) {
-				chosen_label = "anofox_decide_row_state(...)";
-				return BuildRowStateExpression(nctx);
-			}
-			if (chosen_idx >= plan.col_choice_indices.size()) {
-				chosen_idx = 0;
-			}
-			const auto &cc = nctx.columns[plan.col_choice_indices[chosen_idx]];
-			chosen_label = cc.qualified_sql;
-			return MakeColumnRefExpr(cc.qualifier, cc.column.name);
-		};
-
-		if (hole.position == HolePosition::STANDALONE_PREDICATE) {
-			vector<unique_ptr<ParsedExpression>> matched_preds;
-			unordered_set<string> matched_cols;
-			double struct_conf = 1.0;
-			if (plan.structured_req_count > 0) {
-				const auto &ans_vec = batch_answers[plan.structured_req_start];
-				const double struct_thresh = std::max(0.5, options.min_confidence - 0.10);
-				for (idx_t si = 0; si < plan.structured_candidates.size() && si < ans_vec.size(); si++) {
-					double p = ans_vec[si].probability;
-					if (std::isfinite(p) && p >= struct_thresh) {
-						const auto &sc = plan.structured_candidates[si];
-						if (matched_cols.insert(sc.col_key).second) {
-							matched_preds.push_back(ParseSingleExpressionSql(sc.sql_expr));
-							struct_conf = std::min(struct_conf, p);
-						}
+				if (plan.col_choice_options.empty()) {
+					chosen_label = "anofox_decide_row_state(...)";
+					col_prob = 1.0;
+					return BuildRowStateExpression(nctx);
+				}
+				const auto &ans = batch_answers[plan.col_choice_req_idx][0];
+				col_prob = std::isfinite(ans.probability) ? ans.probability : 1.0;
+				idx_t chosen_idx = 0;
+				bool matched = false;
+				for (idx_t oi = 0; oi < plan.col_choice_options.size(); oi++) {
+					if (plan.col_choice_options[oi] == ans.choice) {
+						chosen_idx = oi;
+						matched = true;
+						break;
 					}
 				}
-			}
-
-			if (!matched_preds.empty()) {
-				unique_ptr<ParsedExpression> combined = std::move(matched_preds[0]);
-				for (idx_t mi = 1; mi < matched_preds.size(); mi++) {
-					combined = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(combined),
-					                                            std::move(matched_preds[mi]));
+				if (!matched) {
+					if (plan.allow_multi_col) {
+						chosen_label = "anofox_decide_row_state(...)";
+						return BuildRowStateExpression(nctx);
+					}
+					throw InvalidInputException("decide_compile_sql: model returned unrecognized column option '%s'",
+					                            ans.choice);
 				}
-				const string pred_sql = combined->ToString();
-				result.slots.emplace_back("where_structured_" + std::to_string(hi), pred_sql);
-				decision_entries.push_back("structured_where:" + pred_sql);
-				min_conf = std::min(min_conf, struct_conf);
-				replacements[placeholder_key] = std::move(combined);
+				if ((plan.allow_multi_col && chosen_idx == plan.col_choice_indices.size()) ||
+				    plan.col_choice_indices.empty()) {
+					chosen_label = "anofox_decide_row_state(...)";
+					return BuildRowStateExpression(nctx);
+				}
+				const auto &cc = nctx.columns[plan.col_choice_indices[chosen_idx]];
+				chosen_label = cc.qualified_sql;
+				return MakeColumnRefExpr(cc.qualifier, cc.column.name);
+			};
+
+			if (hole.position == HolePosition::STANDALONE_PREDICATE) {
+				vector<unique_ptr<ParsedExpression>> matched_preds;
+				unordered_map<string, pair<double, string>> best_per_col;
+				vector<string> col_order;
+				double struct_conf = 1.0;
+				if (plan.structured_req_count > 0) {
+					const auto &ans_vec = batch_answers[plan.structured_req_start];
+					const double struct_thresh = std::max(0.5, options.min_confidence - 0.10);
+					for (idx_t si = 0; si < plan.structured_candidates.size() && si < ans_vec.size(); si++) {
+						double p = ans_vec[si].probability;
+						if (std::isfinite(p) && p >= struct_thresh) {
+							const auto &sc = plan.structured_candidates[si];
+							auto it = best_per_col.find(sc.col_key);
+							if (it == best_per_col.end()) {
+								best_per_col[sc.col_key] = {p, sc.sql_expr};
+								col_order.push_back(sc.col_key);
+							} else if (p > it->second.first) {
+								it->second = {p, sc.sql_expr};
+							}
+						}
+					}
+					for (const auto &ck : col_order) {
+						const auto &best = best_per_col[ck];
+						matched_preds.push_back(ParseSingleExpressionSql(best.second));
+						struct_conf = std::min(struct_conf, best.first);
+					}
+				}
+
+				if (!matched_preds.empty()) {
+					unique_ptr<ParsedExpression> combined = std::move(matched_preds[0]);
+					for (idx_t mi = 1; mi < matched_preds.size(); mi++) {
+						combined = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+						                                            std::move(combined), std::move(matched_preds[mi]));
+					}
+					const string pred_sql = combined->ToString();
+					result.slots.emplace_back("where_structured_" + std::to_string(hi), pred_sql);
+					decision_entries.push_back("structured_where:" + pred_sql);
+					min_conf = std::min(min_conf, struct_conf);
+					replacements[placeholder_key] = std::move(combined);
+				} else {
+					string chosen_label;
+					double col_p = 1.0;
+					auto target_expr = pick_column_expr(chosen_label, col_p);
+					auto prob_call = BuildCompiledScoringExpr(hole, std::move(target_expr), explicit_model, local_only);
+					auto cmp = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+					                                           std::move(prob_call),
+					                                           duckdb_compat::ParsedConstant(Value::DOUBLE(0.5)));
+					result.slots.emplace_back("where_semantic_" + std::to_string(hi), chosen_label);
+					decision_entries.push_back("semantic_where:" + chosen_label);
+					min_conf = std::min(min_conf, col_p);
+					replacements[placeholder_key] = std::move(cmp);
+				}
+			} else if (hole.position == HolePosition::PROJECTION_OR_GROUP_INTENT) {
+				string chosen_label;
+				double col_p = 1.0;
+				auto target_expr = pick_column_expr(chosen_label, col_p);
+				result.slots.emplace_back("column_intent_" + std::to_string(hi), chosen_label);
+				decision_entries.push_back("column_intent:" + chosen_label);
+				min_conf = std::min(min_conf, col_p);
+				replacements[placeholder_key] = std::move(target_expr);
 			} else {
 				string chosen_label;
 				double col_p = 1.0;
 				auto target_expr = pick_column_expr(chosen_label, col_p);
-				auto prob_call = BuildCompiledScoringExpr(hole, std::move(target_expr), explicit_model, local_only);
-				auto cmp = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
-				                                           std::move(prob_call),
-				                                           duckdb_compat::ParsedConstant(Value::DOUBLE(0.5)));
-				result.slots.emplace_back("where_semantic_" + std::to_string(hi), chosen_label);
-				decision_entries.push_back("semantic_where:" + chosen_label);
+				auto compiled_fn = BuildCompiledScoringExpr(hole, std::move(target_expr), explicit_model, local_only);
+				result.slots.emplace_back("target_" + std::to_string(hi), chosen_label);
+				decision_entries.push_back(hole.kind + ":" + chosen_label);
 				min_conf = std::min(min_conf, col_p);
-				replacements[placeholder_key] = std::move(cmp);
+				replacements[placeholder_key] = std::move(compiled_fn);
 			}
-		} else if (hole.position == HolePosition::PROJECTION_OR_GROUP_INTENT) {
-			string chosen_label;
-			double col_p = 1.0;
-			auto target_expr = pick_column_expr(chosen_label, col_p);
-			result.slots.emplace_back("column_intent_" + std::to_string(hi), chosen_label);
-			decision_entries.push_back("column_intent:" + chosen_label);
-			min_conf = std::min(min_conf, col_p);
-			replacements[placeholder_key] = std::move(target_expr);
-		} else {
-			string chosen_label;
-			double col_p = 1.0;
-			auto target_expr = pick_column_expr(chosen_label, col_p);
-			auto compiled_fn = BuildCompiledScoringExpr(hole, std::move(target_expr), explicit_model, local_only);
-			result.slots.emplace_back("target_" + std::to_string(hi), chosen_label);
-			decision_entries.push_back(hole.kind + ":" + chosen_label);
-			min_conf = std::min(min_conf, col_p);
-			replacements[placeholder_key] = std::move(compiled_fn);
 		}
+	} catch (const std::exception &ex) {
+		result.status = "bind_error";
+		result.bind_error = ex.what();
+		result.decisions_json = BuildDecisionsJson(result, scoped_stats.Summary(), decision_entries);
+		return result;
 	}
 
 	ReplaceHolePlaceholdersInNode(stmt->node.get(), replacements);

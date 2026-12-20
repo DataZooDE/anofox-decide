@@ -548,6 +548,11 @@ TEST_CASE("Inline DECIDE expressions PEG and 1.5.6 token-desugarer parity", "[de
 	CHECK(desugared2.find("anofox_decide_compile_sql(") != string::npos);
 	CHECK(desugared2.find("__anofox_inline_decide") != string::npos);
 
+	const string sql3 = "SELECT id FROM tickets WHERE DECIDE 'refund' WITH (model = 'x=y>=1', local_only = true) > 0.5";
+	const string desugared3 = DesugarDecideTemplateToSql(sql3);
+	CHECK(desugared3.find("model := 'x=y>=1'") != string::npos);
+	CHECK(desugared3.find("local_only := true") != string::npos);
+
 	if (!HasDecidePegDialectSupport()) {
 		return;
 	}

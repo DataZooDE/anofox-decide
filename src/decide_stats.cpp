@@ -101,6 +101,11 @@ DecideScopedStats::DecideScopedStats(DecideStatsCollector *target)
 }
 
 DecideScopedStats::~DecideScopedStats() {
+	if (prev_ && target_ == &owned_) {
+		for (const auto &entry : owned_.Entries()) {
+			prev_->Record(entry);
+		}
+	}
 	g_active_stats_collector = prev_;
 }
 

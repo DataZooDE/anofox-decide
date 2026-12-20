@@ -340,9 +340,6 @@ struct DecideSqlGlobalState : public GlobalTableFunctionState {
 };
 
 string EmbedMetricsInDecisionsJson(const string &decisions_json, const DecideEvalStats &stats) {
-	if (decisions_json.find("\"metrics\"") != string::npos) {
-		return decisions_json;
-	}
 	auto *doc = yyjson_read(decisions_json.data(), decisions_json.size(), 0);
 	if (!doc) {
 		return decisions_json;
@@ -353,7 +350,7 @@ string EmbedMetricsInDecisionsJson(const string &decisions_json, const DecideEva
 		return decisions_json;
 	}
 	auto *root = yyjson_mut_doc_get_root(mut_doc);
-	if (root && yyjson_mut_is_obj(root)) {
+	if (root && yyjson_mut_is_obj(root) && !yyjson_mut_obj_get(root, "metrics")) {
 		string mjson = DecideStatsToJson(stats);
 		auto *mdoc = yyjson_read(mjson.data(), mjson.size(), 0);
 		if (mdoc) {
@@ -382,23 +379,12 @@ InsertionOrderPreservingMap<string> DecideSqlToString(TableFunctionToStringInput
 }
 
 #if __has_include("duckdb/main/profiler/profiling_node.hpp")
-InsertionOrderPreservingMap<string> DecideSqlGetMetrics(TableFunctionGetMetricsInput &input) {
-	InsertionOrderPreservingMap<string> result;
+void DecideSqlGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!input.global_state) {
-		return result;
+		return;
 	}
 	const auto &gstate = input.global_state->Cast<DecideSqlGlobalState>();
-	if (gstate.eval_stats.batches > 0 || gstate.eval_stats.questions_total > 0) {
-		result["Model"] = gstate.eval_stats.model_id;
-		result["Device"] = gstate.eval_stats.device;
-		result["Model Calls"] = StringUtil::Format("%lld batches (%lld questions, %lld deduped)",
-		                                           gstate.eval_stats.batches, gstate.eval_stats.questions_total,
-		                                           gstate.eval_stats.questions_deduped);
-		result["Inference Time"] = StringUtil::Format("%.2f ms", gstate.eval_stats.inference_ms);
-		result["Tokens"] = StringUtil::Format("%lld in / %lld out", gstate.eval_stats.input_tokens,
-		                                      gstate.eval_stats.output_tokens);
-	}
-	return result;
+	PopulateDecideExplainMetrics(input.operator_metrics, gstate.eval_stats);
 }
 #endif
 

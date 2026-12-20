@@ -233,3 +233,115 @@ TEST_CASE("DECIDE SQL (...) and inline DECIDE PEG syntax work end-to-end when PE
 	REQUIRE(c_exec);
 	CHECK(c_exec->size() == 2);
 }
+
+TEST_CASE("Inline DECIDE ON expr in projection & predicate, thousands numbers, subqueries, and EXPLAIN ANALYZE metrics",
+          "[anofox_decide][decide_inline_compile]") {
+	InlineCompileTestDB tdb;
+
+	// P0 #1: DECIDE '...' ON <expr> in SELECT projection must emit anofox_decide_probability, not bare column
+	auto proj_res = tdb.con.Query(
+	    "SELECT sql, status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT id, DECIDE 'mentions duplicate charge' ON text AS p_dup FROM tickets$$, model := 'stub')");
+	REQUIRE(!proj_res->HasError());
+	auto pc = proj_res->Fetch();
+	REQUIRE(pc);
+	CHECK(pc->GetValue(1, 0).ToString() == "ok");
+	CHECK(pc->GetValue(2, 0).GetValue<bool>() == true);
+	CHECK_THAT(pc->GetValue(0, 0).ToString(), Contains("anofox_decide_probability(\"text\""));
+
+	// P0 #2: WHERE DECIDE '...' ON <expr> (without threshold) must emit >= 0.5
+	auto pred_res = tdb.con.Query(
+	    "SELECT sql, status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT id FROM tickets WHERE DECIDE 'mentions duplicate charge' ON text$$, model := 'stub')");
+	REQUIRE(!pred_res->HasError());
+	auto prc = pred_res->Fetch();
+	REQUIRE(prc);
+	CHECK(prc->GetValue(1, 0).ToString() == "ok");
+	CHECK(prc->GetValue(2, 0).GetValue<bool>() == true);
+	CHECK_THAT(prc->GetValue(0, 0).ToString(), Contains("anofox_decide_probability(\"text\""));
+	CHECK_THAT(prc->GetValue(0, 0).ToString(), Contains(">= "));
+	CHECK_THAT(prc->GetValue(0, 0).ToString(), Contains("0.5"));
+
+	// P0 #4: Thousands-separated number "1,500" must compile to > 1500 (not > 1)
+	MockInlineSystemOneServer server([](const std::string &body) {
+		if (body.find("\"col_") != std::string::npos) {
+			return R"JSON({"model":"mock_m","answers":{"col_0":{"type":"choice","choice":"orders.ship_country (VARCHAR, text/prose column)","probabilities":{"orders.ship_country (VARCHAR, text/prose column)":0.9,"MULTI_COLUMN_ROW (multiple columns combined)":0.1}}},"usage":{"prompt_tokens":10,"completion_tokens":2}})JSON";
+		}
+		return R"JSON({"model":"mock_m","answers":{"struct_0":{"type":"noul","noul":0.05},"struct_1":{"type":"noul","noul":0.95}},"usage":{"prompt_tokens":20,"completion_tokens":3,"cost":0.001}})JSON";
+	});
+	REQUIRE(!tdb.con.Query("SET anofox_decide_allow_remote = true")->HasError());
+	REQUIRE(!tdb.con.Query("CREATE SECRET mock_sec2 (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1')")->HasError());
+	REQUIRE(!tdb.con.Query("SELECT decide_register_model('mock_m', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" +
+	                       std::to_string(server.Port()) + "'})")->HasError());
+
+	auto num_res = tdb.con.Query(
+	    "SELECT sql, status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT order_id FROM orders WHERE DECIDE 'freight over 1,500'$$, model := 'mock_m')");
+	REQUIRE(!num_res->HasError());
+	auto nc = num_res->Fetch();
+	REQUIRE(nc);
+	CHECK(nc->GetValue(1, 0).ToString() == "ok");
+	CHECK(nc->GetValue(2, 0).GetValue<bool>() == true);
+	CHECK_THAT(nc->GetValue(0, 0).ToString(), Contains("1500"));
+
+	// P0 #3: EXPLAIN (ANALYZE, FORMAT JSON) on BOTH decide_compile_sql and decide_sql emits full metrics
+	auto collect_text = [](QueryResult &r) {
+		string out;
+		while (auto ch = r.Fetch()) {
+			for (idx_t row = 0; row < ch->size(); row++) {
+				for (idx_t col = 0; col < ch->ColumnCount(); col++) {
+					out += ch->GetValue(col, row).ToString() + "\n";
+				}
+			}
+		}
+		return out;
+	};
+
+	auto ea_compile = tdb.con.Query(
+	    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_compile_sql("
+	    "$$SELECT order_id FROM orders WHERE DECIDE 'freight over 1,500'$$, model := 'mock_m')");
+	REQUIRE(!ea_compile->HasError());
+	const string ea_compile_txt = collect_text(*ea_compile);
+	CHECK_THAT(ea_compile_txt, Contains("Model Calls"));
+	CHECK_THAT(ea_compile_txt, Contains("Inference Time"));
+	CHECK_THAT(ea_compile_txt, Contains("Tokens"));
+	CHECK_THAT(ea_compile_txt, Contains("Device"));
+	CHECK_THAT(ea_compile_txt, Contains("Estimated Cost"));
+
+	auto ea_sql = tdb.con.Query(
+	    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM decide_sql("
+	    "$$Count orders$$, $$FROM orders SELECT ?agg[COUNT, MAX](order_id)$$, model := 'stub', verify := false)");
+	REQUIRE(!ea_sql->HasError());
+	const string ea_sql_txt = collect_text(*ea_sql);
+	CHECK_THAT(ea_sql_txt, Contains("Model Calls"));
+	CHECK_THAT(ea_sql_txt, Contains("Inference Time"));
+	CHECK_THAT(ea_sql_txt, Contains("Tokens"));
+	CHECK_THAT(ea_sql_txt, Contains("Device"));
+	CHECK_THAT(ea_sql_txt, Contains("Estimated Cost"));
+
+	// P1 #9: SubqueryExpression & FROM (SELECT ...) subquery & JOIN ON error
+	auto sub_expr_res = tdb.con.Query(
+	    "SELECT sql, status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT id FROM tickets WHERE id IN (SELECT id FROM tickets WHERE DECIDE 'refund' ON text > 0.5)$$, model := 'stub')");
+	REQUIRE(!sub_expr_res->HasError());
+	auto sec = sub_expr_res->Fetch();
+	CHECK(sec->GetValue(1, 0).ToString() == "ok");
+	CHECK(sec->GetValue(2, 0).GetValue<bool>() == true);
+	CHECK_THAT(sec->GetValue(0, 0).ToString(), Contains("anofox_decide_probability"));
+
+	auto from_sub_res = tdb.con.Query(
+	    "SELECT sql, status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT sub.text FROM (SELECT text FROM tickets) AS sub WHERE DECIDE 'refund' > 0.5$$, model := 'stub')");
+	REQUIRE(!from_sub_res->HasError());
+	auto fsc = from_sub_res->Fetch();
+	CHECK(fsc->GetValue(1, 0).ToString() == "ok");
+	CHECK(fsc->GetValue(2, 0).GetValue<bool>() == true);
+
+	auto join_on_res = tdb.con.Query(
+	    "SELECT status, bind_ok FROM decide_compile_sql("
+	    "$$SELECT t.id FROM tickets t JOIN orders o ON DECIDE 'same' > 0.5$$, model := 'stub')");
+	REQUIRE(!join_on_res->HasError());
+	auto joc = join_on_res->Fetch();
+	CHECK(joc->GetValue(0, 0).ToString() == "bind_error");
+	CHECK(joc->GetValue(1, 0).GetValue<bool>() == false);
+}

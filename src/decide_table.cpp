@@ -844,6 +844,7 @@ InsertionOrderPreservingMap<string> DecideTableToString(TableFunctionToStringInp
 	return result;
 }
 
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
 void DecideTableGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!input.global_state) {
 		return;
@@ -851,6 +852,7 @@ void DecideTableGetMetrics(TableFunctionGetMetricsInput &input) {
 	auto &gstate = input.global_state->Cast<DecideTableGlobalState>();
 	PopulateDecideExplainMetrics(input.operator_metrics, gstate.stats.Summary());
 }
+#endif
 
 } // namespace
 
@@ -953,7 +955,11 @@ void RegisterDecideTableFunctions(ExtensionLoader &loader) {
 			TableFunction tf(std::move(types), DECIDE_GUARD(DecideTableScan), DECIDE_GUARD(DecideTableBind),
 			                 DecideTableInitGlobal, DecideTableInitLocal);
 			tf.in_out_function = DECIDE_GUARD(DecideTableInOut);
+#if __has_include("duckdb/main/profiler/profiling_node.hpp")
 			AttachDecideExplainHooks(tf, DecideTableToString, DecideTableGetMetrics, nullptr);
+#else
+			AttachDecideExplainHooks(tf, DecideTableToString, nullptr, nullptr);
+#endif
 			duckdb_compat::AddNamedParameter(tf, "model", V);
 			duckdb_compat::AddNamedParameter(tf, "local_only", B);
 			set.AddFunction(std::move(tf));

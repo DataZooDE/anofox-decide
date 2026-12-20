@@ -274,7 +274,7 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - **Structured `WHERE DECIDE '...'`**: resolves against `FROM` columns, `ENUM`s, `DATE` spans, and sampled values into a pure-SQL `WHERE` predicate (zero per-row model calls at execution time).
 - **Semantic `WHERE DECIDE '...' > 0.75`, `DECIDE CHOICE`, `DECIDE SCORE`**: honors explicit `ON <expr>`, or resolves the concrete target column (e.g. `tickets.text`) via a compile-time `choice` over `FROM` columns.
 - **Inspect vs execute**: wrap in `DECIDE SQL (<SELECT ...>)` (or call `decide_compile_sql(...)`) to inspect the concrete compiled SQL without executing; run the `SELECT` directly (or call `decide_compile_query(...)`) to execute it.
-- **Catalog & observability**: `decide_catalog()` exposes the live metadata feeding compilation; `EXPLAIN` performs 0 model calls; `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
+- **Catalog & observability**: `decide_catalog()` exposes the live metadata feeding compilation; `EXPLAIN DECIDE SQL (...)` and `EXPLAIN SELECT * FROM decide_compile_sql(...)` perform 0 model calls (whereas direct `SELECT ... WHERE DECIDE '...'` uses `bind_replace` and compiles at bind time because DuckDB requires the output schema during bind); `EXPLAIN ANALYZE` and `decide_stats()` surface runtime batches, tokens, latency, device, and cost.
 
 ## Several questions at once
 
