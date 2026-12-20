@@ -213,6 +213,10 @@ SELECT row_id, rule_name, verdict, probability FROM decide_check(
     [{'name': 'refund_req', 'rule': 'Customer requests a refund', 'min_p': 0.70}],
     review_margin := 0.10
 );
+
+-- Semantic 1-to-1 schema mapping & messy CSV/Parquet ingestion:
+SELECT source_col, target_col, confidence, status FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices');
+INSERT INTO invoices SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices');
 ```
 
 Or compose modular SQL-first parts with automatic FK/Steiner bridging (`DECIDE ... PARTS (...) [COMBINE (...)]` or `CHOOSE (...)`):

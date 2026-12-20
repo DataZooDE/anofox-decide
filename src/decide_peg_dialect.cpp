@@ -965,6 +965,78 @@ static arena_ptr<TransformProcess> TransformDecideCheckSelectAtomSubqueryProcess
 	                                                         TransformDecideCheckSelectAtomSubqueryExpr);
 }
 
+static arena_ptr<TransformResultValue> BuildDecideMapSelectAtom(PEGTransformer &transformer, ListParseResult &list_pr,
+                                                                const string &source_str) {
+	const bool is_sql = list_pr.Child<OptionalParseResult>(2).HasResult();
+	auto target_qname = transformer.Transform<QualifiedName>(list_pr, 6);
+
+	vector<FunctionArgument> fn_args;
+	fn_args.emplace_back(ConstantExpression::String(source_str));
+	fn_args.emplace_back(ConstantExpression::String(QualifiedNameToString(target_qname)));
+
+	auto &with_opt = list_pr.Child<OptionalParseResult>(7);
+	if (with_opt.HasResult()) {
+		auto &with_list = with_opt.GetResult().Cast<ListParseResult>();
+		auto &inner_list = PEGTransformerFactory::ExtractResultFromParens(with_list.GetChild(1));
+		auto opt_prs = PEGTransformerFactory::ExtractParseResultsFromList(inner_list);
+		for (auto &opt_pr : opt_prs) {
+			fn_args.push_back(transformer.Transform<FunctionArgument>(opt_pr.get()));
+		}
+	}
+
+	auto tf_ref = make_uniq<TableFunctionRef>();
+	tf_ref->function = make_uniq<FunctionExpression>(
+	    Identifier(is_sql ? "anofox_decide_map_columns" : "anofox_decide_map"), std::move(fn_args));
+
+	auto select_node = make_uniq<SelectNode>();
+	select_node->select_list.push_back(make_uniq<StarExpression>());
+	select_node->from_table = std::move(tf_ref);
+
+	auto map_stmt = make_uniq<SelectStatement>();
+	map_stmt->node = std::move(select_node);
+	return transformer.MakeResult<unique_ptr<SelectStatement>>(std::move(map_stmt));
+}
+
+static arena_ptr<TransformResultValue> TransformDecideMapSelectAtomTableExpr(PEGTransformer &transformer,
+                                                                               ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto qname = transformer.Transform<QualifiedName>(list_pr, 4);
+	return BuildDecideMapSelectAtom(transformer, list_pr, QualifiedNameToString(qname));
+}
+
+static arena_ptr<TransformProcess> TransformDecideMapSelectAtomTableProcess(PEGTransformer &transformer,
+                                                                              ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideMapSelectAtomTableExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideMapSelectAtomSqlExpr(PEGTransformer &transformer,
+                                                                             ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	const string source_str = transformer.Transform<string>(list_pr, 4);
+	return BuildDecideMapSelectAtom(transformer, list_pr, source_str);
+}
+
+static arena_ptr<TransformProcess> TransformDecideMapSelectAtomSqlProcess(PEGTransformer &transformer,
+                                                                            ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideMapSelectAtomSqlExpr);
+}
+
+static arena_ptr<TransformResultValue> TransformDecideMapSelectAtomSubqueryExpr(PEGTransformer &transformer,
+                                                                                  ParseResult &parse_result) {
+	auto &list_pr = parse_result.Cast<ListParseResult>();
+	auto &inner_pr = PEGTransformerFactory::ExtractResultFromParens(list_pr.GetChild(4));
+	auto inner_stmt = transformer.Transform<unique_ptr<SelectStatement>>(inner_pr);
+	return BuildDecideMapSelectAtom(transformer, list_pr, inner_stmt->ToString());
+}
+
+static arena_ptr<TransformProcess> TransformDecideMapSelectAtomSubqueryProcess(PEGTransformer &transformer,
+                                                                                 ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result,
+	                                                         TransformDecideMapSelectAtomSubqueryExpr);
+}
+
 static arena_ptr<TransformResultValue> TransformDecideCheckRuleEntryExpr(PEGTransformer &transformer,
                                                                          ParseResult &parse_result) {
 	auto &list_pr = parse_result.Cast<ListParseResult>();
@@ -1530,6 +1602,18 @@ public:
 		g.PrependChoice("SelectAtom", "DecideCheckSelectAtomSubquery");
 		g.PrependChoice("SelectAtom", "DecideCheckSelectAtomSql");
 		g.PrependChoice("SelectAtom", "DecideCheckSelectAtomTable");
+		g.AddRule("DecideMapSelectAtomTable <- 'DECIDE' 'MAP' DecideSqlFlag? 'FROM' "
+		          "QualifiedName 'INTO' QualifiedName DecideWithOptions?",
+		          TransformDecideMapSelectAtomTableProcess);
+		g.AddRule("DecideMapSelectAtomSql <- 'DECIDE' 'MAP' DecideSqlFlag? 'FROM' "
+		          "StringLiteral 'INTO' QualifiedName DecideWithOptions?",
+		          TransformDecideMapSelectAtomSqlProcess);
+		g.AddRule("DecideMapSelectAtomSubquery <- 'DECIDE' 'MAP' DecideSqlFlag? 'FROM' "
+		          "Parens(SelectStatementInternal) 'INTO' QualifiedName DecideWithOptions?",
+		          TransformDecideMapSelectAtomSubqueryProcess);
+		g.PrependChoice("SelectAtom", "DecideMapSelectAtomSubquery");
+		g.PrependChoice("SelectAtom", "DecideMapSelectAtomSql");
+		g.PrependChoice("SelectAtom", "DecideMapSelectAtomTable");
 		g.AddRule("DecideEmptyOpt <- 'NO_SUCH_DECIDE_KW'?");
 		g.ReplaceRule("SelectStatement <- SelectStatementInternal DecideEmptyOpt",
 		              TransformDecideTopSelectStatementProcess);

@@ -627,3 +627,48 @@ TEST_CASE("DECIDE CHECK PEG dialect rules", "[decide_peg_dialect][anofox_decide]
 		CHECK(sql.find("no_pii") != string::npos);
 	}
 }
+
+TEST_CASE("DECIDE MAP PEG dialect rules", "[decide_peg_dialect][anofox_decide]") {
+	if (!HasDecidePegDialectSupport()) {
+		SUCCEED("PEG DialectExtension not present on this DuckDB line");
+		return;
+	}
+	DuckDB db(nullptr);
+	RegisterDecidePegDialect(*db.instance);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET current_dialect = 'decide'"));
+
+	SECTION("Contextual keyword safety for tables and columns named map / into") {
+		auto s1 = ParseToSql(*con.context, "SELECT \"map\", \"into\" FROM \"map\"");
+		CHECK(s1.find("SELECT") != string::npos);
+		auto s2 = ParseToSql(*con.context, "SELECT map FROM map WHERE map = 'ok'");
+		CHECK(s2.find("SELECT") != string::npos);
+	}
+
+	SECTION("DECIDE MAP FROM file INTO target WITH options") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE MAP FROM 'examples/data/vendor_export_de.csv' INTO invoices "
+		                      "WITH (min_confidence = 0.70, allow_partial = true)");
+		CHECK(sql.find("anofox_decide_map(") != string::npos);
+		CHECK(sql.find("'examples/data/vendor_export_de.csv'") != string::npos);
+		CHECK(sql.find("'invoices'") != string::npos);
+		CHECK(sql.find("min_confidence := 0.70") != string::npos);
+		CHECK(sql.find("allow_partial := true") != string::npos);
+	}
+
+	SECTION("DECIDE MAP SQL FROM table INTO schema.target") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE MAP SQL FROM staging.vendor_raw INTO main.invoices");
+		CHECK(sql.find("anofox_decide_map_columns(") != string::npos);
+		CHECK(sql.find("'staging.vendor_raw'") != string::npos);
+		CHECK(sql.find("'main.invoices'") != string::npos);
+	}
+
+	SECTION("DECIDE MAP FROM (SELECT ...) subquery INTO target") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE MAP FROM (SELECT RechnungsNr, Brutto_EUR FROM vendor_raw) INTO invoices");
+		CHECK(sql.find("anofox_decide_map(") != string::npos);
+		CHECK(sql.find("RechnungsNr") != string::npos);
+		CHECK(sql.find("'invoices'") != string::npos);
+	}
+}

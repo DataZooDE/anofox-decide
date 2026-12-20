@@ -52,6 +52,8 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_stats()` | table | inspect last-query and cumulative session telemetry (batches, questions, dedup hits, tokens, latency, device, cost) |
 | `decide_check(source[, rules][, ...])` | table | audit a table, view, or `SELECT` query against semantic policy rules (`pass`/`review`/`fail`) in batched calls; omits `rules` to derive them from `COMMENT ON COLUMN` |
 | `decide_check_summary(source[, rules][, ...])` | table | aggregate `decide_check` results per rule (`total_rows`, `pass_count`, `review_count`, `fail_count`, `pass_rate`, `worst_row_id`); tagged `anofox.family = 'decide'` |
+| `decide_map_columns(source, target[, ...])` | table | audit & generate verified 1-to-1 Hungarian schema mapping (`source_col`, `target_col`, `confidence`, `status`, `cast_sql`, `projected_sql`) |
+| `decide_map(source, target[, ...])` | table | execute verified 1-to-1 `TRY_CAST` schema mapping projection via `bind_replace` (`INSERT INTO target SELECT * FROM decide_map(...)`) |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 
@@ -302,6 +304,24 @@ FROM decide_check_summary('tickets', MAP {'refund_req': 'Customer requests a ref
 - **Catalog-comment mode**: omit `rules` (`DECIDE CHECK ON expenses;` or `decide_check('expenses')`) to automatically derive rules from `COMMENT ON COLUMN` metadata and auto-detect `PRIMARY KEY` as `id_col`.
 - **Refusals and guardrails**: model refusals (or non-finite probabilities) classify as `verdict = 'review'` with `probability = NULL` and are excluded from `mean_probability` and `worst_row_id`. `max_rows` (default `10000`) enforces a strict upper bound rather than silently truncating: sources exceeding `max_rows` raise an error with a `Fix:` hint.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE CHECK [SUMMARY] [SQL] ON <source> [WITH (...)] [(rule_name 'rule' [(min_p = ..., max_p = ..., column = ...)], ...)]` requires DuckDB 2.0+ (`SET current_dialect = 'decide'`); DuckDB 1.5.x uses `decide_check(...)` / `decide_check_summary(...)`. `EXPLAIN` performs 0 model calls and reports `Model`, `Provider/Device`, `Local Only`, `Source`, and `Rules`.
+
+### Semantic Schema Mapping (`DECIDE MAP`, `decide_map_columns`, `decide_map`)
+
+Map messy multilingual CSV/Parquet/JSON files, tables, or `SELECT` queries onto any canonical DuckDB target table using calibrated column-level choices + type/ENUM log-priors + exact Kuhn-Munkres (Hungarian) 1-to-1 bipartite matching:
+
+```sql
+-- Inspect the proposed 1-to-1 mapping & projected_sql:
+SELECT source_col, target_col, confidence, status, projected_sql
+FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', min_confidence := 0.70);
+
+-- Execute verified TRY_CAST projection directly into target:
+INSERT INTO invoices
+SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', min_confidence := 0.70);
+```
+
+- **Named parameters**: `sample_rows` (default `10`, bounded `1..100`), `min_confidence` (default `0.70`), `allow_partial` (default `false`; when `true`, skips `needs_review` / optional unfilled target columns), `model`, `local_only`.
+- **Statuses & guardrails**: `mapped` (`p >= min_confidence`), `needs_review` (`0.40 <= p < min_confidence`), `unmapped` (`NONE` or `p < 0.40`), and `missing_required` (`NOT NULL` target column without `DEFAULT` that received no `mapped` source column). `decide_map` raises an actionable `Fix:` error on `missing_required`, `needs_review` (unless `allow_partial := true`), or zero mapped columns.
+- **PEG dialect (DuckDB 2.0+)**: `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (...)]`. `EXPLAIN DECIDE MAP SQL ...` performs 0 model calls.
 
 ## Several questions at once
 
