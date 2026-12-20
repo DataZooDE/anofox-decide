@@ -116,6 +116,11 @@ SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy'
 ----
 <REGEX>:.*min_confidence.*
 
+query I
+SELECT count(*) FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', min_confidence := 0.0, model := 'stub');
+----
+4
+
 statement error
 SELECT * FROM decide_classify_tree('support_tickets', 'text', 'support_taxonomy', max_depth := 99, model := 'stub');
 ----

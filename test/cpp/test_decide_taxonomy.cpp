@@ -483,6 +483,49 @@ TEST_CASE("decide_classify_tree early abstention and refusal handling", "[anofox
 		REQUIRE(duckdb_compat::ResultValue(*res, 3, 0).GetValue<bool>() == true);
 	}
 
+	SECTION("Beam width >= 2 recovers confident leaf when beam 1 abstains early") {
+		MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+			if (opts.size() == 3 && opts[0].rfind("Billing", 0) == 0) {
+				// Sums to 1.00: Billing=0.50, Account=0.45, Tech=0.05
+				return std::make_pair(false, std::vector<std::pair<std::string, double>> {
+				                                 {opts[0], 0.50}, {opts[1], 0.45}, {opts[2], 0.05}});
+			}
+			if (opts.size() == 2 && opts[0].rfind("Refunds", 0) == 0) {
+				// 0.50 * 0.50 = 0.25 < 0.40 -> beam 1 abstains early, retaining 0.50
+				return std::make_pair(
+				    false, std::vector<std::pair<std::string, double>> {{opts[0], 0.50}, {opts[1], 0.50}});
+			}
+			if (opts.size() == 2 && opts[0].rfind("Login", 0) == 0) {
+				// 0.45 * 0.95 = 0.4275 >= 0.40 -> beam 2 reaches confident leaf (0.4275 < 0.50)
+				return std::make_pair(
+				    false, std::vector<std::pair<std::string, double>> {{opts[0], 0.95}, {opts[1], 0.05}});
+			}
+			return std::make_pair(true, std::vector<std::pair<std::string, double>> {});
+		});
+
+		DuckDB db(nullptr);
+		Connection con(db);
+		RegisterMockModel(con, "mock_tax", svr.Port(), "openai");
+		con.Query("CREATE TABLE tickets (id VARCHAR PRIMARY KEY, text VARCHAR)");
+		con.Query("INSERT INTO tickets VALUES ('T1', 'Cannot log in to billing portal')");
+		con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+		con.Query("INSERT INTO tax VALUES "
+		          "('billing', NULL, 'Billing'), ('account', NULL, 'Account'), ('tech', NULL, 'Tech'), "
+		          "('refunds', 'billing', 'Refunds'), ('invoices', 'billing', 'Invoices'), "
+		          "('login', 'account', 'Login'), ('seats', 'account', 'Seats')");
+
+		auto res = con.Query(
+		    "SELECT leaf_id, path, confidence, abstained FROM decide_classify_tree("
+		    "'tickets', 'text', 'tax', beam_width := 2, min_confidence := 0.40, model := 'mock_tax')");
+		INFO(res->GetError());
+		REQUIRE(!res->HasError());
+		REQUIRE(res->RowCount() == 1);
+		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "login");
+		REQUIRE(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "Account > Login");
+		REQUIRE(duckdb_compat::ResultValue(*res, 2, 0).GetValue<double>() == Approx(0.4275).epsilon(1e-4));
+		REQUIRE(duckdb_compat::ResultValue(*res, 3, 0).GetValue<bool>() == false);
+	}
+
 	SECTION("Refusal at level 2 preserves parent beam with abstained = true") {
 		MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
 			if (opts.size() == 2 && opts[0].rfind("Billing", 0) == 0) {
@@ -532,12 +575,24 @@ TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection,
 	con.Query("CREATE TABLE tax (node_id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
 	con.Query("INSERT INTO tax VALUES ('billing', NULL, 'Billing'), ('tech', NULL, 'Technical')");
 
-	SECTION("max_rows guardrail rejects oversized source") {
+	SECTION("max_rows guardrail rejects oversized source with 0 model calls") {
+		svr.ResetHits();
 		auto res = con.Query(
 		    "SELECT * FROM decide_classify_tree('tickets', 'text', 'tax', max_rows := 2, model := 'mock_tax')");
 		REQUIRE(res->HasError());
 		REQUIRE_THAT(res->GetError(), Contains("max_rows"));
 		REQUIRE_THAT(res->GetError(), Contains("Fix:"));
+		REQUIRE(svr.Hits() == 0);
+
+		// Also verify > STANDARD_VECTOR_SIZE (2048) fails preflight with 0 model calls.
+		con.Query("CREATE TABLE big_tickets AS SELECT 'T' || i::VARCHAR AS id, 'text ' || i::VARCHAR AS text "
+		          "FROM range(2050) tbl(i)");
+		svr.ResetHits();
+		auto res_big = con.Query(
+		    "SELECT * FROM decide_classify_tree('big_tickets', 'text', 'tax', max_rows := 2049, model := 'mock_tax')");
+		REQUIRE(res_big->HasError());
+		REQUIRE_THAT(res_big->GetError(), Contains("max_rows"));
+		REQUIRE(svr.Hits() == 0);
 	}
 
 	SECTION("TEMP table rejected with actionable Fix message") {
@@ -556,6 +611,18 @@ TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection,
 		auto r2 = con.Query(
 		    "SELECT * FROM decide_classify_tree('tickets', 'text', 'tax; DROP TABLE tax', model := 'stub')");
 		REQUIRE(r2->HasError());
+	}
+
+	SECTION("EXPLAIN resolves default model from setting and makes 0 model calls") {
+		con.Query("SET anofox_decide_model = 'mock_tax'");
+		svr.ResetHits();
+		auto exp_def = con.Query("EXPLAIN SELECT * FROM decide_classify_tree('tickets', 'text', 'tax')");
+		REQUIRE(!exp_def->HasError());
+		REQUIRE(svr.Hits() == 0);
+		const std::string plan_def = duckdb_compat::ResultValue(*exp_def, 1, 0).ToString();
+		REQUIRE_THAT(plan_def, Contains("mock_tax"));
+		REQUIRE_THAT(plan_def, !Contains("(default)"));
+		REQUIRE_THAT(plan_def, !Contains("(unresolved)"));
 	}
 
 	SECTION("EXPLAIN makes 0 model calls and EXPLAIN ANALYZE + decide_stats work") {

@@ -345,6 +345,7 @@ struct DecideTaxonomyGlobalState : public GlobalTableFunctionState {
 	unique_ptr<Connection> conn;
 	unique_ptr<QueryResult> query_res;
 	idx_t global_row_idx = 0;
+	idx_t total_rows = 0;
 	std::atomic<idx_t> rows_scored {0};
 	std::atomic<bool> scan_finished {false};
 	vector<ClassifiedRowOut> out_buffer;
@@ -527,7 +528,9 @@ struct ExpandTask {
 	BeamCandidate parent;
 	vector<idx_t> children;
 	vector<string> options;
+	vector<string> base_options;
 	unordered_map<string, idx_t> opt_to_child;
+	unordered_map<string, idx_t> base_opt_to_first_child;
 };
 
 void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind, DecideTaxonomyGlobalState &gstate,
@@ -591,13 +594,17 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				unordered_set<string> used_opts;
 				for (idx_t cidx : children) {
 					const auto &cnode = tax.nodes[cidx];
-					string opt = cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
+					string base_opt =
+					    cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
+					t.base_opt_to_first_child.emplace(base_opt, cidx);
+					string opt = base_opt;
 					if (!used_opts.insert(opt).second) {
 						opt += " [" + cnode.id + "]";
 						used_opts.insert(opt);
 					}
 					t.opt_to_child.emplace(opt, cidx);
 					t.options.push_back(std::move(opt));
+					t.base_options.push_back(std::move(base_opt));
 				}
 				tasks.push_back(std::move(t));
 			}
@@ -627,8 +634,22 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				answers = DecideEvaluateBatch(context, requests, "decide_classify_tree");
 			}
 
+			if (answers.size() != tasks.size()) {
+				throw InvalidInputException(
+				    DecideMsg("decide_classify_tree",
+				              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
+				                  ") returned " + std::to_string(answers.size()) + " answers for " +
+				                  std::to_string(tasks.size()) + " requests"));
+			}
+
 			for (size_t ti = 0; ti < tasks.size(); ti++) {
 				const auto &t = tasks[ti];
+				if (answers[ti].empty()) {
+					throw InvalidInputException(
+					    DecideMsg("decide_classify_tree",
+					              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
+					                  ") returned empty answer vector for task " + std::to_string(ti)));
+				}
 				const DecideAnswer &ans = answers[ti][0];
 				if (ans.refused || ans.distribution.empty()) {
 					BeamCandidate abst = t.parent;
@@ -642,7 +663,7 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				unordered_map<string, double> prob_by_opt;
 				for (const auto &kv : ans.distribution) {
 					if (std::isfinite(kv.second) && kv.second >= 0.0) {
-						prob_by_opt[kv.first] = kv.second;
+						prob_by_opt[kv.first] = std::min(1.0, kv.second);
 					}
 				}
 				if (prob_by_opt.empty()) {
@@ -656,18 +677,33 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				double best_child_p = -1.0;
 				vector<std::pair<idx_t, std::pair<double, double>>> expanded; // (cidx, (p_new, p_child))
 				expanded.reserve(t.children.size());
-				for (const auto &opt : t.options) {
+				unordered_set<string> used_base_fallback;
+				for (size_t oi = 0; oi < t.options.size(); oi++) {
+					const auto &opt = t.options[oi];
 					auto oit = t.opt_to_child.find(opt);
 					auto pit = prob_by_opt.find(opt);
-					if (oit == t.opt_to_child.end() || pit == prob_by_opt.end()) {
-						continue;
+					idx_t target_cidx = 0;
+					if (oit != t.opt_to_child.end() && pit != prob_by_opt.end()) {
+						target_cidx = oit->second;
+					} else {
+						// Fallback: if duplicate sibling labels were [id]-suffixed and the model echoed
+						// the plain un-suffixed label, assign it deterministically to the first matching child.
+						const auto &base_opt = t.base_options[oi];
+						auto bpit = prob_by_opt.find(base_opt);
+						auto bcit = t.base_opt_to_first_child.find(base_opt);
+						if (bpit == prob_by_opt.end() || bcit == t.base_opt_to_first_child.end() ||
+						    !used_base_fallback.insert(base_opt).second) {
+							continue;
+						}
+						pit = bpit;
+						target_cidx = bcit->second;
 					}
 					const double p_child = pit->second;
 					const double p_new = t.parent.confidence * p_child;
 					if (p_new > best_child_p) {
 						best_child_p = p_new;
 					}
-					expanded.emplace_back(oit->second, std::make_pair(p_new, p_child));
+					expanded.emplace_back(target_cidx, std::make_pair(p_new, p_child));
 				}
 
 				if (expanded.empty()) {
@@ -714,7 +750,12 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 
 		for (idx_t r = 0; r < count; r++) {
 			auto &nb = next_beams[r];
-			std::sort(nb.begin(), nb.end(), [](const BeamCandidate &a, const BeamCandidate &b) {
+			std::sort(nb.begin(), nb.end(), [&bind](const BeamCandidate &a, const BeamCandidate &b) {
+				const bool a_ok = !a.abstained && a.confidence >= bind.min_confidence;
+				const bool b_ok = !b.abstained && b.confidence >= bind.min_confidence;
+				if (a_ok != b_ok) {
+					return a_ok;
+				}
 				if (std::fabs(a.confidence - b.confidence) > 1e-12) {
 					return a.confidence > b.confidence;
 				}
@@ -871,9 +912,9 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 				throw InvalidInputException(DecideMsg(fn_name, "min_confidence cannot be NULL"));
 			}
 			data->min_confidence = kv.second.GetValue<double>();
-			if (!std::isfinite(data->min_confidence) || data->min_confidence <= 0.0 || data->min_confidence >= 1.0) {
+			if (!std::isfinite(data->min_confidence) || data->min_confidence < 0.0 || data->min_confidence >= 1.0) {
 				throw InvalidInputException(
-				    DecideMsg(fn_name, "min_confidence must be strictly between 0.0 and 1.0"));
+				    DecideMsg(fn_name, "min_confidence must be in [0.0, 1.0)"));
 			}
 		} else if (k == "max_depth") {
 			if (kv.second.IsNull()) {
@@ -903,11 +944,15 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 		}
 	}
 
-	if (!data->model.empty()) {
-		DecideModelEntry entry;
-		if (DecideRegistry::Get(context)->TryLookup(data->model, entry)) {
-			data->provider = entry.provider;
-		}
+	if (data->model.empty()) {
+		data->model = DecideDefaultModel(context);
+		data->model_from_setting = true;
+	}
+	try {
+		auto entry = DecideResolveModel(context, fn_name, data->model, data->model_from_setting, data->local_only);
+		data->provider = entry.provider;
+	} catch (...) {
+		// Leave provider empty -> "(unresolved)" for EXPLAIN if resolution is deferred or fails
 	}
 
 	// Validate source relation/query & resolve text_col + row_id_col.
@@ -1093,6 +1138,35 @@ unique_ptr<GlobalTableFunctionState> DecideTaxonomyInitGlobal(ClientContext &con
 
 	const int64_t probe_limit =
 	    bind.max_rows < std::numeric_limits<int64_t>::max() ? (bind.max_rows + 1) : bind.max_rows;
+
+	// Bounded preflight count before scoring any rows so max_rows > 2048 fails with 0 model calls
+	// and DecideTaxonomyProgress reports against the actual row count.
+	const string count_sql = "SELECT count(*) FROM (SELECT 1 FROM (" + bind.source_sql +
+	                         ") AS _decide_tax_cnt LIMIT " + std::to_string(probe_limit) + ")";
+	auto cnt_res = gstate->conn->Query(count_sql);
+	if (!cnt_res || cnt_res->HasError()) {
+		const string err = cnt_res ? cnt_res->GetError() : "unknown query error";
+		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
+			throw InvalidInputException(DecideMsg(
+			    "decide_classify_tree", "failed to read source: " + err,
+			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
+			    "connection; COMMIT or materialize into a non-TEMP table first"));
+		}
+		throw InvalidInputException(DecideMsg("decide_classify_tree", "failed to read source: " + err));
+	}
+	int64_t cnt = 0;
+	if (auto cnt_chunk = cnt_res->Fetch()) {
+		if (cnt_chunk->size() > 0) {
+			cnt = cnt_chunk->GetValue(0, 0).GetValue<int64_t>();
+		}
+	}
+	if (cnt > bind.max_rows) {
+		throw InvalidInputException(
+		    DecideMsg("decide_classify_tree", "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
+		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
+	}
+	gstate->total_rows = static_cast<idx_t>(std::max<int64_t>(0, cnt));
+
 	const string exec_sql =
 	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_tax_src LIMIT " + std::to_string(probe_limit);
 	gstate->query_res = gstate->conn->Query(exec_sql);
@@ -1194,16 +1268,15 @@ double DecideTaxonomyProgress(ClientContext &context, const FunctionData *bind_d
 	if (!bind_data || !global_state) {
 		return -1.0;
 	}
-	const auto &bind = bind_data->Cast<DecideTaxonomyBindData>();
 	const auto &gstate = global_state->Cast<DecideTaxonomyGlobalState>();
 	if (gstate.scan_finished.load(std::memory_order_relaxed)) {
 		return 100.0;
 	}
-	if (bind.max_rows <= 0) {
-		return -1.0;
+	if (gstate.total_rows == 0) {
+		return 100.0;
 	}
 	double pct = (100.0 * static_cast<double>(gstate.rows_scored.load(std::memory_order_relaxed))) /
-	             static_cast<double>(bind.max_rows);
+	             static_cast<double>(gstate.total_rows);
 	return std::min(99.0, std::max(0.0, pct));
 }
 
