@@ -1,7 +1,9 @@
 #include "decide_plot.hpp"
 
 #include "anofox_function_alias.hpp"
+#include "decide_devices.hpp"
 #include "decide_function_docs.hpp"
+#include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
 #include "decide_sql.hpp"
@@ -155,23 +157,29 @@ bool ParseQualifiedParts(const string &raw, vector<string> &parts_out) {
 	return !parts_out.empty() && parts_out.size() <= 3;
 }
 
-bool ContainsWordCI(const string &haystack, const string &needle) {
-	if (needle.empty() || haystack.size() < needle.size()) {
-		return false;
+bool ContainsTokenCI(const string &haystack, const std::unordered_set<string> &tokens) {
+	string tok;
+	for (size_t i = 0; i <= haystack.size(); i++) {
+		unsigned char c = i < haystack.size() ? static_cast<unsigned char>(haystack[i]) : 0;
+		if (i < haystack.size() && std::isalnum(c)) {
+			tok.push_back(static_cast<char>(std::tolower(c)));
+		} else if (!tok.empty()) {
+			if (tokens.count(tok) > 0) {
+				return true;
+			}
+			tok.clear();
+		}
 	}
-	string lower_h = StringUtil::Lower(haystack);
-	string lower_n = StringUtil::Lower(needle);
-	return lower_h.find(lower_n) != string::npos;
+	return false;
 }
 
 bool LooksLikePercentMetric(const DecidePlotColumnProfile &col) {
 	if (col.name.empty()) {
 		return false;
 	}
-	for (const char *kw : {"percent", "percentage", "pct", "rate", "ratio", "share"}) {
-		if (ContainsWordCI(col.name, kw) || ContainsWordCI(col.comment, kw)) {
-			return true;
-		}
+	static const std::unordered_set<string> kPercentTokens = {"percent", "percentage", "pct", "rate", "ratio", "share"};
+	if (ContainsTokenCI(col.name, kPercentTokens) || ContainsTokenCI(col.comment, kPercentTokens)) {
+		return true;
 	}
 	return col.comment.find('%') != string::npos;
 }
@@ -374,27 +382,27 @@ DecidePlotSchemaProfile ProfileDataSql(ClientContext &context, const string &dat
 
 string ChartOptionLabel(const string &chart_type) {
 	if (chart_type == "KPI") {
-		return "KPI: single numeric KPI metric card";
+		return "KPI: single numeric KPI metric";
 	}
 	if (chart_type == "LINECHART") {
-		return "LINECHART: line chart showing trend over time";
+		return "LINECHART: time-series line chart over dates or months";
 	}
 	if (chart_type == "BARCHART") {
 		return "BARCHART: bar chart comparing categories";
 	}
 	if (chart_type == "BARCHART_STACKED") {
-		return "BARCHART_STACKED: stacked bar chart comparing categories across groups";
+		return "BARCHART_STACKED: stacked bar chart by category and group";
 	}
 	if (chart_type == "BOXPLOT") {
-		return "BOXPLOT: box plot showing value distribution across groups";
+		return "BOXPLOT: box plot distribution across groups";
 	}
 	if (chart_type == "HEATMAP") {
-		return "HEATMAP: heatmap matrix across two categorical dimensions";
+		return "HEATMAP: heatmap matrix across two categories";
 	}
 	if (chart_type == "SCATTER") {
-		return "SCATTER: scatter plot comparing two numeric variables";
+		return "SCATTER: scatter plot of two numeric metrics";
 	}
-	return "TABLE: raw data table";
+	return "TABLE: raw spreadsheet listing";
 }
 
 bool ExactWhitelistLookup(const DecideAnswer &ans, const vector<string> &whitelist, string &selected_out,
@@ -415,9 +423,9 @@ bool ExactWhitelistLookup(const DecideAnswer &ans, const vector<string> &whiteli
 string BuildSchemaStateDescription(const string &prompt, const DecidePlotSchemaProfile &profile) {
 	string state = "Visualization request: " + CleanSingleLine(prompt, 240) + "\n";
 	if (!profile.table_comment.empty()) {
-		state += "Table description: " + CleanSingleLine(profile.table_comment, 160) + "\n";
+		state += "Dataset context: " + CleanSingleLine(profile.table_comment, 160) + "\n";
 	}
-	state += "Profiled result rows (capped at 200): " + std::to_string(profile.row_count) + "\nColumns:\n";
+	state += "Rows: " + std::to_string(profile.row_count) + "\nFields:\n";
 	for (const auto &col : profile.columns) {
 		state += "- " + col.name + " (" + col.category + ", " + col.type_name +
 		         ", distinct=" + std::to_string(col.distinct_count) + ")";
@@ -591,7 +599,14 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 	double min_prob = 1.0;
 	bool had_refusal = false;
 
-	const bool need_model = allowed_types.size() > 1 || x_candidates.size() > 1 || numeric_cols.size() > 1 ||
+	vector<string> visual_types;
+	for (const auto &ct : allowed_types) {
+		if (ct != "TABLE") {
+			visual_types.push_back(ct);
+		}
+	}
+
+	const bool need_model = visual_types.size() > 1 || x_candidates.size() > 1 || numeric_cols.size() > 1 ||
 	                        cat_candidates.size() > 1;
 	if (need_model) {
 		const string model_id = opts.model_from_setting ? DecideDefaultModel(context) : opts.sql_opts.model;
@@ -601,12 +616,12 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 		vector<DecideQuestion> questions;
 		vector<string> chart_option_labels;
 		unordered_map<string, string> label_to_chart_type;
-		if (allowed_types.size() > 1) {
+		if (visual_types.size() > 1) {
 			DecideQuestion q;
 			q.id = "chart_type";
 			q.kind = "choice";
 			q.instruction = "Choose the best visualization chart type for the prompt and profiled columns.";
-			for (const auto &ct : allowed_types) {
+			for (const auto &ct : visual_types) {
 				string lbl = ChartOptionLabel(ct);
 				label_to_chart_type[lbl] = ct;
 				chart_option_labels.push_back(lbl);
@@ -654,7 +669,7 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 		}
 
 		// Match strictly by exact option label (never positional fast-path)
-		if (allowed_types.size() > 1) {
+		if (visual_types.size() > 1) {
 			auto it = ans_by_id.find("chart_type");
 			double p = 0.0;
 			string matched_label;
@@ -667,6 +682,8 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 				min_prob = 0.0;
 				had_refusal = true;
 			}
+		} else if (!visual_types.empty()) {
+			choice.chart_type = visual_types[0];
 		} else {
 			choice.chart_type = allowed_types[0];
 		}
@@ -703,6 +720,9 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 			if (it != ans_by_id.end() && ExactWhitelistLookup(it->second, cat_candidates, choice.category_col, p)) {
 				min_prob = std::min(min_prob, p);
 			} else {
+				if (it != ans_by_id.end() && it->second.refused) {
+					had_refusal = true;
+				}
 				choice.category_col = "NONE";
 			}
 		} else if (!cat_candidates.empty()) {
@@ -793,6 +813,8 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 
 struct DecidePlotBindData : public TableFunctionData {
 	DecidePlotOptions options;
+	string provider;
+	string device;
 };
 
 struct DecidePlotGlobalState : public GlobalTableFunctionState {
@@ -805,6 +827,8 @@ InsertionOrderPreservingMap<string> DecidePlotToString(TableFunctionToStringInpu
 	InsertionOrderPreservingMap<string> result;
 	const auto &data = input.bind_data->Cast<DecidePlotBindData>();
 	result["Model"] = data.options.sql_opts.model.empty() ? "(default)" : data.options.sql_opts.model;
+	result["Provider"] = data.provider.empty() ? "(unresolved)" : data.provider;
+	result["Device"] = data.device.empty() ? "(default)" : data.device;
 	result["Local Only"] = data.options.sql_opts.local_only ? "true" : "false";
 	result["Mode"] = data.options.has_source ? "from_source" : "end_to_end";
 	result["Plan Calls"] = "0 (deferred to scan)";
@@ -826,8 +850,23 @@ unique_ptr<FunctionData> DecidePlotBind(ClientContext &context, TableFunctionBin
 	PostHogTelemetry::Instance().RecordFunctionCall("decide_plot");
 	auto data = make_uniq<DecidePlotBindData>();
 	data->options = ParseDecidePlotOptions(input, "decide_plot");
-	if (data->options.sql_opts.model.empty()) {
+	bool model_from_setting = data->options.sql_opts.model.empty();
+	if (model_from_setting) {
 		data->options.sql_opts.model = DecideDefaultModel(context);
+	}
+	try {
+		auto entry = DecideResolveModel(context, "decide_plot", data->options.sql_opts.model, model_from_setting,
+		                                data->options.sql_opts.local_only);
+		data->provider = entry.provider;
+		if (entry.provider == "local") {
+			auto dev = DecideResolveDevice(context, entry, "decide_plot", false);
+			data->device = dev.device_id;
+		} else {
+			data->device = "remote";
+		}
+	} catch (...) {
+		// Best-effort metadata for EXPLAIN; 0 HTTP calls.
+		data->device = DecideDeviceSetting(context);
 	}
 
 	names.emplace_back("plot_sql");
@@ -893,6 +932,12 @@ void DecidePlotScan(ClientContext &context, TableFunctionInput &data, DataChunk 
 unique_ptr<TableRef> DecidePlotQueryBindReplace(ClientContext &context, TableFunctionBindInput &input) {
 	PostHogTelemetry::Instance().RecordFunctionCall("decide_plot_query");
 	auto opts = ParseDecidePlotOptions(input, "decide_plot_query");
+	if (!DecidePlotHasVisualizationTypes(context)) {
+		throw InvalidInputException(
+		    "decide_plot_query: anofox_visualization role types (XAXIS, BARCHART, TITLE) are not registered in the "
+		    "catalog. Fix: LOAD anofox_visualization; or use DECIDE PLOT SQL '...' / decide_plot(...) to inspect the "
+		    "generated SQL");
+	}
 	DecideEvalStats eval_stats;
 	auto res = ExecuteDecidePlot(context, opts, eval_stats);
 	if (res.status != "ok" || !res.bind_ok) {
@@ -903,12 +948,6 @@ unique_ptr<TableRef> DecidePlotQueryBindReplace(ClientContext &context, TableFun
 		throw InvalidInputException(
 		    "decide_plot_query failed with status '%s': %s. Inspect the generated SQL with: SELECT * FROM decide_plot(%s)",
 		    res.status, detail, SQLString::ToString(opts.sql_opts.prompt));
-	}
-	if (!DecidePlotHasVisualizationTypes(context)) {
-		throw InvalidInputException(
-		    "decide_plot_query: anofox_visualization role types (XAXIS, BARCHART, TITLE) are not registered in the "
-		    "catalog. Fix: LOAD anofox_visualization; or use DECIDE PLOT SQL '...' / decide_plot(...) to inspect the "
-		    "generated SQL");
 	}
 	string err;
 	auto stmt = VerifyDecideSqlBind(context, res.plot_sql, err);
@@ -1029,13 +1068,28 @@ DecidePlotAssembled DecidePlotAssembleSql(const string &data_sql, const DecidePl
 	return out;
 }
 
+template <class C = Catalog, class QN = QualifiedName>
+auto LookupTypeEntry(ClientContext &context, const string &name, int)
+    -> decltype(C::template GetEntry<TypeCatalogEntry>(
+        context,
+        QN(duckdb_compat::Ident(INVALID_CATALOG), duckdb_compat::Ident(INVALID_SCHEMA), duckdb_compat::Ident(name)),
+        OnEntryNotFound::RETURN_NULL)) {
+	return C::template GetEntry<TypeCatalogEntry>(
+	    context,
+	    QN(duckdb_compat::Ident(INVALID_CATALOG), duckdb_compat::Ident(INVALID_SCHEMA), duckdb_compat::Ident(name)),
+	    OnEntryNotFound::RETURN_NULL);
+}
+
+template <class C = Catalog>
+auto LookupTypeEntry(ClientContext &context, const string &name, long)
+    -> decltype(C::template GetEntry<TypeCatalogEntry>(context, INVALID_CATALOG, INVALID_SCHEMA, name,
+                                                       OnEntryNotFound::RETURN_NULL)) {
+	return C::template GetEntry<TypeCatalogEntry>(context, INVALID_CATALOG, INVALID_SCHEMA, name,
+	                                              OnEntryNotFound::RETURN_NULL);
+}
+
 bool DecidePlotHasVisualizationTypes(ClientContext &context) {
-	auto has_type = [&](const string &name) {
-		QualifiedName qname(duckdb_compat::Ident(INVALID_CATALOG), duckdb_compat::Ident(INVALID_SCHEMA),
-		                    duckdb_compat::Ident(name));
-		auto entry = Catalog::GetEntry<TypeCatalogEntry>(context, qname, OnEntryNotFound::RETURN_NULL);
-		return entry != nullptr;
-	};
+	auto has_type = [&](const string &name) { return LookupTypeEntry(context, name, 0) != nullptr; };
 	return has_type("XAXIS") && has_type("BARCHART") && has_type("TITLE");
 }
 
@@ -1045,7 +1099,8 @@ void RegisterDecidePlot(ExtensionLoader &loader) {
 	// 1. anofox_decide_plot / decide_plot
 	{
 		TableFunctionSet set("anofox_decide_plot");
-		TableFunction tf1("anofox_decide_plot", {V}, DecidePlotScan, DecidePlotBind, DecidePlotInitGlobal);
+		TableFunction tf1("anofox_decide_plot", {V}, DECIDE_GUARD(DecidePlotScan), DECIDE_GUARD(DecidePlotBind),
+		                  DECIDE_GUARD(DecidePlotInitGlobal));
 		AddDecidePlotNamedParams(tf1);
 #if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 		AttachDecideExplainHooks(tf1, DecidePlotToString, DecidePlotGetMetrics);
@@ -1054,7 +1109,8 @@ void RegisterDecidePlot(ExtensionLoader &loader) {
 #endif
 		set.AddFunction(std::move(tf1));
 
-		TableFunction tf2("anofox_decide_plot", {V, V}, DecidePlotScan, DecidePlotBind, DecidePlotInitGlobal);
+		TableFunction tf2("anofox_decide_plot", {V, V}, DECIDE_GUARD(DecidePlotScan), DECIDE_GUARD(DecidePlotBind),
+		                  DECIDE_GUARD(DecidePlotInitGlobal));
 		AddDecidePlotNamedParams(tf2);
 #if defined(__has_include) && __has_include("duckdb/main/profiler/profiling_node.hpp")
 		AttachDecideExplainHooks(tf2, DecidePlotToString, DecidePlotGetMetrics);
@@ -1082,12 +1138,12 @@ void RegisterDecidePlot(ExtensionLoader &loader) {
 	{
 		TableFunctionSet set("anofox_decide_plot_query");
 		TableFunction tf1("anofox_decide_plot_query", {V}, nullptr, nullptr, nullptr);
-		tf1.bind_replace = DecidePlotQueryBindReplace;
+		tf1.bind_replace = DECIDE_GUARD(DecidePlotQueryBindReplace);
 		AddDecidePlotNamedParams(tf1);
 		set.AddFunction(std::move(tf1));
 
 		TableFunction tf2("anofox_decide_plot_query", {V, V}, nullptr, nullptr, nullptr);
-		tf2.bind_replace = DecidePlotQueryBindReplace;
+		tf2.bind_replace = DECIDE_GUARD(DecidePlotQueryBindReplace);
 		AddDecidePlotNamedParams(tf2);
 		set.AddFunction(std::move(tf2));
 

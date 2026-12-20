@@ -752,6 +752,14 @@ TEST_CASE("DECIDE PLOT PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 	SECTION("Contextual keyword safety for columns/tables named plot") {
 		auto s1 = ParseToSql(*con.context, "SELECT \"plot\" FROM \"plot\" WHERE plot = 1");
 		CHECK(s1.find("SELECT") != string::npos);
+
+		auto s2 = ParseToSql(*con.context, "SELECT plot FROM decide");
+		CHECK(s2.find("SELECT") != string::npos);
+		CHECK(s2.find("anofox_decide_plot") == string::npos);
+
+		auto s3 = ParseToSql(*con.context, "SELECT decide, plot FROM t");
+		CHECK(s3.find("SELECT") != string::npos);
+		CHECK(s3.find("anofox_decide_plot") == string::npos);
 	}
 
 	SECTION("DECIDE PLOT SQL end-to-end") {
@@ -781,6 +789,14 @@ TEST_CASE("DECIDE PLOT PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 		auto sql = ParseToSql(*con.context,
 		                      "DECIDE PLOT 'Revenue by region' FROM (SELECT region, sum(rev) AS r FROM orders GROUP BY 1)");
 		CHECK(sql.find("anofox_decide_plot_query(") != string::npos);
+		CHECK(sql.find("source") != string::npos);
+		CHECK(sql.find("orders") != string::npos);
+	}
+
+	SECTION("DECIDE PLOT SQL FROM '<sql>' string source") {
+		auto sql = ParseToSql(*con.context,
+		                      "DECIDE PLOT SQL 'Revenue by region' FROM 'SELECT region, sum(rev) AS r FROM orders GROUP BY 1'");
+		CHECK(sql.find("anofox_decide_plot(") != string::npos);
 		CHECK(sql.find("source") != string::npos);
 		CHECK(sql.find("orders") != string::npos);
 	}

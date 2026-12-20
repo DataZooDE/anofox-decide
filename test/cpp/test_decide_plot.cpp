@@ -32,6 +32,7 @@ public:
 		};
 		svr_.Post("/decisions/v1/systemone", handle);
 		svr_.Post("/v1/systemone", handle);
+		svr_.Post("/v1/decisions", handle);
 		port_ = svr_.bind_to_any_port("127.0.0.1");
 		thread_ = std::thread([this]() { svr_.listen_after_bind(); });
 		svr_.wait_until_ready();
@@ -280,6 +281,17 @@ TEST_CASE("decide_plot standalone bind_ok and decide_plot_query with live TypeCa
 	CHECK(duckdb_compat::ResultValue(*res, 3, 0).ToString() == "ok");
 	CHECK(duckdb_compat::ResultValue(*res, 4, 0).GetValue<bool>() == true);
 
+	// Substring false-positive guard: moderation_score ("ratio") and operation_count ("rate") must NOT trigger
+	// 'percent'::YFORMAT
+	tdb.Query("CREATE TABLE mod_scores (team VARCHAR, moderation_score DOUBLE, operation_count BIGINT);");
+	tdb.Query("INSERT INTO mod_scores VALUES ('billing', 0.85, 12), ('defect', 0.42, 7);");
+	auto no_pct = tdb.Query(
+	    "SELECT plot_sql, encodings['YFORMAT'] "
+	    "FROM decide_plot('Moderation score by team', source := 'mod_scores', model := 'stub');");
+	REQUIRE(no_pct->RowCount() == 1);
+	CHECK(duckdb_compat::ResultValue(*no_pct, 0, 0).ToString().find("::YFORMAT") == string::npos);
+	CHECK(duckdb_compat::ResultValue(*no_pct, 1, 0).IsNull());
+
 	// decide_plot_query fails with actionable Fix: when anofox_visualization types are absent
 	auto q_err = tdb.con.Query(
 	    "SELECT * FROM decide_plot_query('Refund rate by team', source := 'scored_tickets', model := 'stub');");
@@ -355,53 +367,51 @@ TEST_CASE("decide_plot refusal/shuffled JSON safety, EXPLAIN 0 calls, EXPLAIN AN
 		if (return_refusal.load()) {
 			return R"({
 				"model": "mock-d1",
-				"answers": {
-					"chart_type": {
-						"type": "choice",
-						"choice": "TABLE: raw data table",
-						"probabilities": {
-							"TABLE: raw data table": 0.25,
-							"BARCHART: bar chart comparing categories": 0.20,
-							"HEATMAP: heatmap matrix across two categorical dimensions": 0.20,
-							"SCATTER: scatter plot comparing two numeric variables": 0.20,
-							"BOXPLOT: box plot showing value distribution across groups": 0.15
-						}
+				"answers": [
+					{
+						"name": "chart_type",
+						"type": "refusal",
+						"reason": "ambiguous chart request"
 					},
-					"x_col": {"type": "choice", "choice": "language", "probabilities": {"language": 0.9, "team": 0.1}},
-					"y_col": {"type": "choice", "choice": "amount", "probabilities": {"amount": 0.9, "score": 0.1}},
-					"category_col": {"type": "choice", "choice": "team", "probabilities": {"team": 0.85, "language": 0.10, "NONE": 0.05}}
-				},
+					{"name": "x_col", "type": "choice", "choice": "language", "probabilities": [{"label": "language", "probability": 0.9}, {"label": "team", "probability": 0.1}]},
+					{"name": "y_col", "type": "choice", "choice": "amount", "probabilities": [{"label": "amount", "probability": 0.9}, {"label": "score", "probability": 0.1}]},
+					{"name": "category_col", "type": "choice", "choice": "team", "probabilities": [{"label": "team", "probability": 0.85}, {"label": "language", "probability": 0.10}, {"label": "NONE", "probability": 0.05}]}
+				],
 				"usage": {"prompt_tokens": 30, "completion_tokens": 5}
 			})";
 		}
-		// Shuffled order: TABLE first in probabilities, but choice is BARCHART!
+		// Shuffled order: SCATTER first in probabilities, but choice is BARCHART!
 		return R"({
 			"model": "mock-d1",
-			"answers": {
-				"chart_type": {
+			"answers": [
+				{
+					"name": "chart_type",
 					"type": "choice",
 					"choice": "BARCHART: bar chart comparing categories",
-					"probabilities": {
-						"TABLE: raw data table": 0.12,
-						"BARCHART: bar chart comparing categories": 0.88
-					}
+					"probabilities": [
+						{"label": "SCATTER: scatter plot of two numeric metrics", "probability": 0.12},
+						{"label": "BARCHART: bar chart comparing categories", "probability": 0.88}
+					]
 				},
-				"x_col": {
+				{
+					"name": "x_col",
 					"type": "choice",
 					"choice": "language",
-					"probabilities": {"team": 0.08, "language": 0.92}
+					"probabilities": [{"label": "team", "probability": 0.08}, {"label": "language", "probability": 0.92}]
 				},
-				"y_col": {
+				{
+					"name": "y_col",
 					"type": "choice",
 					"choice": "amount",
-					"probabilities": {"score": 0.05, "amount": 0.95}
+					"probabilities": [{"label": "score", "probability": 0.05}, {"label": "amount", "probability": 0.95}]
 				},
-				"category_col": {
+				{
+					"name": "category_col",
 					"type": "choice",
 					"choice": "team",
-					"probabilities": {"NONE": 0.05, "language": 0.10, "team": 0.85}
+					"probabilities": [{"label": "NONE", "probability": 0.05}, {"label": "language", "probability": 0.10}, {"label": "team", "probability": 0.85}]
 				}
-			},
+			],
 			"usage": {"prompt_tokens": 60, "completion_tokens": 12, "cost": 0.0002}
 		})";
 	});
@@ -410,15 +420,26 @@ TEST_CASE("decide_plot refusal/shuffled JSON safety, EXPLAIN 0 calls, EXPLAIN AN
 	tdb.Query("CREATE TABLE metrics (language VARCHAR, team VARCHAR, amount DOUBLE, score DOUBLE);");
 	tdb.Query("INSERT INTO metrics VALUES ('en', 'billing', 100.0, 0.5), ('de', 'defect', 50.0, 0.8);");
 	tdb.Query("SET anofox_decide_allow_remote = true;");
-	tdb.Query("SELECT decide_register_model('mock_plot', 'strands', MAP {'endpoint': 'http://127.0.0.1:" +
+	tdb.Query("CREATE SECRET (TYPE anofox_decide, SERVICE 'openai', API_KEY 'test-key', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock_plot', 'openai', MAP {'endpoint': 'http://127.0.0.1:" +
 	          std::to_string(server.Port()) + "'});");
+
+	// decide_plot_query must check visualization types BEFORE making any model calls (0 HTTP hits)
+	auto q_no_types = tdb.con.Query(
+	    "SELECT * FROM decide_plot_query('Amount by language', source := 'metrics', model := 'mock_plot');");
+	REQUIRE(q_no_types->HasError());
+	CHECK_THAT(q_no_types->GetError(), Contains("LOAD anofox_visualization"));
+	CHECK(server.Hits() == 0);
 
 	// EXPLAIN must make 0 HTTP calls!
 	auto explain_res = tdb.Query(
 	    "EXPLAIN SELECT * FROM decide_plot('Amount by language', source := 'metrics', model := 'mock_plot');");
 	CHECK(server.Hits() == 0);
 	auto explain_txt = CollectExplainText(*explain_res);
-	CHECK_THAT(explain_txt, Contains("Plan Calls: 0 (deferred to scan)"));
+	CHECK_THAT(explain_txt, Contains("Plan Calls"));
+	CHECK_THAT(explain_txt, Contains("0 (deferred to scan)"));
+	CHECK_THAT(explain_txt, Contains("Provider"));
+	CHECK_THAT(explain_txt, Contains("Device"));
 	CHECK_THAT(explain_txt, Contains("from_source"));
 
 	// Normal execution: matches exact option label (BARCHART), not positional [0]
@@ -444,12 +465,14 @@ TEST_CASE("decide_plot refusal/shuffled JSON safety, EXPLAIN 0 calls, EXPLAIN AN
 	auto stats_res = tdb.Query("SELECT sum(batches) FROM decide_stats() WHERE model = 'mock_plot';");
 	CHECK(duckdb_compat::ResultValue(*stats_res, 0, 0).GetValue<int64_t>() >= 1);
 
-	// Refusal -> clean fallback to TABLE with low_confidence
+	// Refusal -> clean fallback to TABLE with low_confidence and refused_fallback=true
 	return_refusal.store(true);
 	auto ref_res = tdb.Query(
-	    "SELECT chart_type, status, bind_ok FROM decide_plot('Amount', source := 'metrics', model := 'mock_plot');");
+	    "SELECT chart_type, status, bind_ok, decisions "
+	    "FROM decide_plot('Amount', source := 'metrics', model := 'mock_plot');");
 	REQUIRE(ref_res->RowCount() == 1);
 	CHECK(duckdb_compat::ResultValue(*ref_res, 0, 0).ToString() == "TABLE");
 	CHECK(duckdb_compat::ResultValue(*ref_res, 1, 0).ToString() == "low_confidence");
 	CHECK(duckdb_compat::ResultValue(*ref_res, 2, 0).GetValue<bool>() == true);
+	CHECK_THAT(duckdb_compat::ResultValue(*ref_res, 3, 0).ToString(), Contains("\"refused_fallback\":true"));
 }

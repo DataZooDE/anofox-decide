@@ -383,6 +383,7 @@ SELECT * FROM decide_plot_query('Compare refund rate by team and language', sour
 ```
 
 - **Schema-constrained chart selection**: profiles `data_sql` (`LIMIT 200`) on a read-only connection and restricts the single batched `DecideEvaluateBatch` call to structurally valid chart roles (`LINECHART` only with a temporal column, `HEATMAP` only with `>= 2` categorical columns + numeric measure, `SCATTER` only with `>= 2` numeric measures, `KPI` on 1-row numeric results, `BARCHART`/`BARCHART_STACKED`/`BOXPLOT` on categorical + numeric, `TABLE` always available).
+- **Named parameters**: `source` (table, view, or read-only `SELECT` query), `template`, `tables`, `catalog`, `schema`, `model`, `local_only`, `min_confidence` (default `0.50`), `verify` (default `true`).
 - **Catalog enrichment & verification**: reads `COMMENT ON TABLE` / `COMMENT ON COLUMN` to build escaped `::TITLE` and smart `'percent'::YFORMAT` hints. `bind_ok` verifies AST parsing, uncasted bind, and (when `anofox_visualization` role types exist in DuckDB's `TypeCatalogEntry`) full `::ROLE` bind.
 - **Contract discovery**: `anofox_decide_plot` / `decide_plot` is tagged `anofox.family = 'decide'` in `duckdb_functions().tags` with category `viz`.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE PLOT [SQL] '<prompt>' [FROM <source>] [WITH (...)] [template]`. `EXPLAIN DECIDE PLOT SQL ...` performs 0 model calls.
