@@ -231,6 +231,8 @@ void ParseTemplatePartsValue(const Value &val, const char *func_name, vector<Dec
 	}
 }
 
+} // namespace
+
 void AddDecideSqlNamedParams(TableFunction &tf) {
 	duckdb_compat::AddNamedParameter(tf, "template", LogicalType::VARCHAR);
 	duckdb_compat::AddNamedParameter(tf, "templates", LogicalType::ANY);
@@ -327,7 +329,7 @@ DecideSqlOptions ParseDecideSqlOptions(TableFunctionBindInput &input, const char
 	return opts;
 }
 
-// --- decide_sql / anofox_decide_sql ---
+namespace {
 
 struct DecideSqlBindData : public TableFunctionData {
 	DecideSqlOptions options;
@@ -338,6 +340,8 @@ struct DecideSqlGlobalState : public GlobalTableFunctionState {
 	DecideSqlResult result;
 	DecideEvalStats eval_stats;
 };
+
+} // namespace
 
 string EmbedMetricsInDecisionsJson(const string &decisions_json, const DecideEvalStats &stats) {
 	auto *doc = yyjson_read(decisions_json.data(), decisions_json.size(), 0);
@@ -367,6 +371,8 @@ string EmbedMetricsInDecisionsJson(const string &decisions_json, const DecideEva
 	yyjson_mut_doc_free(mut_doc);
 	return out;
 }
+
+namespace {
 
 InsertionOrderPreservingMap<string> DecideSqlToString(TableFunctionToStringInput &input) {
 	InsertionOrderPreservingMap<string> result;

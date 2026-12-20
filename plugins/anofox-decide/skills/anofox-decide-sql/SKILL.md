@@ -158,6 +158,12 @@ Under `SET current_dialect = 'decide';`, `DECIDE '...'`, `DECIDE CHOICE '...' ['
 - Use `FROM a DECIDE JOIN b ON '<criterion>' [WITH (block_on = ['...'], top_k = 5, threshold = 0.80, one_to_one = true)]` under `SET current_dialect = 'decide';`, or portable `decide_join('a', 'b', '<criterion>', ...)`.
 - `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves auto-detected `PRIMARY KEY`s (`left_id_col`, `right_id_col`) and descriptive columns (`left_cols`, `right_cols`) into concrete SQL with 0 model calls.
 
+### Text to Visualization (`DECIDE PLOT`, `decide_plot`, `decide_plot_query`)
+
+- Use `DECIDE PLOT [SQL] '<prompt>' [FROM <source>] [WITH (...)]` or portable `decide_plot` / `decide_plot_query`.
+- `decide_plot` synthesizes and verifies `anofox-visualization` `::ROLE` SQL (`::XAXIS`, `::YAXIS`, `::CATEGORY`, `::BARCHART`, `::BARCHART_STACKED`, `::LINECHART`, `::SCATTER`, `::HEATMAP`, `::BOXPLOT`, `::KPI`, `::TABLE`, `::YFORMAT`, `::TITLE`) and is tagged `anofox.family = 'decide'` with category `viz`.
+- `decide_plot_query` executes the generated `::ROLE` SQL directly via `bind_replace` when `anofox_visualization` is loaded, or throws `Fix: LOAD anofox_visualization; or use DECIDE PLOT SQL '...' / decide_plot(...)`.
+
 ## Troubleshooting `needs_clarification` and status codes
 
 | `status` | Meaning | What to do |

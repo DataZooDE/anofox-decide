@@ -84,6 +84,7 @@ set(EXTENSION_SOURCES
         src/decide_map.cpp
         src/decide_join.cpp
         src/decide_taxonomy.cpp
+        src/decide_plot.cpp
         src/decide_contract.cpp
         ${DECIDE_BUNDLED_RESOURCES_SRC}
         ${ANOFOX_GGML_ADAPTER_SOURCES}
@@ -163,6 +164,7 @@ set(DECIDE_CPP_TEST_SOURCES
     test/cpp/test_decide_map.cpp
     test/cpp/test_decide_join.cpp
     test/cpp/test_decide_taxonomy.cpp
+    test/cpp/test_decide_plot.cpp
 )
 if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.19")
     # GPU plugin fixtures. The real backends need hardware CI does not have, which would leave the loader (the
