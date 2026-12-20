@@ -138,6 +138,7 @@ public:
 		          });
 		port_ = svr_.bind_to_any_port("127.0.0.1");
 		thread_ = std::thread([this]() { svr_.listen_after_bind(); });
+		svr_.wait_until_ready();
 	}
 
 	~MockJoinServer() {
@@ -367,6 +368,7 @@ TEST_CASE("decide_join guardrails, TEMP rejection, SQL injection, EXPLAIN and EX
 	const std::string exp_text = CollectExplainText(*exp);
 	REQUIRE_THAT(exp_text, Contains("Model"));
 	REQUIRE_THAT(exp_text, Contains("mock-join-g"));
+	REQUIRE_THAT(exp_text, Contains("liquid"));
 	REQUIRE_THAT(exp_text, Contains("Block On"));
 	REQUIRE_THAT(exp_text, Contains("Plan Calls"));
 
@@ -384,4 +386,46 @@ TEST_CASE("decide_join guardrails, TEMP rejection, SQL injection, EXPLAIN and EX
 
 	auto st = tdb.Query("SELECT count(*) FROM decide_stats() WHERE model = 'mock-join-g';");
 	REQUIRE(duckdb_compat::ResultValue(*st, 0, 0).GetValue<int64_t>() >= 1);
+}
+
+TEST_CASE("decide_join one_to_one with unbalanced no_match pairs does not drop true match",
+          "[anofox_decide][decide_join]") {
+	// Counterexample: L0->R0=0.95 (match), L0->R1=0.05 (no_match), L1->R0=0.05 (no_match), L1->R1=none.
+	// Without unmatched dummy columns & filtering no_match edges, Hungarian routes L0->R1 (0.05) and L1->R0 (0.05),
+	// dropping the true L0->R0=0.95 match!
+	MockJoinServer server([](const std::string &state, bool &refuse) -> double {
+		refuse = false;
+		const bool l0 = state.find("LeftZeroEntity") != std::string::npos;
+		const bool r0 = state.find("RightZeroEntity") != std::string::npos;
+		if (l0 && r0) {
+			return 0.95;
+		}
+		return 0.05;
+	});
+
+	JoinTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_jn_unbal (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-join-unbal', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(server.Port()) + "'});");
+
+	tdb.Query("CREATE TABLE l_unbal (id VARCHAR PRIMARY KEY, name VARCHAR);");
+	tdb.Query("INSERT INTO l_unbal VALUES ('L0', 'LeftZeroEntity'), ('L1', 'LeftOneEntity');");
+	tdb.Query("CREATE TABLE r_unbal (id VARCHAR PRIMARY KEY, name VARCHAR);");
+	tdb.Query("INSERT INTO r_unbal VALUES ('R0', 'RightZeroEntity'), ('R1', 'RightOneEntity');");
+
+	auto res = tdb.Query("SELECT left_id, right_id, match_status, match_p "
+	                     "FROM decide_join('l_unbal', 'r_unbal', 'Same entity', "
+	                     "top_k := 2, one_to_one := true, include_unmatched := true, "
+	                     "threshold := 0.80, review_threshold := 0.55, model := 'mock-join-unbal') "
+	                     "ORDER BY left_id;");
+	REQUIRE(res->RowCount() == 2);
+	CHECK(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "L0");
+	CHECK(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "R0");
+	CHECK(duckdb_compat::ResultValue(*res, 2, 0).ToString() == "match");
+	CHECK(duckdb_compat::ResultValue(*res, 3, 0).GetValue<double>() == Approx(0.95));
+
+	CHECK(duckdb_compat::ResultValue(*res, 0, 1).ToString() == "L1");
+	CHECK(duckdb_compat::ResultValue(*res, 2, 1).ToString() == "no_match");
+	CHECK(duckdb_compat::ResultValue(*res, 3, 1).GetValue<double>() == Approx(0.05));
 }

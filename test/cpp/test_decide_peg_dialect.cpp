@@ -723,4 +723,18 @@ TEST_CASE("DECIDE JOIN PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 		CHECK(sql.find("JOIN") != string::npos);
 		CHECK(sql.find("anofox_decide_join") == string::npos);
 	}
+
+	SECTION("Contextual safety: FROM decide JOIN and bare alias decide JOIN parse as normal SQL JOIN") {
+		auto s1 = ParseToSql(*con.context, "SELECT * FROM decide JOIN other ON decide.id = other.id");
+		CHECK(s1.find("JOIN") != string::npos);
+		CHECK(s1.find("anofox_decide_join") == string::npos);
+
+		auto s2 = ParseToSql(*con.context, "SELECT * FROM mytable decide JOIN other ON decide.id = other.id");
+		CHECK(s2.find("JOIN") != string::npos);
+		CHECK(s2.find("anofox_decide_join") == string::npos);
+
+		auto s3 = ParseToSql(*con.context, "SELECT * FROM x, decide JOIN other ON decide.id = other.id");
+		CHECK(s3.find("JOIN") != string::npos);
+		CHECK(s3.find("anofox_decide_join") == string::npos);
+	}
 }

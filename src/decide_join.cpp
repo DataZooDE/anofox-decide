@@ -233,7 +233,7 @@ void ProbeSourceSchema(ClientContext &context, const string &source_sql, const s
 	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
 	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException(DecideMsg(fn_name, "source must be a valid table/view name or single SELECT query",
-		                                      "pass a table name like 'crm_accounts' or a SELECT query"));
+		                                      "pass a table name like 'my_table' or a SELECT query"));
 	}
 	auto run_bind = [&]() {
 		auto binder = Binder::CreateBinder(context);
@@ -762,7 +762,7 @@ vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
 	for (idx_t i = 0; i < R; i++) {
 		for (idx_t j = 0; j < C; j++) {
 			const double w = transposed ? weights[j][i] : weights[i][j];
-			if (w >= 0.0) {
+			if (std::isfinite(w) && w >= 0.0) {
 				cost[i + 1][j + 1] = -w;
 			}
 		}
@@ -820,7 +820,7 @@ vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
 			const idx_t r_idx = p[j] - 1;
 			const idx_t c_idx = j - 1;
 			const double w = transposed ? weights[c_idx][r_idx] : weights[r_idx][c_idx];
-			if (w >= 0.0) {
+			if (std::isfinite(w) && w >= 0.0) {
 				if (transposed) {
 					row_to_col[c_idx] = static_cast<int64_t>(r_idx);
 				} else {
@@ -906,6 +906,12 @@ unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBin
 	if (data->model.empty()) {
 		data->model = DecideDefaultModel(context);
 		data->model_from_setting = true;
+	}
+	try {
+		auto entry = DecideResolveModel(context, fn_name, data->model, data->model_from_setting, data->local_only);
+		data->provider = entry.provider;
+	} catch (...) {
+		// Leave provider as "unresolved" for EXPLAIN if model/remote resolution is deferred or fails
 	}
 
 	vector<string> dummy_tables;
@@ -1026,7 +1032,7 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		                  });
 
 		for (idx_t k = 0; k < keep; k++) {
-			if (static_cast<int64_t>(candidates.size() + 1) > bind.max_pairs) {
+			if (candidates.size() >= static_cast<size_t>(bind.max_pairs)) {
 				throw InvalidInputException(DecideMsg(
 				    fn_name,
 				    "candidate pairs exceed max_pairs (" + std::to_string(bind.max_pairs) + ")",
@@ -1054,7 +1060,7 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			const auto &cp = candidates[offset + i];
 			DecideBatchRequest breq;
 			breq.entry = gstate.entry;
-			const bool is_local_nli = (gstate.entry.provider == "local");
+			const bool is_local_nli = StringUtil::CIEquals(gstate.entry.provider, "local");
 			breq.state = is_local_nli ? BuildPairText(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json)
 			                          : BuildPairJson(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json);
 			breq.local_only = bind.local_only;
@@ -1073,7 +1079,20 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			answers = DecideEvaluateBatch(context, requests, fn_name);
 		}
 
+		if (answers.size() != count) {
+			throw InvalidInputException(DecideMsg(
+			    fn_name,
+			    "model '" + bind.model + "' (provider '" + gstate.entry.provider + "') returned " +
+			        std::to_string(answers.size()) + " response(s) for " + std::to_string(count) + " candidate pair(s)"));
+		}
+
 		for (idx_t i = 0; i < count; i++) {
+			if (answers[i].empty()) {
+				throw InvalidInputException(DecideMsg(
+				    fn_name,
+				    "model '" + bind.model + "' (provider '" + gstate.entry.provider +
+				        "') returned empty answer list for candidate pair " + std::to_string(offset + i)));
+			}
 			auto &cp = candidates[offset + i];
 			const auto &ans = answers[i][0];
 			const bool has_p = !ans.refused && std::isfinite(ans.probability);
@@ -1100,6 +1119,11 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		unordered_map<idx_t, idx_t> right_map;
 
 		for (const auto &cp : candidates) {
+			// Only include eligible pairs (match, review, or refusal); exclude no_match to avoid
+			// forcing true matches onto low-probability edges in unbalanced blocks.
+			if (cp.has_match_p && cp.match_p < bind.review_threshold) {
+				continue;
+			}
 			if (left_map.find(cp.left_idx) == left_map.end()) {
 				left_map[cp.left_idx] = active_lefts.size();
 				active_lefts.push_back(cp.left_idx);
@@ -1110,31 +1134,38 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			}
 		}
 
-		vector<vector<double>> weights(active_lefts.size(), vector<double>(active_rights.size(), -1.0));
-		vector<vector<idx_t>> pair_idx_matrix(active_lefts.size(),
-		                                      vector<idx_t>(active_rights.size(), DConstants::INVALID_INDEX));
-		for (idx_t ci = 0; ci < candidates.size(); ci++) {
-			const auto &cp = candidates[ci];
-			const idx_t lr = left_map[cp.left_idx];
-			const idx_t rr = right_map[cp.right_idx];
-			// Combine semantic match probability with Stage 1 lexical-shortlist tie-breaker
-			const double base_score = cp.has_match_p ? cp.match_p : (bind.review_threshold * 0.5);
-			const double score = base_score + 0.25 * cp.lexical_score;
-			if (score > weights[lr][rr]) {
-				weights[lr][rr] = score;
-				pair_idx_matrix[lr][rr] = ci;
+		const idx_t R_active = active_lefts.size();
+		const idx_t C_real = active_rights.size();
+		if (R_active > 0 && C_real > 0) {
+			// Widen with R_active dedicated per-row unmatched dummy columns of weight 0.0
+			vector<vector<double>> weights(R_active, vector<double>(C_real + R_active, -1.0));
+			vector<vector<idx_t>> pair_idx_matrix(R_active, vector<idx_t>(C_real, DConstants::INVALID_INDEX));
+			for (idx_t lr = 0; lr < R_active; lr++) {
+				weights[lr][C_real + lr] = 0.0;
 			}
-		}
+			for (idx_t ci = 0; ci < candidates.size(); ci++) {
+				const auto &cp = candidates[ci];
+				if (cp.has_match_p && cp.match_p < bind.review_threshold) {
+					continue;
+				}
+				const idx_t lr = left_map[cp.left_idx];
+				const idx_t rr = right_map[cp.right_idx];
+				// Tiny lexical tie-breaker so semantic match_p always dominates; refused pairs get a small positive sentinel
+				const double score =
+				    cp.has_match_p ? (cp.match_p + 1e-5 * cp.lexical_score) : (1e-3 + 1e-6 * cp.lexical_score);
+				if (score > weights[lr][rr]) {
+					weights[lr][rr] = score;
+					pair_idx_matrix[lr][rr] = ci;
+				}
+			}
 
-		auto assigned = SolveHungarianMaxWeight(weights);
-		for (idx_t lr = 0; lr < assigned.size(); lr++) {
-			if (assigned[lr] >= 0) {
-				const idx_t rr = static_cast<idx_t>(assigned[lr]);
-				const idx_t ci = pair_idx_matrix[lr][rr];
-				if (ci != DConstants::INVALID_INDEX) {
-					auto &cp = candidates[ci];
-					if (!cp.has_match_p || cp.match_p >= bind.review_threshold) {
-						cp.emit = true;
+			auto assigned = SolveHungarianMaxWeight(weights);
+			for (idx_t lr = 0; lr < assigned.size(); lr++) {
+				if (assigned[lr] >= 0 && static_cast<idx_t>(assigned[lr]) < C_real) {
+					const idx_t rr = static_cast<idx_t>(assigned[lr]);
+					const idx_t ci = pair_idx_matrix[lr][rr];
+					if (ci != DConstants::INVALID_INDEX) {
+						candidates[ci].emit = true;
 					}
 				}
 			}
@@ -1471,6 +1502,9 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 		if (tf_stmts.size() == 1 && tf_stmts[0]->type == StatementType::SELECT_STATEMENT) {
 			auto &tf_sn = tf_stmts[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
 			sn.from_table = std::move(tf_sn.from_table);
+		} else {
+			error_out = DecideMsg("decide_join", "failed to re-parse resolved decide_join call");
+			return true;
 		}
 		resolved_sql_out = stmt.ToString();
 		return true;

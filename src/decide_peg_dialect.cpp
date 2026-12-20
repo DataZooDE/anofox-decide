@@ -1687,11 +1687,57 @@ public:
 				}
 			}
 			if (i + 1 < tokens.size() && StringUtil::CIEquals(tokens[i].text, "DECIDE") &&
-			    StringUtil::CIEquals(tokens[i + 1].text, "JOIN") &&
-			    (merged.empty() || !StringUtil::CIEquals(merged.back().text, "AS"))) {
-				merged.emplace_back("?DECIDE_JOIN", tokens[i].offset, TokenType::OPERATOR);
-				i++;
-				continue;
+			    StringUtil::CIEquals(tokens[i + 1].text, "JOIN")) {
+				bool prev_blocks = false;
+				if (!merged.empty()) {
+					const auto &prev = merged.back().text;
+					if (StringUtil::CIEquals(prev, "AS") || StringUtil::CIEquals(prev, "FROM") ||
+					    prev == "," || StringUtil::CIEquals(prev, "JOIN") || StringUtil::CIEquals(prev, "USING")) {
+						prev_blocks = true;
+					}
+				}
+				bool has_on_string = false;
+				if (!prev_blocks && i + 2 < tokens.size()) {
+					idx_t k = i + 2;
+					if (tokens[k].text == "(") {
+						int depth = 0;
+						while (k < tokens.size()) {
+							if (tokens[k].text == "(") {
+								depth++;
+							} else if (tokens[k].text == ")") {
+								depth--;
+								if (depth == 0) {
+									k++;
+									break;
+								}
+							}
+							k++;
+						}
+					} else {
+						k++;
+						while (k + 1 < tokens.size() && tokens[k].text == ".") {
+							k += 2;
+						}
+					}
+					if (k < tokens.size() && StringUtil::CIEquals(tokens[k].text, "AS")) {
+						k++;
+						if (k < tokens.size()) {
+							k++;
+						}
+					} else if (k < tokens.size() && !StringUtil::CIEquals(tokens[k].text, "ON") &&
+					           tokens[k].type != TokenType::KEYWORD) {
+						k++;
+					}
+					if (k + 1 < tokens.size() && StringUtil::CIEquals(tokens[k].text, "ON") &&
+					    tokens[k + 1].type == TokenType::STRING_LITERAL) {
+						has_on_string = true;
+					}
+				}
+				if (has_on_string) {
+					merged.emplace_back("?DECIDE_JOIN", tokens[i].offset, TokenType::OPERATOR);
+					i++;
+					continue;
+				}
 			}
 			merged.push_back(std::move(tokens[i]));
 		}

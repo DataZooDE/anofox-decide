@@ -60,12 +60,12 @@ FROM crm_accounts DECIDE JOIN erp_vendors
   ON 'Same company or legal entity'
   WITH (block_on = ['country'], top_k = 3, threshold = 0.70, review_threshold = 0.50, one_to_one = true, local_only = true)
 WHERE match_status IN ('match', 'review')
-  AND left_id IN ('CRM-001', 'CRM-002', 'CRM-004')
+  AND left_id IN ('CRM-001', 'CRM-002', 'CRM-003')
 ORDER BY left_id;
 ----
 CRM-001	ERP-101
 CRM-002	ERP-102
-CRM-004	ERP-104
+CRM-003	ERP-103
 
 # 2. DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...') resolves concrete IDs & columns
 query TI
