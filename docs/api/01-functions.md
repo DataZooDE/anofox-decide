@@ -51,7 +51,7 @@ Every scoring function accepts an optional `local_only := true` argument (defaul
 | `decide_row_state(col1, ...)` | `VARCHAR` | format non-NULL row columns into compact JSON (`{"col": val, ...}`) |
 | `decide_stats()` | table | inspect last-query and cumulative session telemetry (batches, questions, dedup hits, tokens, latency, device, cost) |
 | `decide_check(source[, rules][, ...])` | table | audit a table, view, or `SELECT` query against semantic policy rules (`pass`/`review`/`fail`) in batched calls; omits `rules` to derive them from `COMMENT ON COLUMN` |
-| `decide_check_summary(source[, rules][, ...])` | table | aggregate `decide_check` results per rule (`total_rows`, `pass_count`, `review_count`, `fail_count`, `pass_rate`, `worst_row_id`); tagged `anofox.output = 'summary'` |
+| `decide_check_summary(source[, rules][, ...])` | table | aggregate `decide_check` results per rule (`total_rows`, `pass_count`, `review_count`, `fail_count`, `pass_rate`, `worst_row_id`); tagged `anofox.family = 'decide'` |
 
 See [Natural Language to SQL](#natural-language-to-sql) for the DuckDB 2.0 `decide` PEG dialect, all named parameters, and template syntax.
 

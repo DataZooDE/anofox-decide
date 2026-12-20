@@ -37,16 +37,16 @@ SELECT expense_id, employee, category::expense_cat, amount_eur, merchant, descri
 FROM read_csv('examples/data/expenses_audit.csv')
 LIMIT 4;
 
-# 1. Contract discovery: decide_check_summary is tagged anofox.contract = '1', anofox.output = 'summary'
+# 1. Family discovery: decide_check_summary is tagged anofox.family = 'decide'
 query TT
-SELECT DISTINCT function_name, tags['anofox.output']
+SELECT DISTINCT function_name, tags['anofox.family']
 FROM duckdb_functions()
 WHERE function_name IN ('anofox_decide_check_summary', 'decide_check_summary')
-  AND tags['anofox.contract'] = '1'
+  AND tags['anofox.family'] = 'decide'
 ORDER BY function_name;
 ----
-anofox_decide_check_summary	summary
-decide_check_summary	summary
+anofox_decide_check_summary	decide
+decide_check_summary	decide
 
 # 2. LIST(STRUCT) rules with min_p / max_p / review_margin (stub returns 0.5)
 query TTTTII
