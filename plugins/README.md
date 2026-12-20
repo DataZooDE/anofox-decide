@@ -6,4 +6,4 @@ shared with anofox-tabfm), and `decide_accelerate()` downloads them from the ada
 
 | Folder | What it is |
 |---|---|
-| [`anofox-decide/`](anofox-decide/README.md) | The **Claude Code plugin**: four skills that teach an AI assistant the SQL API. Install it with `/plugin marketplace add DataZooDE/anofox-decide`, then `/plugin install anofox-decide@anofox-decide` ([README](../README.md#claude-code-skills)) |
+| [`anofox-decide/`](anofox-decide/README.md) | The **Claude Code plugin**: five skills teaching the SQL API and Decision-Model SQL Primitives Suite (`DECIDE`, `DECIDE SQL`, `DECIDE CHECK`, `DECIDE MAP`, `DECIDE JOIN`, `decide_classify_tree`, `DECIDE PLOT`). Install with `/plugin marketplace add DataZooDE/anofox-decide`, then `/plugin install anofox-decide@anofox-decide` ([README](../README.md#claude-code-skills)) |

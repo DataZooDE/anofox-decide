@@ -12,18 +12,18 @@ description: >
   table. Use when evaluating accuracy on labelled data, comparing models or providers, picking a
   cut-off, fixing a model that says yes too often or too rarely, or plotting ROC / reliability
   curves.
-version: 2026.12.21
+version: 2026.12.22
 user-invocable: false
 ---
 
 # Anofox Decide — Evaluate, Compare & Calibrate
 
-**Extension:** `anofox_decide` v2026.12.21 | **DuckDB:** v1.5.6 / v2.0 | **Dual naming:** `decide_*` and
+**Extension:** `anofox_decide` v2026.12.22 | **DuckDB:** v1.5.6 / v2.0 | **Dual naming:** `decide_*` and
 `anofox_decide_*`
 
 The models answer with probabilities, so their quality is measurable on labelled data. The workflow:
 score a labelled sample with each candidate model into one `runs(model, id, label, p)` table, compare the
-models, calibrate the chosen one, then pick the threshold.
+models, calibrate the chosen one, then pick the threshold. For SQL-level policy audits (`decide_check_summary`), schema mapping (`decide_map_columns`), and chart synthesis (`decide_plot`), see `anofox-decide-sql`.
 
 ## Critical gotchas
 

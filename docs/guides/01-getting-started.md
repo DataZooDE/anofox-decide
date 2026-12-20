@@ -157,4 +157,5 @@ other examples are listed in [`examples/`](../../examples/README.md).
 - Every question kind, `decide_table` and scoring a whole table fast: [Functions](../api/01-functions.md)
 - Which model to use, and how to compare them on your data: [Choosing a model](02-choosing-a-model.md)
 - How good are the probabilities, and how to fix the cut-off: [Evaluate and calibrate](03-evaluate-and-calibrate.md)
+- DECIDE SQL Primitives Suite (`DECIDE`, `CHECK`, `MAP`, `JOIN`, `decide_classify_tree`, `PLOT`): [DECIDE SQL Suite](04-decide-sql-suite.md) and [Architecture](../ARCHITECTURE.md)
 - Something fails: [Troubleshooting](../api/06-troubleshooting.md)
