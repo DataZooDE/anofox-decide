@@ -28,6 +28,8 @@
 
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -115,6 +117,42 @@ void ForwardInterrupt(Connection &conn, ClientContext &outer) {
 void WaitForTasks() {
 	std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
+
+//! Watches the calling context while a secondary query runs on the calling thread, so an interrupt
+//! reaches DuckDB even during a long single ExecuteTask() call (such as a large cross product).
+class InterruptForwarder {
+public:
+	InterruptForwarder(ClientContext &outer_p, Connection &inner_p) : outer(outer_p), inner(inner_p) {
+		worker = std::thread([this]() {
+			std::unique_lock<std::mutex> lk(mu);
+			while (!stop) {
+				if (DecideInterrupted(outer)) {
+					inner.Interrupt();
+					return;
+				}
+				cv.wait_for(lk, std::chrono::milliseconds(10), [this]() { return stop; });
+			}
+		});
+	}
+	~InterruptForwarder() {
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			stop = true;
+		}
+		cv.notify_one();
+		if (worker.joinable()) {
+			worker.join();
+		}
+	}
+
+private:
+	ClientContext &outer;
+	Connection &inner;
+	std::mutex mu;
+	std::condition_variable cv;
+	bool stop = false;
+	std::thread worker;
+};
 
 //! DuckDB 2.0: one QueryResult handle drives the query and then holds its rows.
 template <class CONN>
@@ -536,9 +574,15 @@ DecideReadSession::DecideReadSession(ClientContext &outer_context) : outer(outer
 }
 
 unique_ptr<QueryResult> DecideReadSession::Query(const string &sql, idx_t *row_count_out) {
+	ForwardInterrupt(*conn, outer);
 	idx_t row_count = 0;
 	ReadOnlyTransaction transaction(*conn);
-	auto res = ExecuteInterruptible(*conn, sql, outer, row_count, 0);
+	unique_ptr<QueryResult> res;
+	{
+		InterruptForwarder forwarder(outer, *conn);
+		res = ExecuteInterruptible(*conn, sql, outer, row_count, 0);
+	}
+	ForwardInterrupt(*conn, outer);
 	if (!res->HasError()) {
 		transaction.Commit();
 	}
