@@ -8,6 +8,7 @@
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "httplib.hpp"
+#include "telemetry.hpp"
 #include "yyjson.hpp"
 
 #include <atomic>
@@ -651,4 +652,65 @@ TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection,
 		REQUIRE(stats->RowCount() >= 1);
 		REQUIRE(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() >= 1);
 	}
+}
+
+TEST_CASE("decide_classify_tree sends identical rows once per level", "[anofox_decide][decide_taxonomy]") {
+	MockTaxonomyServer svr([](const std::string &, const std::string &, const std::vector<std::string> &opts) {
+		std::vector<std::pair<std::string, double>> dist;
+		for (size_t i = 0; i < opts.size(); i++) {
+			dist.emplace_back(opts[i], i == 0 ? 0.9 : 0.1 / static_cast<double>(opts.size() - 1));
+		}
+		return std::make_pair(false, dist);
+	});
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterMockModel(con, "mock_dup", svr.Port());
+	con.Query("CREATE TABLE docs AS SELECT i AS id, 'same text' AS body FROM range(100) t(i)");
+	con.Query("CREATE TABLE tax (id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)");
+	con.Query("INSERT INTO tax VALUES ('a', NULL, 'A'), ('b', NULL, 'B'), ('a1', 'a', 'A1'), ('a2', 'a', 'A2')");
+	// One task per row and level: 99 hits on each of the two levels.
+	auto res = con.Query("SELECT count(*), min(leaf_id), max(leaf_id) FROM decide_classify_tree('docs', 'body', 'tax', "
+	                     "beam_width := 1, model := 'mock_dup')");
+	INFO(res->GetError());
+	REQUIRE(!res->HasError());
+	CHECK(duckdb_compat::ResultValue(*res, 0, 0).GetValue<int64_t>() == 100);
+	CHECK(duckdb_compat::ResultValue(*res, 1, 0).ToString() == "a1");
+	CHECK(duckdb_compat::ResultValue(*res, 2, 0).ToString() == "a1");
+	auto stats = con.Query("SELECT batches, dedup_hits FROM decide_stats() WHERE scope = 'last_query'");
+	REQUIRE(stats->RowCount() == 1);
+	CHECK(duckdb_compat::ResultValue(*stats, 0, 0).GetValue<int64_t>() == 2);
+	CHECK(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() == 2 * 99);
+	CHECK(svr.Hits() == 2);
+}
+
+TEST_CASE("decide_join and decide_classify_tree record their function calls", "[anofox_decide][decide_taxonomy]") {
+	// Usage counts go to the telemetry aggregator, not to decide_stats(). The transport is replaced, so nothing is sent.
+	DuckDB db(nullptr);
+	Connection con(db);
+	con.Query("CREATE TABLE docs AS SELECT 1 AS id, 'text' AS body");
+	con.Query("CREATE TABLE tax AS SELECT 'a' AS id, NULL::VARCHAR AS parent_id, 'A' AS label");
+	auto &telemetry = PostHogTelemetry::Instance();
+	const bool was_enabled = telemetry.IsEnabled();
+	std::mutex lock;
+	std::string sent;
+	telemetry.SetAutoFlushEnabledForTesting(false);
+	telemetry.SetTransportForTesting(
+	    [&](const std::string &, const std::string &, const std::vector<PostHogEvent> &events) {
+		    std::lock_guard<std::mutex> guard(lock);
+		    for (const auto &event : events) {
+			    sent += event.GetPropertiesJson();
+		    }
+	    });
+	telemetry.SetEnabled(true);
+	auto tree = con.Query("SELECT * FROM decide_classify_tree('docs', 'body', 'tax', model := 'stub')");
+	auto join = con.Query("SELECT * FROM decide_join('docs', 'docs', 'Same', model := 'stub')");
+	telemetry.Flush();
+	telemetry.SetEnabled(was_enabled);
+	telemetry.SetTransportForTesting({});
+	telemetry.SetAutoFlushEnabledForTesting(true);
+	INFO(tree->GetError() << join->GetError());
+	CHECK(!tree->HasError());
+	CHECK(!join->HasError());
+	CHECK_THAT(sent, Contains("decide_classify_tree"));
+	CHECK_THAT(sent, Contains("decide_join"));
 }

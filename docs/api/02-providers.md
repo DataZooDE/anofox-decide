@@ -52,7 +52,7 @@ SELECT decide_probability('...', '...', model := 'd1.2');
 ```
 
 Per-model options go in a `MAP` (keys `endpoint`, `path`, `model`, `key_env`, `criteria`, `calibration`, `account_id`,
-and for OpenAI `input` and `prompt_cache_key`): a self-hosted
+`max_options`, and for OpenAI `input` and `prompt_cache_key`): a self-hosted
 server, a different model name on the wire, an explicit key variable for a custom endpoint, or
 `criteria: 'name'` for servers whose schema wants a string description per choice option instead of `null`, or a fitted `calibration` ([Calibration](../guides/03-evaluate-and-calibrate.md#calibration)):
 
@@ -61,6 +61,12 @@ SELECT decide_register_model('kev-latest', 'systemone', MAP {'endpoint': 'http:/
 SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2-ultra'});   -- another model name on the wire
 SELECT decide_register_model('mine', 'systemone', MAP {'endpoint': 'https://llm.internal', 'key_env': 'MY_KEY_VAR'});
 ```
+
+`max_options` (2 to 255) says how many options the server takes in one choice question. The default is 255, and 24 for
+`strands`; local models know theirs (20, `julia-2` 255). When `decide_sql`, inline `DECIDE`, `decide_plot`, `decide_map` or
+`decide_classify_tree` has more tables, columns, templates or labels to choose from, it asks in rounds: equal groups in
+one concurrent batch, then the winners against each other. The probabilities you see are those of the last round. The
+options you pass to `decide_choice` yourself are not split.
 
 An endpoint is only `scheme://host[:port]`; a path goes in `path`. Cleartext `http://` works for loopback
 hosts only. `decide_unregister_model('<id>')` removes a model so the id can be registered again, and

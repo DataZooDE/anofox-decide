@@ -4,7 +4,7 @@ description: >
   Choosing, registering and configuring decision models for the anofox_decide DuckDB extension,
   and fixing setup errors. Covers decide_register_model / decide_unregister_model and their
   per-model options MAP (endpoint, path, model, key_env, criteria, calibration, account_id, input,
-  prompt_cache_key). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1.3 / D1.2),
+  prompt_cache_key, max_options). Covers every provider: stub, typesafe (TypeSafe Jev), liquid (Liquid AI D1.3 / D1.2),
   cloudflare (Clef 2, Clef, Clef-flash, Clef-omni), openai (OpenAI Decisions gpt-6-luna), gemini (Gemini Decisions
   gemini-decision-2 / gemini-decision-1), microsoft (Microsoft Decision in Foundry), openrouter (Perplexity Decider & Guardian, NVIDIA Nemotron 3.5, and any decision model via OpenRouter), systemone (Kev or any System One server), strands (strands-decider), and
   local (Julia-1 / 1.5 / 2, Laya). Covers the anofox_decide_allow_remote opt-in, local_only := true, the anofox_decide_model
@@ -120,6 +120,7 @@ SELECT decide_unregister_model('liquid-d1');
 | `account_id` | cloudflare | the 32-character account id |
 | `input` | openai | `'auto'` (default: JSON state sent as JSON), `'text'`, `'json'` |
 | `prompt_cache_key` | openai | default: the model id. `''` sends none |
+| `max_options` | all remote | most options the server takes in one choice question, `2` to `255` (default 255; `strands` 24). `decide_sql`, inline `DECIDE`, `decide_plot`, `decide_map*` and `decide_classify_tree` split longer lists into rounds; your own `decide_choice` options are not split |
 
 ## API keys and secrets
 

@@ -469,7 +469,7 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
                                    const string &question_id, const std::vector<int32_t> *state_ids_given) {
 	const auto label = QuestionLabel(question_id);
 	const string subject = label.empty() ? string("the question") : label;
-	if (options.size() < 2 || options.size() > 20) {
+	if (options.size() < 2 || options.size() > DECIDE_LOCAL_MAX_OPTIONS) {
 		throw InvalidInputException(DecideMsg(
 		    function, subject + " has " + std::to_string(options.size()) + " option" +
 		                  (options.size() == 1 ? "" : "s") + ", but local models need 2 to 20",
@@ -590,8 +590,7 @@ DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const strin
 	if (kind == "noul") {
 		lines = {"true: Yes", "false: No"};
 	} else {
-		constexpr size_t kCodes = 255; // the read-out's width
-		if (options.size() < 2 || options.size() > kCodes) {
+		if (options.size() < 2 || options.size() > DECIDE_JULIA2_MAX_OPTIONS) {
 			throw InvalidInputException(DecideMsg(function,
 			                                      subject + " has " + std::to_string(options.size()) + " option" +
 			                                          (options.size() == 1 ? "" : "s") + ", but this model needs 2 to 255",

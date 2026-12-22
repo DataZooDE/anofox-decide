@@ -1,10 +1,12 @@
 #pragma once
 
 #include "decide_calibration.hpp"
+#include "decide_remote.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/map.hpp"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -67,13 +69,16 @@ struct DecideModelEntry {
 	string input_mode;
 	string prompt_cache_key;
 	bool prompt_cache_key_set = false;
+	// Most options one choice question may carry, when the server takes fewer (or more) than its provider's
+	// default (0: the default, see DecideMaxOptions).
+	idx_t max_options = 0;
 	// Monotonic per-registry revision assigned on every registration so a query can pin one exact
 	// entry across chunks/batches and never silently mix revisions if the id is re-registered.
 	uint64_t revision = 0;
 };
 
 // Per-model remote options from decide_register_model's options MAP
-// (keys: endpoint, path, model, key_env, criteria, calibration, account_id, input, prompt_cache_key).
+// (keys: endpoint, path, model, key_env, criteria, calibration, account_id, input, prompt_cache_key, max_options).
 struct DecideRegisterOptions {
 	string endpoint;
 	string path;
@@ -85,6 +90,7 @@ struct DecideRegisterOptions {
 	string input_mode;       // openai only: auto, text or json
 	string prompt_cache_key; // openai only; set with an empty value to send none
 	bool prompt_cache_key_set = false;
+	string max_options; // a whole number from 2 to 255, or "" for the provider's own limit
 };
 
 // DB-instance-level model registry (tabfm TabFMState pattern): lives in
@@ -151,9 +157,6 @@ DecideResult DecideStubScore(const std::string &state, const std::string &questi
 // Shared evaluation helpers (F6: single home for provider dispatch, default
 // model, per-call limit, and the provider whitelist — previously duplicated
 // across decide_scalars.cpp and decide_table.cpp).
-struct DecideQuestion;
-struct DecideAnswer;
-
 // The anofox_decide_model setting, or "" when it is unset. There is deliberately no fallback to
 // the built-in stub: a silent 0.5 from a test model must never pass for a real answer.
 string DecideDefaultModel(ClientContext &context);
@@ -196,9 +199,71 @@ struct DecideBatchRequest {
 // concurrently (anofox_decide_max_concurrency, connections reused, backing off on a 429); local and
 // stub requests run one after another (local requests of one model are scored together when
 // anofox_decide_batch_tokens > 0, see DecideLocalScoreMany). If a request fails, the error of the first failing request in
-// input order is thrown, and requests after it are not started.
+// input order is thrown, and requests after it are not started. `describe` names request i for that error (e.g. "row
+// 'E5'"): question ids carry no row, so that identical rows share one request.
 vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const vector<DecideBatchRequest> &requests,
-                                                 const char *function);
+                                                 const char *function,
+                                                 const std::function<string(idx_t)> &describe = nullptr);
+
+// Most options one choice question may carry for this model (at least 2).
+idx_t DecideMaxOptions(const DecideModelEntry &entry);
+
+//! One choice among any number of options, whatever the model's option limit.
+struct DecideTournament {
+	DecideModelEntry entry;
+	bool local_only = false;
+	string question_id = "choice";
+	string instruction;
+	string state;
+	vector<string> options;
+	//! Most options per question; 0 for DecideMaxOptions(entry).
+	idx_t max_options = 0;
+	//! Options that each group sends to the next round (at most half of max_options, so that every round shrinks).
+	//! More than one keeps the runners-up of a group in play for callers that use the whole distribution.
+	idx_t advance = 1;
+	//! The text for a group, when it lists the options on offer (default: `state`). `group` holds indices into `options`.
+	std::function<string(const vector<idx_t> &group)> state_of;
+	//! Adjusts the answer for a group before it is ranked (lexical and type priors). Not called for a refused answer.
+	std::function<void(DecideAnswer &answer, const vector<idx_t> &group)> adjust;
+};
+
+struct DecideTournamentResult {
+	//! The answer of the last round. Its probabilities are conditional on `finalists`.
+	DecideAnswer answer;
+	//! Indices of the options offered in the last round, in the order of `options`.
+	vector<idx_t> finalists;
+	//! The model declined to answer in some round.
+	bool refused = false;
+	//! An earlier round was refused or named an option that was not on offer: `answer` is that answer, and there is no
+	//! final one.
+	bool failed = false;
+	//! Index of the chosen option; INVALID_INDEX when refused, failed, or the answer names an option not on offer.
+	idx_t winner = DConstants::INVALID_INDEX;
+	string choice;
+	double confidence = 0.0;
+	idx_t runner_up = DConstants::INVALID_INDEX;
+	//! confidence minus the probability of the runner-up
+	double margin = 0.0;
+	unordered_map<string, double> probabilities;
+};
+
+//! Sizes of the groups that `n` options are split into: as few groups as `max_options` allows, sizes differing by at
+//! most one. No group has a single option for n >= 2 and max_options >= 2.
+vector<idx_t> DecideTournamentGroupSizes(idx_t n, idx_t max_options);
+//! Runs every tournament until at most max_options options are left, without asking the final question. All groups of a
+//! round, over all tournaments, go out in one DecideEvaluateBatch call. Sets answer, finalists, refused and failed.
+vector<DecideTournamentResult> DecideShortlistOptions(ClientContext &context, const vector<DecideTournament> &tournaments,
+                                                      const char *function,
+                                                      const std::function<string(idx_t)> &describe = nullptr);
+//! DecideShortlistOptions plus the final question of every tournament (again one batch). A tournament with a single
+//! option is decided without a model call.
+vector<DecideTournamentResult> DecideRunTournaments(ClientContext &context, const vector<DecideTournament> &tournaments,
+                                                    const char *function,
+                                                    const std::function<string(idx_t)> &describe = nullptr);
+//! One tournament over `options`.
+DecideTournamentResult DecideChooseTournament(ClientContext &context, const DecideModelEntry &entry, const string &state,
+                                              const string &instruction, const vector<string> &options, bool local_only,
+                                              const char *function, idx_t max_options = 0);
 // Rejects entries with an unknown provider (names decide_models() as the fix).
 void RequireKnownProvider(const DecideModelEntry &entry);
 // One entry point for scoring questions against state: remote providers go over HTTP,

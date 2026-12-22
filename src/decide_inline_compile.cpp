@@ -1631,7 +1631,8 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 		idx_t structured_req_start = 0;
 		idx_t structured_req_count = 0;
 		bool has_col_choice = false;
-		idx_t col_choice_req_idx = 0;
+		//! The answer to the column choice; its question is one of `col_tournaments` when there is more than one option.
+		DecideAnswer col_choice_answer;
 		vector<string> col_choice_options;
 		vector<idx_t> col_choice_indices;
 		bool allow_multi_col = false;
@@ -1639,6 +1640,8 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 
 	vector<HoleBatchPlan> plans(holes.size());
 	vector<DecideBatchRequest> batch_requests;
+	vector<DecideTournament> col_tournaments;
+	vector<idx_t> col_tournament_holes;
 
 	for (idx_t hi = 0; hi < holes.size(); hi++) {
 		const auto &hole = holes[hi];
@@ -1704,27 +1707,51 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 				plan.col_choice_options.push_back("MULTI_COLUMN_ROW (multiple columns combined)");
 			}
 
-			if (!plan.col_choice_options.empty()) {
-				DecideBatchRequest req;
-				req.entry = entry;
-				req.state = hole.prompt;
-				req.local_only = local_only;
-				DecideQuestion q;
-				q.id = "col_" + std::to_string(hi);
-				q.kind = "choice";
-				q.instruction = "Which column or row representation best evaluates: " + hole.prompt;
-				q.options = plan.col_choice_options;
-				req.questions.push_back(std::move(q));
-
-				plan.col_choice_req_idx = batch_requests.size();
-				batch_requests.push_back(std::move(req));
+			if (plan.col_choice_options.size() == 1) {
+				plan.col_choice_answer.choice = plan.col_choice_options[0];
+				plan.col_choice_answer.probability = 1.0;
+			} else if (!plan.col_choice_options.empty()) {
+				DecideTournament t;
+				t.entry = entry;
+				t.local_only = local_only;
+				t.question_id = "col_" + std::to_string(hi);
+				t.instruction = "Which column or row representation best evaluates: " + hole.prompt;
+				t.state = hole.prompt;
+				t.options = plan.col_choice_options;
+				col_tournaments.push_back(std::move(t));
+				col_tournament_holes.push_back(hi);
 			}
 		}
 	}
 
-	vector<vector<DecideAnswer>> batch_answers;
-	if (!batch_requests.empty()) {
-		batch_answers = DecideEvaluateBatch(context, batch_requests, "decide_compile_sql");
+	// Column choices with more options than one question may carry are cut down to their finalists first; the final
+	// questions then share one batch with the structured predicates.
+	const auto shortlists = DecideShortlistOptions(context, col_tournaments, "decide_compile_sql");
+	const idx_t structured_requests = batch_requests.size();
+	vector<idx_t> final_holes;
+	for (idx_t t = 0; t < col_tournaments.size(); t++) {
+		if (shortlists[t].failed) {
+			plans[col_tournament_holes[t]].col_choice_answer = shortlists[t].answer;
+			continue;
+		}
+		DecideBatchRequest req;
+		req.entry = col_tournaments[t].entry;
+		req.state = col_tournaments[t].state;
+		req.local_only = col_tournaments[t].local_only;
+		DecideQuestion q;
+		q.id = col_tournaments[t].question_id;
+		q.kind = "choice";
+		q.instruction = col_tournaments[t].instruction;
+		for (auto oi : shortlists[t].finalists) {
+			q.options.push_back(col_tournaments[t].options[oi]);
+		}
+		req.questions.push_back(std::move(q));
+		batch_requests.push_back(std::move(req));
+		final_holes.push_back(col_tournament_holes[t]);
+	}
+	auto batch_answers = DecideEvaluateBatch(context, batch_requests, "decide_compile_sql");
+	for (idx_t f = 0; f < final_holes.size(); f++) {
+		plans[final_holes[f]].col_choice_answer = batch_answers[structured_requests + f][0];
 	}
 
 	// Resolve each hole using strict whitelist validation.
@@ -1752,7 +1779,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 					col_prob = 1.0;
 					return BuildRowStateExpression(nctx);
 				}
-				const auto &ans = batch_answers[plan.col_choice_req_idx][0];
+				const auto &ans = plan.col_choice_answer;
 				col_prob = std::isfinite(ans.probability) ? ans.probability : 1.0;
 				idx_t chosen_idx = 0;
 				bool matched = false;

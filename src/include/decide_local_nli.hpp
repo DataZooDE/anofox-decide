@@ -80,6 +80,10 @@ struct DecideCollatedRow {
 	DecideTruncation truncation;
 };
 
+//! Most options of one question: the marker read-out of the Julia-1 and Laya graphs, and the code read-out of Julia-2.
+constexpr size_t DECIDE_LOCAL_MAX_OPTIONS = 20;
+constexpr size_t DECIDE_JULIA2_MAX_OPTIONS = 255;
+
 // Collate one (state, question, options) row. options must hold 2 to 20
 // nonempty strings (upstream validate_row rule); qtype is 0/1/2. Errors name `function` (the
 // user-facing function) and `question_id` ("" or "q" for the single-question scalars).

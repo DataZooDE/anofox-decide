@@ -15,6 +15,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb_compat.hpp"
+#include "telemetry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -37,7 +38,8 @@ constexpr int64_t MIN_MAX_DEPTH = 1;
 constexpr int64_t MAX_MAX_DEPTH = 32;
 constexpr int64_t DEFAULT_MAX_ROWS = 10000;
 constexpr int64_t MAX_TAXONOMY_NODES = 10000;
-constexpr idx_t ROW_BATCH_SIZE = 64;
+//! Rows scored together, level by level: a whole chunk, since identical rows share requests only within one batch.
+constexpr idx_t ROW_BATCH_SIZE = 2048;
 
 string TrimCopy(const string &s) {
 	size_t start = 0;
@@ -173,8 +175,18 @@ struct DecideTaxonomyBindData : public TableFunctionData {
 	}
 };
 
+//! The choice question about one node's children.
+struct NodeChoice {
+	vector<idx_t> children;
+	string instruction;
+	vector<string> options; // one per child; a repeated label carries its [id]
+	vector<string> base_options;
+	unordered_map<string, idx_t> base_opt_to_first_child;
+};
+
 struct DecideTaxonomyGlobalState : public GlobalTableFunctionState {
 	TaxonomyGraph taxonomy;
+	unordered_map<int64_t, unique_ptr<NodeChoice>> node_choices;
 	DecideModelEntry pinned_model;
 	unique_ptr<QueryResult> query_res;
 	idx_t global_row_idx = 0;
@@ -349,12 +361,33 @@ string BuildChoiceInstruction(const TaxonomyGraph &tax, int64_t parent_idx, cons
 struct ExpandTask {
 	idx_t row_idx;
 	BeamCandidate parent;
-	vector<idx_t> children;
-	vector<string> options;
-	vector<string> base_options;
-	unordered_map<string, idx_t> opt_to_child;
-	unordered_map<string, idx_t> base_opt_to_first_child;
+	const NodeChoice *choice; // owned by the global state
 };
+
+//! The choice among the children of a node (-1: the roots), built once per query.
+const NodeChoice &ChildChoice(DecideTaxonomyGlobalState &gstate, int64_t node_idx, const string &taxonomy_comment) {
+	auto &slot = gstate.node_choices[node_idx];
+	if (!slot) {
+		const TaxonomyGraph &tax = gstate.taxonomy;
+		slot = make_uniq<NodeChoice>();
+		slot->children = node_idx < 0 ? tax.roots : tax.nodes[static_cast<idx_t>(node_idx)].children;
+		slot->instruction = BuildChoiceInstruction(tax, node_idx, taxonomy_comment);
+		unordered_set<string> used_opts;
+		for (idx_t cidx : slot->children) {
+			const auto &cnode = tax.nodes[cidx];
+			string base_opt = cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
+			slot->base_opt_to_first_child.emplace(base_opt, cidx);
+			string opt = base_opt;
+			if (!used_opts.insert(opt).second) {
+				opt += " [" + cnode.id + "]";
+				used_opts.insert(opt);
+			}
+			slot->options.push_back(std::move(opt));
+			slot->base_options.push_back(std::move(base_opt));
+		}
+	}
+	return *slot;
+}
 
 void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind, DecideTaxonomyGlobalState &gstate,
                       const vector<string> &row_ids, const vector<string> &texts, const vector<bool> &has_texts,
@@ -413,68 +446,39 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				ExpandTask t;
 				t.row_idx = r;
 				t.parent = b;
-				t.children = children;
-				unordered_set<string> used_opts;
-				for (idx_t cidx : children) {
-					const auto &cnode = tax.nodes[cidx];
-					string base_opt =
-					    cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
-					t.base_opt_to_first_child.emplace(base_opt, cidx);
-					string opt = base_opt;
-					if (!used_opts.insert(opt).second) {
-						opt += " [" + cnode.id + "]";
-						used_opts.insert(opt);
-					}
-					t.opt_to_child.emplace(opt, cidx);
-					t.options.push_back(std::move(opt));
-					t.base_options.push_back(std::move(base_opt));
-				}
+				t.choice = &ChildChoice(gstate, b.node_idx, bind.taxonomy_comment);
 				tasks.push_back(std::move(t));
 			}
 		}
 
 		if (!tasks.empty()) {
-			vector<DecideBatchRequest> requests;
-			requests.reserve(tasks.size());
-			for (size_t ti = 0; ti < tasks.size(); ti++) {
-				const auto &t = tasks[ti];
-				DecideBatchRequest req;
-				req.entry = gstate.pinned_model;
-				req.local_only = bind.local_only;
-				req.state = texts[start_idx + t.row_idx];
-				DecideQuestion q;
-				q.id = "d" + std::to_string(depth) + "_t" + std::to_string(ti);
-				q.kind = "choice";
-				q.instruction = BuildChoiceInstruction(tax, t.parent.node_idx, bind.taxonomy_comment);
-				q.options = t.options;
-				req.questions.push_back(std::move(q));
-				requests.push_back(std::move(req));
+			vector<DecideTournament> tournaments;
+			tournaments.reserve(tasks.size());
+			for (const auto &t : tasks) {
+				DecideTournament choice;
+				choice.entry = gstate.pinned_model;
+				choice.local_only = bind.local_only;
+				choice.question_id = "node"; // no row or task index, so that identical rows are identical requests
+				choice.instruction = t.choice->instruction;
+				choice.state = texts[start_idx + t.row_idx];
+				choice.options = t.choice->options;
+				// The beam keeps up to beam_width children, which may all sit in one group.
+				choice.advance = static_cast<idx_t>(bind.beam_width);
+				tournaments.push_back(std::move(choice));
 			}
 
-			vector<vector<DecideAnswer>> answers;
+			vector<DecideTournamentResult> answers;
 			{
 				DecideScopedStats stats_scope(&gstate.stats);
-				answers = DecideEvaluateBatch(context, requests, "decide_classify_tree");
-			}
-
-			if (answers.size() != tasks.size()) {
-				throw InvalidInputException(
-				    DecideMsg("decide_classify_tree",
-				              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
-				                  ") returned " + std::to_string(answers.size()) + " answers for " +
-				                  std::to_string(tasks.size()) + " requests"));
+				answers = DecideRunTournaments(context, tournaments, "decide_classify_tree", [&](idx_t ti) {
+					return "row '" + row_ids[start_idx + tasks[ti].row_idx] + "'";
+				});
 			}
 
 			for (size_t ti = 0; ti < tasks.size(); ti++) {
 				const auto &t = tasks[ti];
-				if (answers[ti].empty()) {
-					throw InvalidInputException(
-					    DecideMsg("decide_classify_tree",
-					              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
-					                  ") returned empty answer vector for task " + std::to_string(ti)));
-				}
-				const DecideAnswer &ans = answers[ti][0];
-				if (ans.refused || ans.distribution.empty()) {
+				const DecideAnswer &ans = answers[ti].answer;
+				if (answers[ti].failed || ans.refused || ans.distribution.empty()) {
 					BeamCandidate abst = t.parent;
 					abst.abstained = true;
 					abst.terminal = true;
@@ -499,22 +503,21 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 
 				double best_child_p = -1.0;
 				vector<std::pair<idx_t, std::pair<double, double>>> expanded; // (cidx, (p_new, p_child))
-				expanded.reserve(t.children.size());
+				expanded.reserve(answers[ti].finalists.size());
 				unordered_set<string> used_base_fallback;
-				for (size_t oi = 0; oi < t.options.size(); oi++) {
-					const auto &opt = t.options[oi];
-					auto oit = t.opt_to_child.find(opt);
+				for (idx_t oi : answers[ti].finalists) {
+					const auto &opt = t.choice->options[oi];
 					auto pit = prob_by_opt.find(opt);
-					idx_t target_cidx = 0;
-					if (oit != t.opt_to_child.end() && pit != prob_by_opt.end()) {
-						target_cidx = oit->second;
+					idx_t target_cidx = t.choice->children[oi];
+					if (pit != prob_by_opt.end()) {
+						used_base_fallback.insert(opt);
 					} else {
 						// Fallback: if duplicate sibling labels were [id]-suffixed and the model echoed
 						// the plain un-suffixed label, assign it deterministically to the first matching child.
-						const auto &base_opt = t.base_options[oi];
+						const auto &base_opt = t.choice->base_options[oi];
 						auto bpit = prob_by_opt.find(base_opt);
-						auto bcit = t.base_opt_to_first_child.find(base_opt);
-						if (bpit == prob_by_opt.end() || bcit == t.base_opt_to_first_child.end() ||
+						auto bcit = t.choice->base_opt_to_first_child.find(base_opt);
+						if (bpit == prob_by_opt.end() || bcit == t.choice->base_opt_to_first_child.end() ||
 						    !used_base_fallback.insert(base_opt).second) {
 							continue;
 						}
@@ -679,6 +682,7 @@ void ClassifyNextChunk(ClientContext &context, const DecideTaxonomyBindData &bin
 unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctionBindInput &input,
                                             vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
 	const char *fn_name = "decide_classify_tree";
+	PostHogTelemetry::Instance().RecordFunctionCall(fn_name);
 	if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
 		throw InvalidInputException(DecideMsg(
 		    fn_name, "source, text_col, and taxonomy_table are required and cannot be NULL",

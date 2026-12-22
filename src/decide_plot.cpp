@@ -524,12 +524,35 @@ DecidePlotResult ExecuteDecidePlot(ClientContext &context, const DecidePlotOptio
 		DecideBatchRequest req;
 		req.entry = entry;
 		req.state = BuildSchemaStateDescription(opts.sql_opts.prompt, profile);
-		req.questions = std::move(questions);
 		req.local_only = opts.sql_opts.local_only;
 
-		auto batch_out = DecideEvaluateBatch(context, {std::move(req)}, "decide_plot");
+		// A wide source has more columns than one question may carry: only the finalists join the request.
+		vector<DecideTournament> choices;
+		for (const auto &q : questions) {
+			DecideTournament t;
+			t.entry = entry;
+			t.local_only = req.local_only;
+			t.question_id = q.id;
+			t.instruction = q.instruction;
+			t.state = req.state;
+			t.options = q.options;
+			choices.push_back(std::move(t));
+		}
+		const auto shortlists = DecideShortlistOptions(context, choices, "decide_plot");
 		unordered_map<string, DecideAnswer> ans_by_id;
-		if (!batch_out.empty()) {
+		for (idx_t i = 0; i < questions.size(); i++) {
+			if (shortlists[i].failed) {
+				ans_by_id[questions[i].id] = shortlists[i].answer;
+				continue;
+			}
+			questions[i].options.clear();
+			for (auto oi : shortlists[i].finalists) {
+				questions[i].options.push_back(choices[i].options[oi]);
+			}
+			req.questions.push_back(std::move(questions[i]));
+		}
+		if (!req.questions.empty()) {
+			auto batch_out = DecideEvaluateBatch(context, {std::move(req)}, "decide_plot");
 			for (const auto &ans : batch_out[0]) {
 				ans_by_id[ans.id] = ans;
 			}

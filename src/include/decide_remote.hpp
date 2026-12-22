@@ -41,6 +41,8 @@ namespace anofox {
 // end; 2..DECIDE_MAX_SCORE_LEVELS unique non-empty strings).
 constexpr size_t DECIDE_MIN_SCORE_LEVELS = 2;
 constexpr size_t DECIDE_MAX_SCORE_LEVELS = 10;
+// Most options of one choice question on any remote wire format.
+constexpr size_t DECIDE_REMOTE_MAX_OPTIONS = 255;
 
 struct DecideQuestion {
 	string id;
@@ -98,6 +100,7 @@ struct DecideRemoteProfile {
 	                              // string criteria values instead of null)
 	int default_concurrency;      // requests in flight per chunk when anofox_decide_max_concurrency is 0 (auto)
 	int max_questions;            // the provider's own cap on questions per request; 0 = none known
+	int max_options;              // most options one choice question may carry
 	DecideWire wire;              // the request/answer format
 };
 // nullptr when `provider` is not a remote profile.

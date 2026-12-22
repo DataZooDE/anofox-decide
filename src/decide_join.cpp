@@ -21,6 +21,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb_compat.hpp"
+#include "telemetry.hpp"
 #include "yyjson.hpp"
 
 #include <algorithm>
@@ -650,6 +651,7 @@ vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
 unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBindInput &input,
                                         vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
 	const char *fn_name = "decide_join";
+	PostHogTelemetry::Instance().RecordFunctionCall(fn_name);
 	auto data = make_uniq<DecideJoinBindData>();
 
 	if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() ||
@@ -878,7 +880,7 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			breq.local_only = bind.local_only;
 
 			DecideQuestion dq;
-			dq.id = "p" + std::to_string(offset + i);
+			dq.id = "match"; // no pair index, so that identical pairs are identical requests
 			dq.kind = "noul";
 			dq.instruction = bind.criterion;
 			breq.questions.push_back(std::move(dq));
@@ -888,7 +890,11 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		vector<vector<DecideAnswer>> answers;
 		{
 			DecideScopedStats stats_scope(&gstate.stats);
-			answers = DecideEvaluateBatch(context, requests, fn_name);
+			answers = DecideEvaluateBatch(context, requests, fn_name, [&](idx_t i) {
+				const auto &cp = candidates[offset + i];
+				return "left row '" + left_rows[cp.left_idx].id + "', right row '" + right_rows[cp.right_idx].id +
+				       "'";
+			});
 		}
 
 		if (answers.size() != count) {

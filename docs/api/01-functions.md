@@ -323,7 +323,7 @@ INSERT INTO invoices
 SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', min_confidence := 0.70);
 ```
 
-- **Named parameters**: `sample_rows` (default `10`, bounded `1..100`), `min_confidence` (default `0.70`, bounded `[0.40, 1.0]`), `allow_partial` (default `false`; when `true`, accepts and projects `needs_review` mappings with `0.40 <= p < min_confidence` instead of throwing, and allows them to satisfy `NOT NULL`; unfilled optional target columns always use `DEFAULT` or `CAST(NULL AS <type>)`), `model`, `local_only`.
+- **Named parameters**: `sample_rows` (default `10`, bounded `0..100`; `0` maps on column names and types only: no source value is read or sent to the model), `min_confidence` (default `0.70`, bounded `[0.40, 1.0]`), `allow_partial` (default `false`; when `true`, accepts and projects `needs_review` mappings with `0.40 <= p < min_confidence` instead of throwing, and allows them to satisfy `NOT NULL`; unfilled optional target columns always use `DEFAULT` or `CAST(NULL AS <type>)`), `model`, `local_only`.
 - **Statuses & guardrails**: `mapped` (`p >= min_confidence`), `needs_review` (`0.40 <= p < min_confidence`), `unmapped` (`NONE` or `p < 0.40`), and `missing_required` (`NOT NULL` target column without `DEFAULT` that received no `mapped` source column). `decide_map` raises an actionable `Fix:` error on `missing_required`, `needs_review` (unless `allow_partial := true`), or zero mapped columns.
 - **PEG dialect (DuckDB 2.0+)**: `DECIDE MAP [SQL] FROM <source> INTO <target> [WITH (...)]`. `EXPLAIN DECIDE MAP SQL ...` performs 0 model calls.
 
@@ -458,6 +458,7 @@ many run at the same time.
 | `decide_probability` / `decide_choice` / `decide_score` / `decide_decision` / `decide_many` over a table | one per distinct row for each such call, **up to 8 at a time** | The fast path. A chunk of rows is evaluated together: identical rows are sent once, connections are reused, and a `429` makes the query back off |
 | `decide_table(text, questions)` with constant arguments | one request for all questions | One document, many questions |
 | `unnest(decide_answers(t.text, questions), recursive := true)` over a table | one per distinct row, **up to 8 at a time** | The fast way to get `decide_table`'s rows (one per question) for every row of a table: same columns, same answers, scalar speed |
+| `decide_table(unnest((SELECT list(text) FROM t)), questions)` | one per distinct row, **up to 8 at a time** | Not lateral, so DuckDB hands over whole chunks and each chunk is one batch. No column says which row an answer belongs to; use `decide_answers` when you need that |
 | `LATERAL decide_table(t.text, ...)` over a table | one per row, **one after another** | Gives the same rows, but DuckDB gives the function one row per call in a lateral join, so it cannot be concurrent (measured: with 8 DuckDB threads the peak is still 1 request in flight). Fine for a few rows; use `decide_answers` for many |
 
 Measured on the real Liquid D1 service (8 tickets, three questions each): 176.7 s with

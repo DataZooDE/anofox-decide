@@ -32,10 +32,13 @@ namespace anofox {
 namespace {
 
 constexpr int64_t DEFAULT_SAMPLE_ROWS = 10;
-constexpr int64_t MIN_SAMPLE_ROWS = 1;
+constexpr int64_t MIN_SAMPLE_ROWS = 0; // 0: map on column names, types and comments only
 constexpr int64_t MAX_SAMPLE_ROWS = 100;
 constexpr double DEFAULT_MIN_CONFIDENCE = 0.70;
 constexpr double NEEDS_REVIEW_FLOOR = 0.40;
+//! With more targets than one question may carry: targets each group sends on, so that the 1:1 assignment has
+//! alternatives when two source columns prefer the same target.
+constexpr idx_t MAP_FINALISTS_PER_GROUP = 5;
 constexpr size_t MAX_SAMPLE_VALUE_BYTES = 40;
 constexpr size_t MAX_PREVIEW_BYTES = 80;
 
@@ -428,7 +431,9 @@ void PopulateSourceSamples(ClientContext &context, const DecideMapBindData &bind
 vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideMapBindData &bind, const char *fn_name,
                                            DecideStatsCollector *stats_out) {
 	vector<DecideSqlColumn> src_cols = bind.source_cols;
-	PopulateSourceSamples(context, bind, fn_name, src_cols);
+	if (bind.sample_rows > 0) {
+		PopulateSourceSamples(context, bind, fn_name, src_cols);
+	}
 
 	DecideModelEntry entry = DecideResolveModel(context, fn_name, bind.model, bind.model_from_setting, bind.local_only);
 	const auto &tgt_cols = bind.target_rel.columns;
@@ -448,57 +453,68 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		question_instruction += " Target table: " + bind.target_rel.comment;
 	}
 
-	vector<DecideBatchRequest> requests;
-	requests.reserve(M);
-	for (size_t i = 0; i < M; i++) {
-		DecideBatchRequest req;
-		req.entry = entry;
-		req.state = BuildSourceStateText(src_cols[i]);
-		req.local_only = bind.local_only;
-		DecideQuestion q;
-		q.id = "col_" + std::to_string(i);
-		q.kind = "choice";
-		q.instruction = question_instruction;
-		q.options = options;
-		req.questions.push_back(std::move(q));
-		requests.push_back(std::move(req));
-	}
-
-	vector<vector<DecideAnswer>> batch_answers;
-	{
-		DecideScopedStats scoped(stats_out);
-		batch_answers = DecideEvaluateBatch(context, requests, fn_name);
-	}
-
 	const bool is_stub = StringUtil::CIEquals(entry.provider, "stub");
-	vector<vector<double>> prob_matrix(M, vector<double>(N + 1, 0.0));
+	unordered_map<string, size_t> option_index;
+	for (size_t j = 0; j < N + 1; j++) {
+		option_index.emplace(options[j], j);
+	}
+	// The answer as one probability per target plus NONE, 0 for what was not on offer; false without a usable answer.
+	auto read_distribution = [&](const DecideAnswer &ans, vector<double> &probs) {
+		probs.assign(N + 1, 0.0);
+		double sum = 0.0;
+		for (const auto &kv : ans.distribution) {
+			auto it = option_index.find(kv.first);
+			if (it != option_index.end() && std::isfinite(kv.second) && kv.second > 0.0) {
+				probs[it->second] = kv.second;
+				sum += kv.second;
+			}
+		}
+		return sum > 0.0;
+	};
+
+	vector<DecideTournament> tournaments(M);
 	for (size_t i = 0; i < M; i++) {
-		vector<double> raw(N + 1, 0.0);
-		bool has_valid_dist = false;
-		if (i < batch_answers.size() && !batch_answers[i].empty() && !batch_answers[i][0].refused &&
-		    !batch_answers[i][0].distribution.empty()) {
-			const auto &ans = batch_answers[i][0];
-			double raw_sum = 0.0;
-			for (const auto &kv : ans.distribution) {
-				for (size_t j = 0; j < N + 1; j++) {
-					if (kv.first == options[j]) {
-						double v = (std::isfinite(kv.second) && kv.second > 0.0) ? kv.second : 0.0;
-						raw[j] = v;
-						raw_sum += v;
-						break;
+		auto &t = tournaments[i];
+		t.entry = entry;
+		t.local_only = bind.local_only;
+		t.question_id = "col_" + std::to_string(i);
+		t.instruction = question_instruction;
+		t.state = BuildSourceStateText(src_cols[i]);
+		t.options = options;
+		t.advance = MAP_FINALISTS_PER_GROUP;
+		if (!is_stub) {
+			// Type and ENUM priors count in every round, so that a compatible target is not cut early.
+			t.adjust = [&, i](DecideAnswer &ans, const vector<idx_t> &group) {
+				vector<double> probs;
+				if (!read_distribution(ans, probs)) {
+					return;
+				}
+				probs = ApplyMapTypeEnumPrior(src_cols[i], tgt_cols, probs);
+				ans.distribution.clear();
+				idx_t best = group[0];
+				for (auto j : group) {
+					ans.distribution.emplace_back(options[j], probs[j]);
+					if (probs[j] > probs[best]) {
+						best = j;
 					}
 				}
-			}
-			has_valid_dist = (raw_sum > 0.0);
+				ans.choice = options[best];
+				ans.probability = probs[best];
+			};
 		}
-		if (!has_valid_dist) {
-			raw.assign(N + 1, 0.0);
-			raw[N] = 1.0;
-			prob_matrix[i] = std::move(raw);
-		} else if (!is_stub) {
-			prob_matrix[i] = ApplyMapTypeEnumPrior(src_cols[i], tgt_cols, raw);
-		} else {
-			prob_matrix[i] = std::move(raw);
+	}
+
+	vector<DecideTournamentResult> matched;
+	{
+		DecideScopedStats scoped(stats_out);
+		matched = DecideRunTournaments(context, tournaments, fn_name);
+	}
+
+	vector<vector<double>> prob_matrix(M, vector<double>(N + 1, 0.0));
+	for (size_t i = 0; i < M; i++) {
+		if (matched[i].failed || matched[i].refused || !read_distribution(matched[i].answer, prob_matrix[i])) {
+			prob_matrix[i].assign(N + 1, 0.0);
+			prob_matrix[i][N] = 1.0;
 		}
 	}
 
@@ -623,7 +639,8 @@ void ParseNamedParams(const TableFunctionBindInput &input, const char *fn_name, 
 			data.sample_rows = kv.second.GetValue<int64_t>();
 			if (data.sample_rows < MIN_SAMPLE_ROWS || data.sample_rows > MAX_SAMPLE_ROWS) {
 				throw InvalidInputException(
-				    DecideMsg(fn_name, "sample_rows must be between 1 and 100", "pass sample_rows := 10"));
+				    DecideMsg(fn_name, "sample_rows must be between 0 and 100",
+				              "pass sample_rows := 10, or 0 to map on column names and types without sending any values"));
 			}
 		} else if (key == "min_confidence") {
 			data.min_confidence = kv.second.GetValue<double>();

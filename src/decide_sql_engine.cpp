@@ -61,10 +61,7 @@ constexpr const char *SENTINEL_OPT_WHERE = "__anofox_opt_where";
 constexpr const char *SENTINEL_OPT_AND = "__anofox_opt_and";
 constexpr const char *SENTINEL_OPT_LIMIT = "__anofox_opt_limit";
 
-constexpr idx_t STAGE1_CHUNK_SIZE = 24;
 constexpr idx_t SUBQUERY_OPTIONS_LIMIT = 100;
-//! Most options a single choice question may carry (the smallest limit among the providers).
-constexpr idx_t SUBQUERY_CHOICE_MAX = 20;
 
 string ExtractStringArg(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
@@ -2374,36 +2371,31 @@ vector<string> MatchSubqueryOptions(const string &prompt, const vector<string> &
 	return named;
 }
 
-//! Reduces `candidates` to at most SUBQUERY_CHOICE_MAX by rounds of evenly sized groups, of which the model picks one
-//! winner each, so that every candidate is scored whatever its position.
-vector<string> ShortlistSubqueryOptions(ClientContext &context, const DecideModelEntry &entry,
-                                        const DecideSqlOptions &options, const string &question_id,
-                                        const string &instruction, vector<string> candidates) {
-	while (candidates.size() > SUBQUERY_CHOICE_MAX) {
-		const idx_t n = candidates.size();
-		const idx_t groups = (n + SUBQUERY_CHOICE_MAX - 1) / SUBQUERY_CHOICE_MAX;
-		vector<DecideQuestion> round;
-		for (idx_t g = 0; g < groups; g++) {
-			DecideQuestion q;
-			q.id = question_id + "_r" + std::to_string(g);
-			q.kind = "choice";
-			q.instruction = instruction;
-			q.options.assign(candidates.begin() + g * n / groups, candidates.begin() + (g + 1) * n / groups);
-			round.push_back(std::move(q));
-		}
-		const auto answers = DecideEvaluate(context, entry, options.prompt, round, "decide_sql", options.local_only);
-		vector<string> winners;
-		for (idx_t g = 0; g < groups; g++) {
-			const auto &opts = round[g].options;
-			if (g >= answers.size() || std::find(opts.begin(), opts.end(), answers[g].choice) == opts.end()) {
-				throw InvalidInputException("decide_sql: model returned an option for '%s' that was not offered",
-				                            question_id);
-			}
-			winners.push_back(answers[g].choice);
-		}
-		candidates = std::move(winners);
+//! The entries of `values` at `indices`.
+template <class T>
+vector<T> PickIndices(const vector<T> &values, const vector<idx_t> &indices) {
+	vector<T> out;
+	out.reserve(indices.size());
+	for (auto idx : indices) {
+		out.push_back(values[idx]);
 	}
-	return candidates;
+	return out;
+}
+
+//! Fuses the answer for a group of `options` with the lexical priors of its members.
+std::function<void(DecideAnswer &, const vector<idx_t> &)> FusePriors(const vector<string> &options,
+                                                                      const vector<double> &priors, double lambda) {
+	return [&options, &priors, lambda](DecideAnswer &answer, const vector<idx_t> &group) {
+		FuseChoiceDistributionWithPrior(answer, PickIndices(options, group), PickIndices(priors, group), lambda);
+	};
+}
+
+double MaxPrior(const vector<double> &priors, const vector<idx_t> &indices) {
+	double out = 0.0;
+	for (auto idx : indices) {
+		out = std::max(out, priors[idx]);
+	}
+	return out;
 }
 
 } // namespace
@@ -2480,91 +2472,57 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		if (options.templates.size() == 1) {
 			stage1_audit.routing_candidates.emplace_back(options.templates[0].name, 1.0);
 		} else {
-			vector<idx_t> candidates(options.templates.size());
+			vector<double> priors(options.templates.size(), 0.0);
+			DecideTournament t;
+			t.entry = entry;
+			t.local_only = options.local_only;
+			t.question_id = "template_choose";
+			t.instruction = "Which SQL query template best answers the user's question?";
 			for (idx_t i = 0; i < options.templates.size(); i++) {
-				candidates[i] = i;
-			}
-			DecideAnswer final_ans;
-			vector<string> final_disp_opts;
-			vector<idx_t> final_cand_indices;
-			double final_max_prior = 0.0;
-
-			while (candidates.size() > 1) {
-				vector<idx_t> next_round;
-				bool is_final_round = (candidates.size() <= STAGE1_CHUNK_SIZE);
-				for (idx_t start = 0; start < candidates.size(); start += STAGE1_CHUNK_SIZE) {
-					idx_t end = std::min<idx_t>(candidates.size(), start + STAGE1_CHUNK_SIZE);
-					std::ostringstream state_os;
-					state_os << "Question: " << options.prompt << "\n\nCandidate SQL templates:\n";
-					vector<string> disp_opts;
-					vector<idx_t> round_indices;
-					for (idx_t j = start; j < end; j++) {
-						const auto &tpl = options.templates[candidates[j]];
-						string opt_label = tpl.name;
-						if (!tpl.description.empty()) {
-							opt_label += " — " + tpl.description;
-						}
-						state_os << "- " << opt_label << "\n";
-						disp_opts.push_back(opt_label);
-						round_indices.push_back(candidates[j]);
-					}
-					DecideQuestion q;
-					q.id = is_final_round ? "template_choose" : ("template_choose_r_" + std::to_string(start));
-					q.kind = "choice";
-					q.instruction = "Which SQL query template best answers the user's question?";
-					q.options = disp_opts;
-					auto answers = DecideEvaluate(context, entry, state_os.str(), {q}, "decide_sql", options.local_only);
-					DecideAnswer ans = answers[0];
-					double round_max_prior = 0.0;
-					if (!is_stub_model) {
-						vector<double> priors;
-						priors.reserve(round_indices.size());
-						for (idx_t idx : round_indices) {
-							double p = ScoreNamedTemplateLexicalMatch(options.prompt, clause_cues, options.templates[idx]);
-							round_max_prior = std::max(round_max_prior, p);
-							priors.push_back(p);
-						}
-						FuseChoiceDistributionWithPrior(ans, disp_opts, priors, 1.0);
-					}
-					if (is_final_round) {
-						final_ans = ans;
-						final_disp_opts = disp_opts;
-						final_cand_indices = round_indices;
-						final_max_prior = round_max_prior;
-					}
-					idx_t picked = DConstants::INVALID_INDEX;
-					for (idx_t k = 0; k < disp_opts.size(); k++) {
-						if (StringUtil::CIEquals(disp_opts[k], ans.choice)) {
-							picked = round_indices[k];
-							break;
-						}
-					}
-					if (picked == DConstants::INVALID_INDEX) {
-						result.status = "needs_clarification";
-						result.has_sql = false;
-						result.has_clarification = true;
-						result.confidence = ans.probability;
-						result.clarification = "Model returned an unrecognized template choice '" + ans.choice +
-						                       "'. Please clarify your request or pass template := ...";
-						result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
-						return result;
-					}
-					next_round.push_back(picked);
+				const auto &tpl = options.templates[i];
+				t.options.push_back(tpl.description.empty() ? tpl.name : tpl.name + " — " + tpl.description);
+				if (!is_stub_model) {
+					priors[i] = ScoreNamedTemplateLexicalMatch(options.prompt, clause_cues, tpl);
 				}
-				candidates = std::move(next_round);
 			}
-			winner_idx = candidates[0];
+			const auto labels = t.options;
+			t.state_of = [&](const vector<idx_t> &group) {
+				string state = "Question: " + options.prompt + "\n\nCandidate SQL templates:\n";
+				for (auto idx : group) {
+					state += "- " + labels[idx] + "\n";
+				}
+				return state;
+			};
+			if (!is_stub_model) {
+				t.adjust = FusePriors(labels, priors, 1.0);
+			}
+			const auto routed = DecideRunTournaments(context, {t}, "decide_sql")[0];
+			const auto &final_ans = routed.answer;
+			if (routed.winner == DConstants::INVALID_INDEX) {
+				result.status = "needs_clarification";
+				result.has_sql = false;
+				result.has_clarification = true;
+				result.confidence = std::isfinite(final_ans.probability) ? final_ans.probability : 0.0;
+				result.clarification =
+				    (routed.refused ? string("The model declined to choose a template")
+				                    : "Model returned an unrecognized template choice '" + final_ans.choice + "'") +
+				    ". Please clarify your request or pass template := ...";
+				result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+				return result;
+			}
+			winner_idx = routed.winner;
+			const double final_max_prior = MaxPrior(priors, routed.finalists);
 
 			vector<pair<string, double>> ranked;
-			for (idx_t k = 0; k < final_disp_opts.size() && k < final_cand_indices.size(); k++) {
+			for (auto idx : routed.finalists) {
 				double p = 0.0;
 				for (const auto &kv : final_ans.distribution) {
-					if (StringUtil::CIEquals(kv.first, final_disp_opts[k])) {
+					if (StringUtil::CIEquals(kv.first, labels[idx])) {
 						p = kv.second;
 						break;
 					}
 				}
-				ranked.emplace_back(options.templates[final_cand_indices[k]].name, p);
+				ranked.emplace_back(options.templates[idx].name, p);
 			}
 			std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
 			stage1_audit.routing_candidates = ranked;
@@ -2642,23 +2600,58 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			part_qs.push_back(std::move(bq));
 			primary_opts.push_back(summary);
 		}
+		vector<PartLexicalSignal> lex_sigs(parts_meta.size());
+		vector<double> primary_priors(parts_meta.size(), 0.0);
+		if (!is_stub_model) {
+			for (idx_t i = 0; i < parts_meta.size(); i++) {
+				lex_sigs[i] = ScorePartLexicalMatch(options.prompt, clause_cues, parts_meta[i]);
+				primary_priors[i] = lex_sigs[i].primary_score;
+			}
+		}
+
+		// The primary part is one more question of the same request, over the finalists when there are too many parts.
+		DecideTournament primary;
+		primary.entry = entry;
+		primary.local_only = options.local_only;
+		primary.question_id = "primary_part";
+		primary.instruction = "Which part holds the main metric or entity the user is asking about?";
+		primary.state = state_os.str();
+		primary.options = primary_opts;
+		if (!is_stub_model) {
+			primary.adjust = FusePriors(primary_opts, primary_priors, 0.8);
+		}
+		const auto primary_shortlist = DecideShortlistOptions(context, {primary}, "decide_sql")[0];
 		DecideQuestion pq;
-		pq.id = "primary_part";
+		pq.id = primary.question_id;
 		pq.kind = "choice";
-		pq.instruction = "Which part holds the main metric or entity the user is asking about?";
-		pq.options = primary_opts;
-		part_qs.push_back(std::move(pq));
+		pq.instruction = primary.instruction;
+		pq.options = PickIndices(primary_opts, primary_shortlist.finalists);
+		const bool ask_primary = !primary_shortlist.failed && pq.options.size() >= 2;
+		if (ask_primary) {
+			part_qs.push_back(pq);
+		}
 
 		auto part_answers =
 		    DecideEvaluate(context, entry, state_os.str(), part_qs, "decide_sql", options.local_only);
+		if (!ask_primary) {
+			DecideAnswer known = primary_shortlist.answer;
+			if (!primary_shortlist.failed) { // a single part needs no question
+				known.id = pq.id;
+				known.kind = pq.kind;
+				known.model = entry.id;
+				known.choice = primary_opts[0];
+				known.probability = 1.0;
+				known.distribution.emplace_back(primary_opts[0], 1.0);
+			}
+			part_qs.push_back(std::move(pq));
+			part_answers.push_back(std::move(known));
+		}
 
-		vector<PartLexicalSignal> lex_sigs(parts_meta.size());
 		vector<double> bin_probs(parts_meta.size(), 0.0);
 		double max_bin_p = 0.0;
 		for (idx_t i = 0; i < parts_meta.size(); i++) {
 			double raw_p = part_answers[i].probability;
 			if (!is_stub_model) {
-				lex_sigs[i] = ScorePartLexicalMatch(options.prompt, clause_cues, parts_meta[i]);
 				bin_probs[i] = FuseBinaryProbabilityWithLexical(raw_p, lex_sigs[i]);
 			} else {
 				bin_probs[i] = raw_p;
@@ -2667,12 +2660,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 		}
 
 		DecideAnswer primary_ans = part_answers[parts_meta.size()];
-		if (!is_stub_model) {
-			vector<double> primary_priors(parts_meta.size(), 0.0);
-			for (idx_t i = 0; i < parts_meta.size(); i++) {
-				primary_priors[i] = lex_sigs[i].primary_score;
-			}
-			FuseChoiceDistributionWithPrior(primary_ans, primary_opts, primary_priors, 0.8);
+		if (ask_primary && primary.adjust) {
+			primary.adjust(primary_ans, primary_shortlist.finalists);
 		}
 
 		idx_t primary_idx = DConstants::INVALID_INDEX;
@@ -2837,60 +2826,45 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 		idx_t winner_idx = 0;
 		if (relations.size() > 1) {
-			vector<idx_t> candidates(relations.size());
+			vector<double> rel_priors(relations.size(), 0.0);
+			DecideTournament t;
+			t.entry = entry;
+			t.local_only = options.local_only;
+			t.question_id = "table_select";
+			t.instruction = "Which table best answers the question?";
 			for (idx_t i = 0; i < relations.size(); i++) {
-				candidates[i] = i;
-			}
-			DecideAnswer final_ans;
-			double final_max_rel_prior = 0.0;
-			while (candidates.size() > 1) {
-				vector<idx_t> next_round;
-				bool is_final_round = (candidates.size() <= STAGE1_CHUNK_SIZE);
-				for (idx_t start = 0; start < candidates.size(); start += STAGE1_CHUNK_SIZE) {
-					idx_t end = std::min<idx_t>(candidates.size(), start + STAGE1_CHUNK_SIZE);
-					std::ostringstream state_os;
-					state_os << "Question: " << options.prompt << "\n\nCandidate tables:\n";
-					vector<string> opt_names;
-					for (idx_t j = start; j < end; j++) {
-						const auto &rel = relations[candidates[j]];
-						state_os << "- " << rel.OptionDescription() << "\n";
-						opt_names.push_back(rel.display_name);
-					}
-					DecideQuestion q;
-					q.id = is_final_round ? "table_select" : ("table_select_r_" + std::to_string(start));
-					q.kind = "choice";
-					q.instruction = "Which table best answers the question?";
-					q.options = opt_names;
-					auto answers = DecideEvaluate(context, entry, state_os.str(), {q}, "decide_sql", options.local_only);
-					DecideAnswer ans = answers[0];
-					double round_max_prior = 0.0;
-					if (!is_stub_model) {
-						vector<double> rel_priors;
-						rel_priors.reserve(end - start);
-						for (idx_t j = start; j < end; j++) {
-							double rp =
-							    ScoreRelationLexicalMatch(options.prompt, clause_cues, relations[candidates[j]], relations);
-							round_max_prior = std::max(round_max_prior, rp);
-							rel_priors.push_back(rp);
-						}
-						FuseChoiceDistributionWithPrior(ans, opt_names, rel_priors, 0.8);
-					}
-					if (is_final_round) {
-						final_ans = ans;
-						final_max_rel_prior = round_max_prior;
-					}
-					idx_t picked = candidates[start];
-					for (idx_t j = start; j < end; j++) {
-						if (StringUtil::CIEquals(relations[candidates[j]].display_name, ans.choice)) {
-							picked = candidates[j];
-							break;
-						}
-					}
-					next_round.push_back(picked);
+				t.options.push_back(relations[i].display_name);
+				if (!is_stub_model) {
+					rel_priors[i] = ScoreRelationLexicalMatch(options.prompt, clause_cues, relations[i], relations);
 				}
-				candidates = std::move(next_round);
 			}
-			winner_idx = candidates[0];
+			const auto rel_names = t.options;
+			t.state_of = [&](const vector<idx_t> &group) {
+				string state = "Question: " + options.prompt + "\n\nCandidate tables:\n";
+				for (auto idx : group) {
+					state += "- " + relations[idx].OptionDescription() + "\n";
+				}
+				return state;
+			};
+			if (!is_stub_model) {
+				t.adjust = FusePriors(rel_names, rel_priors, 0.8);
+			}
+			const auto selected = DecideRunTournaments(context, {t}, "decide_sql")[0];
+			const auto &final_ans = selected.answer;
+			if (selected.winner == DConstants::INVALID_INDEX) {
+				result.status = "needs_clarification";
+				result.has_sql = false;
+				result.has_clarification = true;
+				result.confidence = std::isfinite(final_ans.probability) ? final_ans.probability : 0.0;
+				result.clarification =
+				    (selected.refused ? string("The model declined to choose a table")
+				                      : "Model returned an unrecognized table choice '" + final_ans.choice + "'") +
+				    ". Please specify the table name or pass template := ...";
+				result.decisions_json = "{\"status\":\"needs_clarification\",\"decisions\":[]}";
+				return result;
+			}
+			winner_idx = selected.winner;
+			const double final_max_rel_prior = MaxPrior(rel_priors, selected.finalists);
 
 			// Near-tie & vague-prompt detection on Stage 1:
 			// when zero table/column tokens match the prompt, require higher model confidence (>= 0.65)
@@ -3491,8 +3465,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				q.kind = "choice";
 				q.instruction = "Which filter value for '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) +
 				                "' matches the user's request?";
-				q.options =
-				    ShortlistSubqueryOptions(context, entry, options, q.id, q.instruction, m.subquery.options);
+				q.options = m.subquery.options;
 				raw_opts = q.options;
 				add = true;
 			}
@@ -3573,6 +3546,129 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			state_os << " (time grain: " << literals.suggested_grain << ")";
 		}
 
+		// Generalizable Bayesian schema-linking priors of the choice slots, for non-stub decision models
+		struct SlotPriors {
+			vector<double> priors;
+			double lambda = 0.0; // 0: no fusion
+			double max_col_lex = 0.0;
+		};
+		auto slot_priors = [&](const DecideTemplateSlot &s, const vector<string> &raw_opts) {
+			const string sname = StringUtil::Lower(s.slot_name);
+			SlotPriors out;
+			out.priors.resize(raw_opts.size(), 0.0);
+			if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
+			    !clause_cues.grouping_phrase.empty()) {
+				for (size_t k = 0; k < raw_opts.size(); ++k) {
+					out.priors[k] = ScoreColumnLexicalMatch(clause_cues.grouping_phrase, raw_opts[k], alias_to_table,
+					                                        col_comments);
+					out.max_col_lex = std::max(out.max_col_lex, out.priors[k]);
+				}
+				if (out.max_col_lex >= 2.0) {
+					for (size_t k = 0; k < raw_opts.size(); ++k) {
+						if (IsNoneLiteral(raw_opts[k])) {
+							out.priors[k] = -2.5;
+						}
+					}
+				}
+				out.lambda = 1.25;
+			} else if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
+			           clause_cues.grouping_phrase.empty() && s.allow_none) {
+				const string lp = StringUtil::Lower(options.prompt);
+				if (lp.find(" each ") == string::npos && lp.find(" every ") == string::npos &&
+				    lp.find("breakdown") == string::npos) {
+					for (size_t k = 0; k < raw_opts.size(); ++k) {
+						if (IsNoneLiteral(raw_opts[k])) {
+							out.priors[k] = 2.5;
+						}
+					}
+					out.lambda = 1.0;
+				}
+			} else if (s.kind == DecideSlotKind::CHOICE_EXPR &&
+			           (sname == "metric" || sname == "filter_metric") &&
+			           !clause_cues.metric_phrase.empty()) {
+				for (size_t k = 0; k < raw_opts.size(); ++k) {
+					out.priors[k] = ScoreColumnLexicalMatch(clause_cues.metric_phrase, raw_opts[k], alias_to_table,
+					                                        col_comments);
+					out.max_col_lex = std::max(out.max_col_lex, out.priors[k]);
+				}
+				out.lambda = 1.15;
+			} else if (s.kind == DecideSlotKind::CALL_CHOICE) {
+				bool has_num_match = true;
+				if (!options.parts.empty()) {
+					has_num_match = false;
+					for (const auto &m_slot : metas) {
+						if (m_slot.slot.kind == DecideSlotKind::CHOICE_EXPR &&
+						    StringUtil::CIEquals(m_slot.slot.slot_name, "metric")) {
+							for (const auto &mopt : m_slot.slot.options) {
+								if (ScoreColumnLexicalMatch(clause_cues.metric_phrase, mopt, alias_to_table,
+								                            col_comments) > 0.0) {
+									has_num_match = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+				for (size_t k = 0; k < raw_opts.size(); ++k) {
+					out.priors[k] = ScoreAggLexicalPrior(options.prompt, raw_opts[k],
+					                                     !clause_cues.grouping_phrase.empty(), has_num_match);
+				}
+				out.lambda = 1.0;
+			} else if (s.kind == DecideSlotKind::ORDER_DIRECTION) {
+				for (size_t k = 0; k < raw_opts.size(); ++k) {
+					out.priors[k] = ScoreOrderDirectionPrior(options.prompt, raw_opts[k]);
+				}
+				out.lambda = 1.0;
+			}
+			return out;
+		};
+		vector<SlotPriors> batch_priors(batch.size());
+		vector<DecideTournament> oversized;
+		vector<idx_t> oversized_idx;
+		const idx_t max_options = DecideMaxOptions(entry);
+		for (idx_t i = 0; i < batch.size(); i++) {
+			if (batch[i].kind != "choice") {
+				continue;
+			}
+			if (!is_stub_model && batch[i].options.size() == batch_raw_options[i].size() &&
+			    batch[i].options.size() >= 2) {
+				batch_priors[i] = slot_priors(metas[batch_meta_idx[i]].slot, batch_raw_options[i]);
+			}
+			if (batch[i].options.size() > max_options) {
+				DecideTournament t;
+				t.entry = entry;
+				t.local_only = options.local_only;
+				t.question_id = batch[i].id;
+				t.instruction = batch[i].instruction;
+				t.state = state_os.str();
+				t.options = batch[i].options;
+				if (batch_priors[i].lambda > 0.0) {
+					t.adjust = FusePriors(batch[i].options, batch_priors[i].priors, batch_priors[i].lambda);
+				}
+				oversized.push_back(std::move(t));
+				oversized_idx.push_back(i);
+			}
+		}
+		// Slots with more options than one question may carry: only the finalists join the request below.
+		const auto shortlists = DecideShortlistOptions(context, oversized, "decide_sql");
+		for (idx_t k = 0; k < shortlists.size(); k++) {
+			const idx_t i = oversized_idx[k];
+			const auto &finalists = shortlists[k].finalists;
+			if (shortlists[k].failed) {
+				const auto &slot = metas[batch_meta_idx[i]].slot;
+				throw InvalidInputException(
+				    "decide_sql: model %s for slot '%s' (not in declared options)",
+				    shortlists[k].refused ? string("declined to choose")
+				                          : "returned invalid choice '" + shortlists[k].answer.choice + "'",
+				    slot.slot_name.empty() ? slot.sentinel_id : slot.slot_name);
+			}
+			batch[i].options = PickIndices(batch[i].options, finalists);
+			batch_raw_options[i] = PickIndices(batch_raw_options[i], finalists);
+			if (!batch_priors[i].priors.empty()) {
+				batch_priors[i].priors = PickIndices(batch_priors[i].priors, finalists);
+			}
+		}
+
 		batch_answers = DecideEvaluate(context, entry, state_os.str(), batch, "decide_sql", options.local_only);
 		bool agg_resolved_to_count = false;
 		for (idx_t i = 0; i < batch.size() && i < batch_answers.size(); i++) {
@@ -3595,80 +3691,11 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				const auto &raw_opts = batch_raw_options[i];
 				const string sname = StringUtil::Lower(s.slot_name);
 
-				// Generalizable Bayesian schema-linking fusion for non-stub decision models
-				double max_col_lex = 0.0;
-				if (!is_stub_model && disp_opts.size() == raw_opts.size() && disp_opts.size() >= 2) {
-					vector<double> priors(raw_opts.size(), 0.0);
-					double lambda = 0.0;
-					if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
-					    !clause_cues.grouping_phrase.empty()) {
-						for (size_t k = 0; k < raw_opts.size(); ++k) {
-							priors[k] = ScoreColumnLexicalMatch(clause_cues.grouping_phrase, raw_opts[k],
-							                                    alias_to_table, col_comments);
-							max_col_lex = std::max(max_col_lex, priors[k]);
-						}
-						if (max_col_lex >= 2.0) {
-							for (size_t k = 0; k < raw_opts.size(); ++k) {
-								if (IsNoneLiteral(raw_opts[k])) {
-									priors[k] = -2.5;
-								}
-							}
-						}
-						lambda = 1.25;
-					} else if (s.kind == DecideSlotKind::CHOICE_EXPR && sname == "dim" &&
-					           clause_cues.grouping_phrase.empty() && s.allow_none) {
-						const string lp = StringUtil::Lower(options.prompt);
-						if (lp.find(" each ") == string::npos && lp.find(" every ") == string::npos &&
-						    lp.find("breakdown") == string::npos) {
-							for (size_t k = 0; k < raw_opts.size(); ++k) {
-								if (IsNoneLiteral(raw_opts[k])) {
-									priors[k] = 2.5;
-								}
-							}
-							lambda = 1.0;
-						}
-					} else if (s.kind == DecideSlotKind::CHOICE_EXPR &&
-					           (sname == "metric" || sname == "filter_metric") &&
-					           !clause_cues.metric_phrase.empty()) {
-						for (size_t k = 0; k < raw_opts.size(); ++k) {
-							priors[k] = ScoreColumnLexicalMatch(clause_cues.metric_phrase, raw_opts[k], alias_to_table,
-							                                    col_comments);
-							max_col_lex = std::max(max_col_lex, priors[k]);
-						}
-						lambda = 1.15;
-					} else if (s.kind == DecideSlotKind::CALL_CHOICE) {
-						bool has_num_match = true;
-						if (!options.parts.empty()) {
-							has_num_match = false;
-							for (const auto &m_slot : metas) {
-								if (m_slot.slot.kind == DecideSlotKind::CHOICE_EXPR &&
-								    StringUtil::CIEquals(m_slot.slot.slot_name, "metric")) {
-									for (const auto &mopt : m_slot.slot.options) {
-										if (ScoreColumnLexicalMatch(clause_cues.metric_phrase, mopt, alias_to_table,
-										                            col_comments) > 0.0) {
-											has_num_match = true;
-											break;
-										}
-									}
-								}
-							}
-						}
-						for (size_t k = 0; k < raw_opts.size(); ++k) {
-							priors[k] = ScoreAggLexicalPrior(options.prompt, raw_opts[k],
-							                                 !clause_cues.grouping_phrase.empty(), has_num_match);
-						}
-						lambda = 1.0;
-					} else if (s.kind == DecideSlotKind::ORDER_DIRECTION) {
-						for (size_t k = 0; k < raw_opts.size(); ++k) {
-							priors[k] = ScoreOrderDirectionPrior(options.prompt, raw_opts[k]);
-						}
-						lambda = 1.0;
-					}
-					if (lambda > 0.0) {
-						FuseChoiceDistributionWithPrior(ans, disp_opts, priors, lambda);
-						batch_answers[i] = ans;
-						rv.probability = ans.probability;
-					}
+				const double max_col_lex = batch_priors[i].max_col_lex;
+				if (batch_priors[i].lambda > 0.0) {
+					FuseChoiceDistributionWithPrior(ans, disp_opts, batch_priors[i].priors, batch_priors[i].lambda);
+					batch_answers[i] = ans;
+					rv.probability = ans.probability;
 				}
 
 				// Strictly map model choice back to declared raw SQL option (security: never trust arbitrary strings)

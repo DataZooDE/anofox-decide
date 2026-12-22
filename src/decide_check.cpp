@@ -646,6 +646,7 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 	};
 	vector<RowMeta> rows(nrows);
 	vector<DecideBatchRequest> requests;
+	vector<idx_t> request_rows;
 	unordered_map<string, idx_t> req_lookup;
 
 	struct CellRef {
@@ -687,6 +688,8 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 
 			// Keep NLI premise free of catalog policy comments so rule keywords never leak into row/column state.
 			const string &full_state = raw_state;
+			// One request per row and text. Never merge rows here: their questions would share ids within one request,
+			// which remote providers reject. DecideEvaluateBatch sends identical requests of different rows once.
 			const string req_key = std::to_string(r) + "\x1f" + full_state;
 
 			idx_t req_idx = 0;
@@ -699,12 +702,13 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 				breq.state = full_state;
 				breq.local_only = bind.local_only;
 				requests.push_back(std::move(breq));
+				request_rows.push_back(r);
 			} else {
 				req_idx = it->second;
 			}
 
 			DecideQuestion dq;
-			dq.id = "r" + std::to_string(r) + "_q" + std::to_string(qi);
+			dq.id = "q" + std::to_string(qi); // no row index, so that identical rows are identical requests
 			dq.kind = "noul";
 			dq.instruction = rule.rule;
 
@@ -716,7 +720,8 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 	vector<vector<DecideAnswer>> answers;
 	{
 		DecideScopedStats stats_scope(&gstate.stats);
-		answers = DecideEvaluateBatch(context, requests, fn_name);
+		answers = DecideEvaluateBatch(context, requests, fn_name,
+		                              [&](idx_t i) { return "row '" + rows[request_rows[i]].row_id + "'"; });
 	}
 
 	for (idx_t r = 0; r < nrows; r++) {

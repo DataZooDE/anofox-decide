@@ -87,9 +87,9 @@ struct DecideSqlFixture {
 		REQUIRE_FALSE(res->HasError());
 	}
 
-	void RegisterMockRemote(const std::string &id, const DecideSqlLoopback &srv) {
+	void RegisterMockRemote(const std::string &id, const DecideSqlLoopback &srv, const std::string &more_options = "") {
 		Exec("SELECT decide_register_model('" + id + "', 'liquid', options := MAP {'endpoint': '" + srv.Endpoint() +
-		     "', 'key_env': 'ANOFOX_TEST_DUMMY_KEY'})");
+		     "', 'key_env': 'ANOFOX_TEST_DUMMY_KEY'" + more_options + "})");
 	}
 };
 
@@ -1195,7 +1195,7 @@ TEST_CASE("?slot(SELECT ...) scores every value in evenly sized rounds within th
 		return "{\"answers\":{" + answers + "}}";
 	});
 	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
-	fx.RegisterMockRemote("mock_zone", srv);
+	fx.RegisterMockRemote("mock_zone", srv, ", 'max_options': '20'");
 
 	for (const char *order : {"ASC", "DESC"}) {
 		for (int n : {20, 21, 40, 41, 100}) {

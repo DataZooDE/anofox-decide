@@ -6,6 +6,19 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `max_options` register option for remote models: the number of options the server takes in one choice question (2 to 255; default 255, `strands` 24).
+- `sample_rows := 0` in `decide_map` / `decide_map_columns` / `DECIDE MAP`: maps on column names and types only and reads no source values.
+
+### Changed
+- `decide_check`, `decide_join` and `decide_classify_tree` send identical rows, pairs and texts once per batch; `decide_classify_tree` scores 2048 rows per batch (was 64). `decide_check` and `decide_join` name the row in the error of a failing request.
+- `decide_table` scores a whole input chunk in one concurrent batch. A correlated `LATERAL` call still gets one row at a time from DuckDB; use `decide_answers` there.
+- `decide_sql` returns `needs_clarification` when the model refuses to pick a table; it used the first candidate before.
+
+### Fixed
+- Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
+- `decide_classify_tree` no longer adds the same child twice when a label is repeated under one parent.
+
 ## [2026.12.22] - 2026-12-20
 
 ### Added

@@ -569,15 +569,15 @@ struct DecideTableGlobalState : public GlobalTableFunctionState {
 };
 
 struct DecideTableLocalState : public LocalTableFunctionState {
-	idx_t input_row = 0;
-	bool row_open = false;
-	vector<DecideAnswer> answers;
+	// The answers of the current input chunk, one entry per row that was scored (NULL rows have none).
+	struct RowAnswers {
+		string model_id;
+		vector<DecideAnswer> answers;
+	};
+	bool chunk_open = false;
+	vector<RowAnswers> rows;
+	idx_t row_idx = 0;
 	idx_t answer_idx = 0;
-	string model_id;
-	// Per-pipeline model cache (F12 spirit): registry lookups once per model.
-	string last_model;
-	DecideModelEntry last_entry;
-	bool have_entry = false;
 };
 
 void DecideTableColumns(vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
@@ -747,88 +747,89 @@ void DecideTableScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	duckdb_compat::SetChildCardinality(output, row_count);
 }
 
-// Per-row operator for lateral calls: each input row carries one
-// (state, questions[, model]) triple and fans out to one output row per
-// answered question. Resume state survives full output chunks.
+// Scores every row of `input` in one batch: identical rows are sent once, remote requests run concurrently.
+void DecideTableScoreChunk(ClientContext &client, const DecideTableData &bind, DecideTableGlobalState &gstate,
+                           DecideTableLocalState &lstate, DataChunk &input) {
+	const idx_t max_questions = DecideMaxQuestions(client);
+	const string default_model = DecideDefaultModel(client);
+	vector<DecideBatchRequest> requests;
+	for (idx_t r = 0; r < input.size(); r++) {
+		auto state_v = input.GetValue(0, r);
+		auto questions_v = input.GetValue(1, r);
+		if (state_v.IsNull() || questions_v.IsNull()) {
+			continue;
+		}
+		DecideBatchRequest request;
+		request.state = state_v.ToString();
+		request.questions = DecideParseManyQuestions(questions_v.ToString(), max_questions, "decide_table");
+		string model = default_model;
+		bool from_setting = true;
+		if (bind.has_model_arg) {
+			auto model_v = input.GetValue(2, r);
+			if (!model_v.IsNull()) {
+				model = model_v.ToString();
+				from_setting = false;
+			}
+		}
+		request.local_only = bind.local_only;
+		if (bind.has_local_only_arg) {
+			auto lo_v = input.GetValue(bind.local_only_col, r);
+			if (lo_v.IsNull()) {
+				throw InvalidInputException(DecideMsg(
+				    "decide_table", "local_only cannot be NULL",
+				    "pass local_only := true to require a local model, or local_only := false (the default) to "
+				    "allow any registered model"));
+			}
+			request.local_only = BooleanValue::Get(lo_v);
+		}
+		request.entry = gstate.ResolvePinned(client, model, from_setting, request.local_only);
+		requests.push_back(std::move(request));
+	}
+	vector<vector<DecideAnswer>> answers;
+	{
+		DecideScopedStats stats_scope(&gstate.stats);
+		answers = DecideEvaluateBatch(client, requests, "decide_table");
+	}
+	lstate.rows.clear();
+	for (idx_t i = 0; i < requests.size(); i++) {
+		lstate.rows.push_back({requests[i].entry.id, std::move(answers[i])});
+	}
+	lstate.row_idx = 0;
+	lstate.answer_idx = 0;
+}
+
+// In-out operator for calls whose arguments are not constant: each input row carries one (state, questions[, model])
+// triple and fans out to one output row per answered question. DuckDB hands a correlated LATERAL call one row at a
+// time (it repeats the outer columns next to the output), so only uncorrelated inputs arrive as whole chunks.
 OperatorResultType DecideTableInOut(ExecutionContext &context, TableFunctionInput &data, DataChunk &input,
                                     DataChunk &output) {
 	auto &bind = data.bind_data->Cast<DecideTableData>();
 	auto &gstate = data.global_state->Cast<DecideTableGlobalState>();
 	auto &lstate = data.local_state->Cast<DecideTableLocalState>();
-	auto &client = context.client;
-	idx_t max_questions = DecideMaxQuestions(client);
-	string def = DecideDefaultModel(client);
+	if (!lstate.chunk_open) {
+		DecideTableScoreChunk(context.client, bind, gstate, lstate, input);
+		lstate.chunk_open = true;
+	}
 	idx_t out_count = 0;
-	while (true) {
-		if (!lstate.row_open) {
-			if (lstate.input_row >= input.size()) {
-				// Chunk exhausted: reset for the next chunk and ask for
-				// more input, emitting any partial output alongside.
-				// HAVE_MORE_OUTPUT is reserved for a FULL output chunk
-				// (below): returning it here would re-present the same
-				// exhausted chunk forever.
-				lstate.input_row = 0;
-				duckdb_compat::SetChildCardinality(output, out_count);
-				return OperatorResultType::NEED_MORE_INPUT;
-			}
-			auto state_v = input.GetValue(0, lstate.input_row);
-			auto questions_v = input.GetValue(1, lstate.input_row);
-			if (state_v.IsNull() || questions_v.IsNull()) {
-				lstate.input_row++;
-				continue;
-			}
-			auto questions =
-			    DecideParseManyQuestions(questions_v.ToString(), max_questions, "decide_table");
-			string model = def;
-			bool from_setting = true;
-			if (bind.has_model_arg) {
-				auto model_v = input.GetValue(2, lstate.input_row);
-				if (!model_v.IsNull()) {
-					model = model_v.ToString();
-					from_setting = false;
-				}
-			}
-			bool row_local_only = bind.local_only;
-			if (bind.has_local_only_arg) {
-				auto lo_v = input.GetValue(bind.local_only_col, lstate.input_row);
-				if (lo_v.IsNull()) {
-					throw InvalidInputException(DecideMsg(
-					    "decide_table", "local_only cannot be NULL",
-					    "pass local_only := true to require a local model, or local_only := false (the default) to "
-					    "allow any registered model"));
-				}
-				row_local_only = BooleanValue::Get(lo_v);
-			}
-			if (!lstate.have_entry || model != lstate.last_model || row_local_only) {
-				lstate.last_entry = gstate.ResolvePinned(client, model, from_setting, row_local_only);
-				lstate.last_model = model;
-				lstate.have_entry = true;
-			}
-			{
-				DecideScopedStats stats_scope(&gstate.stats);
-				lstate.answers = DecideEvaluate(client, lstate.last_entry, state_v.ToString(), questions, "decide_table",
-				                                row_local_only);
-			}
-			lstate.model_id = lstate.last_entry.id;
+	while (lstate.row_idx < lstate.rows.size()) {
+		auto &row = lstate.rows[lstate.row_idx];
+		if (lstate.answer_idx >= row.answers.size()) {
+			row.answers = vector<DecideAnswer>(); // emitted: free it
+			lstate.row_idx++;
 			lstate.answer_idx = 0;
-			lstate.row_open = true;
-		}
-		while (lstate.answer_idx < lstate.answers.size() && out_count < STANDARD_VECTOR_SIZE) {
-			DecideTableEmitRow(output, out_count, lstate.answers[lstate.answer_idx], lstate.model_id);
-			lstate.answer_idx++;
-			out_count++;
-		}
-		if (lstate.answer_idx >= lstate.answers.size()) {
-			lstate.row_open = false;
-			lstate.input_row++;
-			lstate.answers.clear();
-			lstate.answers.shrink_to_fit();
+			continue;
 		}
 		if (out_count >= STANDARD_VECTOR_SIZE) {
+			// HAVE_MORE_OUTPUT presents the same input again: the buffered rows continue from here.
 			duckdb_compat::SetChildCardinality(output, out_count);
 			return OperatorResultType::HAVE_MORE_OUTPUT;
 		}
+		DecideTableEmitRow(output, out_count++, row.answers[lstate.answer_idx++], row.model_id);
 	}
+	lstate.rows.clear();
+	lstate.chunk_open = false;
+	duckdb_compat::SetChildCardinality(output, out_count);
+	return OperatorResultType::NEED_MORE_INPUT;
 }
 
 InsertionOrderPreservingMap<string> DecideTableToString(TableFunctionToStringInput &input) {

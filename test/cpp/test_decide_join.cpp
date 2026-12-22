@@ -429,3 +429,24 @@ TEST_CASE("decide_join one_to_one with unbalanced no_match pairs does not drop t
 	CHECK(duckdb_compat::ResultValue(*res, 2, 1).ToString() == "no_match");
 	CHECK(duckdb_compat::ResultValue(*res, 3, 1).GetValue<double>() == Approx(0.05));
 }
+
+TEST_CASE("decide_join sends identical pairs once", "[anofox_decide][decide_join]") {
+	MockJoinServer server([](const std::string &, bool &) { return 0.9; });
+	JoinTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_dup (TYPE anofox_decide, SERVICE 'openai', API_KEY 'k', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-dup', 'openai', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(server.Port()) + "'});");
+	tdb.Query("CREATE TABLE l AS SELECT i AS id, 'Acme Corp' AS name FROM range(20) t(i);");
+	tdb.Query("CREATE TABLE r AS SELECT 1 AS id, 'ACME Corporation' AS name;");
+	auto res = tdb.Query("SELECT count(DISTINCT left_id), count(*) FILTER (WHERE match_status = 'match') FROM "
+	                     "decide_join('l', 'r', 'Same company', left_cols := ['name'], right_cols := ['name'], "
+	                     "left_id_col := 'id', right_id_col := 'id', model := 'mock-dup');");
+	CHECK(duckdb_compat::ResultValue(*res, 0, 0).GetValue<int64_t>() == 20);
+	CHECK(duckdb_compat::ResultValue(*res, 1, 0).GetValue<int64_t>() == 20);
+	auto stats = tdb.Query("SELECT batches, dedup_hits FROM decide_stats() WHERE scope = 'last_query';");
+	REQUIRE(stats->RowCount() == 1);
+	CHECK(duckdb_compat::ResultValue(*stats, 0, 0).GetValue<int64_t>() == 1);
+	CHECK(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() == 19);
+	CHECK(server.Hits() == 1);
+}

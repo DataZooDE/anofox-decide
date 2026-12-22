@@ -167,6 +167,7 @@ set(DECIDE_CPP_TEST_SOURCES
     test/cpp/test_decide_join.cpp
     test/cpp/test_decide_taxonomy.cpp
     test/cpp/test_decide_plot.cpp
+    test/cpp/test_decide_tournament.cpp
 )
 if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.19")
     # GPU plugin fixtures. The real backends need hardware CI does not have, which would leave the loader (the
@@ -192,6 +193,7 @@ if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.
     target_include_directories(anofox_decide_unittest_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/include
         "${ANOFOX_GGML_ADAPTER_INCLUDE_DIR}"
+        ${CMAKE_CURRENT_SOURCE_DIR}/posthog-telemetry/include
         ${CMAKE_SOURCE_DIR}/third_party/catch
         ${CMAKE_SOURCE_DIR}/third_party/miniz
         ${CMAKE_SOURCE_DIR}/third_party/yyjson/include

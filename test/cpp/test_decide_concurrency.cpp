@@ -267,8 +267,8 @@ TEST_CASE("a rate limit shrinks the window and the query still finishes", "[anof
 
 TEST_CASE("decide_table in a LATERAL join is correct, and sends one request per row, one at a time",
           "[anofox_decide][concurrency]") {
-	// DuckDB gives an in-out function one row per call here, so this path cannot be concurrent; the
-	// scalar functions can (see the tests above). This pins both the result and that known limit.
+	// DuckDB gives an in-out function one row per call here, because it repeats the outer columns next to the
+	// output, so this path cannot be concurrent; the scalar functions can (see the tests above). This pins both the result and that known limit.
 	ConcurrencyServer server(10);
 	Session s(server, "systemone");
 	s.Run("SET anofox_decide_max_concurrency = 4");
@@ -283,6 +283,27 @@ TEST_CASE("decide_table in a LATERAL join is correct, and sends one request per 
 	}
 	REQUIRE(server.hits == 12);
 	REQUIRE(server.peak == 1);
+}
+
+TEST_CASE("decide_table scores an uncorrelated input chunk in one concurrent batch", "[anofox_decide][concurrency]") {
+	// Nothing of the outer query is carried through here, so DuckDB hands over whole chunks.
+	ConcurrencyServer server(50);
+	Session s(server, "systemone");
+	s.Run("SET anofox_decide_max_concurrency = 4");
+	s.Run("CREATE TABLE tickets AS SELECT * FROM " + Tickets(24, 12));
+	s.Run("INSERT INTO tickets VALUES (24, NULL)");
+	const string questions = "'[{\"id\":\"a\",\"kind\":\"binary\",\"instruction\":\"x\"},{\"id\":\"b\",\"kind\":\"binary\","
+	                         "\"instruction\":\"y\"}]'";
+	auto result = s.Run("SELECT question_id, probability > 0.5 AS yes FROM decide_table(unnest((SELECT list(text ORDER BY id) "
+	                    "FROM tickets)), " + questions + ", 'm')");
+	REQUIRE(result->RowCount() == 48); // two questions per ticket, none for the NULL
+	for (idx_t i = 0; i < 48; i++) {
+		REQUIRE(duckdb_compat::ResultValue(*result, 0, i).ToString() == (i % 2 ? "b" : "a"));
+		REQUIRE(duckdb_compat::ResultValue(*result, 1, i).GetValue<bool>() == ((i / 2) % 2 == 1));
+	}
+	REQUIRE(server.hits == 12); // identical rows are sent once
+	REQUIRE(server.peak > 1);
+	REQUIRE(server.peak <= 4);
 }
 
 TEST_CASE("decide_many uses the same chunk dispatch", "[anofox_decide][concurrency]") {

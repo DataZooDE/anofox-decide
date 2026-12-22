@@ -73,11 +73,17 @@ SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', model
 ----
 Fix:
 
-# 5. sample_rows bounds validation
-statement error
-SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := 0, model := 'stub');
+# 5. sample_rows bounds validation; 0 maps on column names and types only and reads no values (F30)
+query III
+SELECT count(*) FILTER (WHERE source_col IS NOT NULL), count(*) FILTER (WHERE status = 'mapped'), count(sample_preview)
+FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := 0, model := 'stub');
 ----
-sample_rows
+6	1	0
+
+statement error
+SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := -1, model := 'stub');
+----
+sample_rows must be between 0 and 100
 
 statement error
 SELECT * FROM decide_map_columns('examples/data/vendor_export_de.csv', 'invoices', sample_rows := 101, model := 'stub');
