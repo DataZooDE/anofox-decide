@@ -191,10 +191,10 @@ void ResolveSideColumns(const string &fn_name, const string &side_label, const v
                         const DecideSqlRelation &rel, bool has_rel, const vector<string> &explicit_cols,
                         string &id_col, idx_t &id_col_idx, vector<string> &selected_cols,
                         vector<idx_t> &selected_indices) {
-	// 1. Resolve id_col (or auto-detect from catalog PRIMARY KEY)
+	// 1. Resolve id_col (or auto-detect from single-column catalog PRIMARY KEY)
 	if (id_col.empty() && has_rel) {
 		for (const auto &col : rel.columns) {
-			if (col.is_pk) {
+			if (col.is_pk && col.is_unique) {
 				id_col = col.name;
 				break;
 			}

@@ -790,7 +790,7 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 
 	if (data->row_id_col.empty() && source.has_rel) {
 		for (const auto &col : source.rel.columns) {
-			if (col.is_pk) {
+			if (col.is_pk && col.is_unique) {
 				data->row_id_col = col.name;
 				break;
 			}
@@ -816,7 +816,7 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 		data->taxonomy_comment = TrimCopy(tax_rel.comment);
 		if (data->id_col.empty()) {
 			for (const auto &col : tax_rel.columns) {
-				if (col.is_pk) {
+				if (col.is_pk && col.is_unique) {
 					data->id_col = col.name;
 					break;
 				}
@@ -836,10 +836,21 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 		}
 	}
 
-	// Fallback column discovery on taxonomy_table.
+	// Fallback column discovery on taxonomy_table (skip columns that belong to a composite PRIMARY KEY).
 	if (data->id_col.empty()) {
+		auto is_composite_pk_col = [&](const char *cand) {
+			if (!taxonomy.has_rel) {
+				return false;
+			}
+			for (const auto &col : tax_rel.columns) {
+				if (StringUtil::CIEquals(col.name, cand)) {
+					return col.is_pk && !col.is_unique;
+				}
+			}
+			return false;
+		};
 		for (const char *cand : {"id", "node_id"}) {
-			if (FindColumnCI(data->tax_col_names, cand) != DConstants::INVALID_INDEX) {
+			if (FindColumnCI(data->tax_col_names, cand) != DConstants::INVALID_INDEX && !is_composite_pk_col(cand)) {
 				data->id_col = cand;
 				break;
 			}
@@ -877,7 +888,7 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 
 	if (data->id_col.empty()) {
 		throw InvalidInputException(DecideMsg(fn_name, "could not auto-discover id_col on taxonomy_table",
-		                                      "pass id_col := '<col>' or add a PRIMARY KEY"));
+		                                      "pass id_col := '<col>' or add a single-column PRIMARY KEY"));
 	}
 	data->id_col_idx = FindColumnCI(data->tax_col_names, data->id_col);
 	if (data->id_col_idx == DConstants::INVALID_INDEX) {

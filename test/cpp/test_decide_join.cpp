@@ -715,3 +715,27 @@ TEST_CASE("decide_join stops lexical scoring when interrupted", "[anofox_decide]
 	CHECK_THAT(error, Contains("Interrupted") || Contains("INTERRUPT"));
 	CHECK(tdb.Lines("SELECT 1") == Lines {"1"});
 }
+
+TEST_CASE("decide_join ignores composite primary keys during id_col auto-discovery", "[anofox_decide][decide_join]") {
+	JoinTestDB tdb;
+	tdb.Query("CREATE TABLE comp_left (order_id INT, line_no INT, name VARCHAR, PRIMARY KEY (order_id, line_no))");
+	tdb.Query("INSERT INTO comp_left VALUES (100, 1, 'Acme Corp'), (100, 2, 'Beta Inc')");
+	tdb.Query("CREATE TABLE comp_right (tenant_id INT, seq INT, name VARCHAR, PRIMARY KEY (tenant_id, seq))");
+	tdb.Query("INSERT INTO comp_right VALUES (7, 1, 'Acme Corp'), (7, 2, 'Beta Inc')");
+
+	// Neither side should auto-pick order_id=100 or tenant_id=7 (which would emit duplicate IDs);
+	// both fall back to 1-based row indices.
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('comp_left', 'comp_right', 'Same', top_k := 1, "
+	                "review_threshold := 0.45, model := 'stub') ORDER BY left_id") == Lines {"1|1", "2|2"});
+
+	// Explicit id_col overrides still work when requested.
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('comp_left', 'comp_right', 'Same', "
+	                "left_id_col := 'line_no', right_id_col := 'seq', top_k := 1, review_threshold := 0.45, "
+	                "model := 'stub') ORDER BY left_id") == Lines {"1|1", "2|2"});
+
+	// Single-column PRIMARY KEY still auto-discovers as before.
+	tdb.Query("CREATE TABLE single_pk (uid VARCHAR PRIMARY KEY, name VARCHAR)");
+	tdb.Query("INSERT INTO single_pk VALUES ('L9', 'Acme Corp')");
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('single_pk', 'comp_right', 'Same', top_k := 1, "
+	                "review_threshold := 0.45, model := 'stub')") == Lines {"L9|1"});
+}

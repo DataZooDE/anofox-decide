@@ -714,3 +714,54 @@ TEST_CASE("decide_join and decide_classify_tree record their function calls", "[
 	CHECK_THAT(sent, Contains("decide_classify_tree"));
 	CHECK_THAT(sent, Contains("decide_join"));
 }
+
+TEST_CASE("decide_classify_tree ignores composite primary keys during auto-discovery",
+          "[anofox_decide][decide_taxonomy]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	// 1. Source table with composite PK (order_id, line_no): must not auto-pick order_id as row_id.
+	REQUIRE(!con.Query("CREATE TABLE comp_src (order_id INT, line_no INT, body VARCHAR, "
+	                   "PRIMARY KEY (order_id, line_no))")
+	             ->HasError());
+	REQUIRE(!con.Query("INSERT INTO comp_src VALUES (42, 1, 'refund'), (42, 2, 'shipping')")->HasError());
+	REQUIRE(!con.Query("CREATE TABLE good_tax (node_code VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR)")
+	             ->HasError());
+	REQUIRE(!con.Query("INSERT INTO good_tax VALUES ('a', NULL, 'Billing'), ('b', NULL, 'Shipping')")->HasError());
+
+	auto src_res = con.Query("SELECT row_id FROM decide_classify_tree('comp_src', 'body', 'good_tax', model := 'stub') "
+	                         "ORDER BY row_id");
+	INFO(src_res->GetError());
+	REQUIRE(!src_res->HasError());
+	REQUIRE(src_res->RowCount() == 2);
+	CHECK(duckdb_compat::ResultValue(*src_res, 0, 0).ToString() == "1");
+	CHECK(duckdb_compat::ResultValue(*src_res, 0, 1).ToString() == "2");
+
+	// 2. Taxonomy table with composite PK (tenant_id, code): must not auto-pick tenant_id as id_col.
+	REQUIRE(!con.Query("CREATE TABLE comp_tax_code (tenant_id INT, code VARCHAR, parent_id VARCHAR, label VARCHAR, "
+	                   "PRIMARY KEY (tenant_id, code))")
+	             ->HasError());
+	REQUIRE(!con.Query("INSERT INTO comp_tax_code VALUES (1, 'a', NULL, 'Billing'), (1, 'b', NULL, 'Shipping')")
+	             ->HasError());
+	auto err_code = con.Query("SELECT * FROM decide_classify_tree('comp_src', 'body', 'comp_tax_code', model := 'stub')");
+	REQUIRE(err_code->HasError());
+	CHECK_THAT(err_code->GetError(), Contains("could not auto-discover id_col"));
+
+	// Passing id_col explicitly succeeds when the chosen column has unique node ids.
+	auto ok_explicit = con.Query("SELECT count(*) FROM decide_classify_tree('comp_src', 'body', 'comp_tax_code', "
+	                             "id_col := 'code', model := 'stub')");
+	INFO(ok_explicit->GetError());
+	REQUIRE(!ok_explicit->HasError());
+	CHECK(duckdb_compat::ResultValue(*ok_explicit, 0, 0).GetValue<int64_t>() == 2);
+
+	// 3. Taxonomy table with composite PK (tenant_id, id): even a column named 'id' must not be auto-picked
+	//    when it is a non-unique member of a composite PRIMARY KEY.
+	REQUIRE(!con.Query("CREATE TABLE comp_tax_id (tenant_id INT, id VARCHAR, parent_id VARCHAR, label VARCHAR, "
+	                   "PRIMARY KEY (tenant_id, id))")
+	             ->HasError());
+	REQUIRE(!con.Query("INSERT INTO comp_tax_id VALUES (1, 'a', NULL, 'Billing'), (1, 'b', NULL, 'Shipping')")
+	             ->HasError());
+	auto err_id = con.Query("SELECT * FROM decide_classify_tree('comp_src', 'body', 'comp_tax_id', model := 'stub')");
+	REQUIRE(err_id->HasError());
+	CHECK_THAT(err_id->GetError(), Contains("could not auto-discover id_col"));
+}
