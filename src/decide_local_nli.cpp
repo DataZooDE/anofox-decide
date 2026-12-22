@@ -24,6 +24,8 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/storage/buffer/buffer_pool_reservation.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -53,6 +55,10 @@ struct LayaConfig {
 //--- Session cache (per database instance, tabfm state pattern) -------------
 
 struct DecideLocalCache : public ObjectCacheEntry {
+	using Sessions = DecideKeyedCache<DecideLocalSession, shared_ptr<DecideLocalSession>>;
+
+	explicit DecideLocalCache(BufferPool &pool) : reservation(MemoryTag::EXTENSION, pool, 0) {
+	}
 	static constexpr const char *OBJECT_CACHE_KEY = "anofox_decide_local_nli";
 	static std::string ObjectType() {
 		return OBJECT_CACHE_KEY;
@@ -60,20 +66,42 @@ struct DecideLocalCache : public ObjectCacheEntry {
 	std::string GetObjectType() override {
 		return ObjectType();
 	}
-	//! The host memory the cached sessions hold (weights, full graphs), so DuckDB can account for it and evict this cache.
+	//! DuckDB reads this once, when it inserts the still empty cache, so it cannot stand for the weights: `reservation` does. A valid
+	//! size keeps the cache evictable under memory pressure, and it must not be 0: DuckDB 1.5 stops evicting (and reports out of
+	//! memory) when the entries it dropped add up to nothing.
 	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx(sessions.Bytes());
+		return optional_idx(sizeof(DecideLocalCache));
+	}
+	shared_ptr<DecideLocalSession> GetOrBuild(const string &key, const string &group, const std::function<Sessions::Built()> &build) {
+		auto session = sessions.GetOrBuild(key, group, build);
+		SyncReservation();
+		return session;
+	}
+	//! Makes the buffer pool count what the cached sessions hold now.
+	void SyncReservation() {
+		std::lock_guard<std::mutex> guard(reservation_lock);
+		const idx_t bytes = sessions.Bytes();
+		if (bytes != reservation.size) {
+			reservation.Resize(bytes);
+		}
 	}
 	//! One session per (model, variant): built once outside any shared lock, and a new variant (another thread count or
 	//! device) replaces the model's old one (see decide_keyed_cache.hpp).
-	DecideKeyedCache<DecideLocalSession, shared_ptr<DecideLocalSession>> sessions;
+	Sessions sessions;
 	std::mutex lock; // tokenizers and Laya configs (small, quick to load)
 	std::map<string, shared_ptr<DecideTokenizer>> tokenizers;
 	std::map<string, shared_ptr<LayaConfig>> laya_configs;
+
+private:
+	//! The host memory of the cached sessions (weights, full graphs), counted against memory_limit. The database destroys its object
+	//! cache, and this with it, before its buffer pool.
+	std::mutex reservation_lock;
+	TempBufferPoolReservation reservation;
 };
 
 shared_ptr<DecideLocalCache> LocalCache(ClientContext &context) {
-	return ObjectCache::GetObjectCache(context).GetOrCreate<DecideLocalCache>(DecideLocalCache::OBJECT_CACHE_KEY);
+	return ObjectCache::GetObjectCache(context).GetOrCreate<DecideLocalCache>(
+	    DecideLocalCache::OBJECT_CACHE_KEY, BufferManager::GetBufferManager(context).GetBufferPool());
 }
 
 
@@ -214,7 +242,7 @@ string EngineKey(ClientContext &context, const string &key) {
 	return "ggml@" + std::to_string(EngineThreads(context)) + "|" + key;
 }
 
-using SessionBuilt = DecideKeyedCache<DecideLocalSession, shared_ptr<DecideLocalSession>>::Built;
+using SessionBuilt = DecideLocalCache::Sessions::Built;
 
 idx_t WeightBytes(const DecideLoadedWeights &w) {
 	idx_t total = 0;
@@ -250,19 +278,22 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	}
 	auto cache = LocalCache(context);
 	const string key = EngineKey(context, SessionKey(graph_path, DecideDeviceChoice(), "fp32"));
-	return cache->sessions.GetOrBuild(key, "graph:" + graph_path, [&]() -> SessionBuilt {
+	return cache->GetOrBuild(key, "graph:" + graph_path, [&]() -> SessionBuilt {
 		auto handle = shared_ptr<DecideLocalSession>(new DecideLocalSession(graph_path, "ggml"));
 		// Read through DuckDB's filesystem (F4): same access gate as read_csv.
 		string bytes = DecideReadLocalFile(context, graph_path, "graph");
 		const idx_t size = bytes.size(); // the full graph carries its weights: what the session holds
 		handle->ggml = DecideGgmlOpenFull(std::move(bytes), graph_path, kGraphInputs, EngineThreads(context), function);
+		handle->vocab_rows = DecideGgmlVocabRows(*handle->ggml);
 		return {handle, size};
 	});
 }
 
 void DecideLocalSession::InvalidateGpuSessions(ClientContext &context) {
 	// Sessions already handed out keep their own reference and finish; new calls build from the new plugin.
-	LocalCache(context)->sessions.EraseIf([](const DecideLocalSession &s) { return s.impl && s.impl->plugin; });
+	auto cache = LocalCache(context);
+	cache->sessions.EraseIf([](const DecideLocalSession &s) { return s.impl && s.impl->plugin; });
+	cache->SyncReservation();
 }
 
 shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, const DecideModelEntry &entry,
@@ -283,7 +314,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 		auto cache = LocalCache(context);
 		bool graph_refused = false;
 		try {
-			return cache->sessions.GetOrBuild(key, "graph:" + entry.graph_path, [&]() -> SessionBuilt {
+			return cache->GetOrBuild(key, "graph:" + entry.graph_path, [&]() -> SessionBuilt {
 		DecidePluginRequest request;
 		request.graph_bytes = make_shared_ptr<string>(DecideReadLocalFile(context, entry.graph_path, "graph"));
 		request.model = entry.id;
@@ -294,6 +325,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 		request.device_ordinal = device.ordinal;
 		auto handle = shared_ptr<DecideLocalSession>(new DecideLocalSession(entry.graph_path, "plugin:" + device.backend));
 		handle->impl = make_shared_ptr<Impl>();
+		handle->vocab_rows = DecideGraphVocabRows(request.graph_bytes->data(), request.graph_bytes->size());
 		handle->impl->plugin = DecideLoadPlugin(plugin_path, std::move(request), function, &graph_refused);
 		return {handle, 0}; // the plugin keeps the graph's weights on the device; the host's copy was released after create
 			});
@@ -321,7 +353,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	auto cache = LocalCache(context);
 	bool graph_refused = false;
 	try {
-	return cache->sessions.GetOrBuild(key, base, [&]() -> SessionBuilt {
+	return cache->GetOrBuild(key, base, [&]() -> SessionBuilt {
 	auto graph = DecideLookupResource(entry.bundled_graph);
 	auto map_resource = DecideLookupResource(entry.bundled_map);
 	if (!graph.data || !map_resource.data) {
@@ -355,6 +387,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 		request.device_ordinal = device.ordinal;
 		auto handle = shared_ptr<DecideLocalSession>(new DecideLocalSession(base, "plugin:" + device.backend));
 		handle->impl = make_shared_ptr<Impl>();
+		handle->vocab_rows = DecideGraphVocabRows(graph.data, graph.size);
 		handle->impl->plugin = DecideLoadPlugin(plugin_path, std::move(request), function, &graph_refused);
 		return {handle, host_bytes};
 	}
@@ -365,6 +398,7 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	const idx_t bytes = WeightBytes(*weights);
 	handle->ggml = DecideGgmlOpenWeightFree(graph.data, graph.size, std::move(weights), entry.bundled_graph, kGraphInputs,
 	                                        EngineThreads(context), function);
+	handle->vocab_rows = DecideGgmlVocabRows(*handle->ggml);
 	return {handle, bytes};
 	});
 	} catch (const std::exception &e) {
@@ -401,6 +435,16 @@ vector<vector<float>> DecideLocalSession::Score(const DecideLocalBatch &batch, c
 	if (batch.batch <= 0 || batch.seq <= 0 || batch.markers <= 0) {
 		throw InvalidInputException(DecideMsg(function, "refusing an empty batch for the local model",
 		                                      "pass at least one question and a text"));
+	}
+	// A tokenizer of another model gives ids this one has no embedding for. Not every engine checks (MLX reads whatever is there).
+	for (const auto id : batch.ids) {
+		if (id < 0 || (vocab_rows > 0 && id >= vocab_rows)) {
+			throw InvalidInputException(DecideMsg(
+			    function,
+			    "the tokenizer gave the token id " + std::to_string(id) + ", but the local model '" + graph_path + "' knows " +
+			        (vocab_rows > 0 ? "only the ids 0 to " + std::to_string(vocab_rows - 1) : string("no negative ids")),
+			    "register the model with the tokenizer.json that shipped with it"));
+		}
 	}
 	runs++;
 	if (impl && impl->plugin) {
@@ -458,15 +502,16 @@ static string Preview(const string &text) {
 	return text.substr(0, cut) + "...";
 }
 
-std::vector<int32_t> DecideEncodeState(const DecideTokenizer &tok, const string &state) {
-	return tok.Encode(CleanText(tok, state));
+std::vector<int32_t> DecideEncodeState(const DecideTokenizer &tok, const string &state, const std::function<bool()> &is_interrupted) {
+	return tok.Encode(CleanText(tok, state), is_interrupted);
 }
 
 DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string &state,
                                    const std::string &question, const duckdb::vector<string> &options,
                                    int qtype, int64_t max_length, int64_t head_length,
                                    bool allow_empty_state_room, const string &function,
-                                   const string &question_id, const std::vector<int32_t> *state_ids_given) {
+                                   const string &question_id, const std::vector<int32_t> *state_ids_given,
+                                   const std::function<bool()> &is_interrupted) {
 	const auto label = QuestionLabel(question_id);
 	const string subject = label.empty() ? string("the question") : label;
 	if (options.size() < 2 || options.size() > DECIDE_LOCAL_MAX_OPTIONS) {
@@ -489,7 +534,7 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
 	}
 	const auto &sp = tok.Specials();
 	const char *type_name = (qtype == 2) ? "noul" : (qtype == 1) ? "score" : "choice";
-	auto head = tok.Encode(std::string(type_name) + " question: " + CleanText(tok, question));
+	auto head = tok.Encode(std::string(type_name) + " question: " + CleanText(tok, question), is_interrupted);
 	DecideTruncation trunc;
 	trunc.max_length = max_length;
 	trunc.head_length = head_length;
@@ -499,7 +544,7 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
 	std::vector<std::vector<int32_t>> opt_ids;
 	std::vector<int64_t> opt_full; // token count of each option before any cut
 	for (auto &o : options) {
-		auto ids = tok.Encode(" " + CleanText(tok, o));
+		auto ids = tok.Encode(" " + CleanText(tok, o), is_interrupted);
 		opt_full.push_back((int64_t)ids.size());
 		trunc.max_option_tokens = std::max<int64_t>(trunc.max_option_tokens, (int64_t)ids.size());
 		if ((int64_t)ids.size() > OPTION_CAP) {
@@ -553,7 +598,7 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
 		row.ids.insert(row.ids.end(), o.begin(), o.end());
 	}
 	row.ids.push_back(sp.sep);
-	auto state_ids = state_ids_given ? *state_ids_given : DecideEncodeState(tok, state);
+	auto state_ids = state_ids_given ? *state_ids_given : DecideEncodeState(tok, state, is_interrupted);
 	trunc.state_tokens = (int64_t)state_ids.size();
 	int64_t room = max_length - (int64_t)row.ids.size() - 1;
 	if (room < 1 && !allow_empty_state_room) {
@@ -579,7 +624,8 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const std::string
 
 DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const string &state, const string &question, const string &kind,
                                          const vector<string> &options, int64_t max_length, const string &function,
-                                         const string &question_id) {
+                                         const string &question_id, bool fail_on_truncate,
+                                         const std::function<bool()> &is_interrupted) {
 	const auto label = QuestionLabel(question_id);
 	const string subject = label.empty() ? string("the question") : label;
 	if (question.empty()) {
@@ -615,14 +661,34 @@ DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const strin
 	}
 	tail += "\n\n### Answer:";
 	const string head = "### State\n";
-	auto ids = tok.Encode(head + state + tail); // as one text: the pieces at the seams depend on both sides
+	auto encode = [&](size_t keep) { // as one text: the pieces at the seams depend on both sides
+		return tok.Encode(head + state.substr(0, keep) + tail, is_interrupted);
+	};
+	auto whole_characters = [&](size_t keep) { // do not split a UTF-8 sequence
+		while (keep > 0 && keep < state.size() && (static_cast<unsigned char>(state[keep]) & 0xC0) == 0x80) {
+			keep--;
+		}
+		return keep;
+	};
+	size_t keep = state.size();
+	std::vector<int32_t> ids;
+	// A token is a few bytes, so the cut lies well within the first 16 bytes per token of the limit: do not tokenise megabytes to find it.
+	const size_t plausible = (size_t)std::max<int64_t>(max_length, 1) * 16;
+	if (!fail_on_truncate && state.size() > plausible) {
+		keep = whole_characters(plausible);
+		ids = encode(keep);
+	}
+	if ((int64_t)ids.size() <= max_length) { // the usual case, or a text of very long tokens (runs of spaces), which may fit after all
+		keep = state.size();
+		ids = encode(keep);
+	}
 	DecideCollatedRow row;
 	auto &trunc = row.truncation;
 	trunc.max_length = trunc.head_length = max_length;
 	const auto total = (int64_t)ids.size();
 	trunc.state_tokens = trunc.state_kept = total; // replaced below when the prompt does not fit
 	if (total > max_length) {
-		const auto frame = (int64_t)tok.Encode(head + tail).size();
+		const auto frame = (int64_t)encode(0).size();
 		if (frame >= max_length) {
 			throw InvalidInputException(DecideMsg(
 			    function,
@@ -632,15 +698,14 @@ DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const strin
 		}
 		trunc.state_tokens = std::max<int64_t>(total - frame, 1);
 		trunc.state_kept = std::min<int64_t>(max_length - frame, trunc.state_tokens - 1);
+		if (fail_on_truncate) {
+			throw InvalidInputException(DecideTruncationMessage(trunc, function, question_id, options, false));
+		}
 		// Cut the text, not the tokens: shrink it in proportion until the whole prompt fits.
-		size_t keep = state.size();
 		while ((int64_t)ids.size() > max_length && keep > 0) {
 			const double share = (double)(max_length - frame) / (double)std::max<int64_t>((int64_t)ids.size() - frame, 1);
-			keep = std::min<size_t>(keep - 1, (size_t)((double)keep * std::min(share, 0.999)));
-			while (keep > 0 && (static_cast<unsigned char>(state[keep]) & 0xC0) == 0x80) {
-				keep--; // do not split a UTF-8 sequence
-			}
-			ids = tok.Encode(head + state.substr(0, keep) + tail);
+			keep = whole_characters(std::min<size_t>(keep - 1, (size_t)((double)keep * std::min(share, 0.999))));
+			ids = encode(keep);
 		}
 	}
 	row.ids.assign(ids.begin(), ids.end());
@@ -707,8 +772,8 @@ string DecideTruncationMessage(const DecideTruncation &t, const string &function
 	                     " check lengths with decide_token_count(text).");
 }
 
-static const DecideTokenizer &TokenizerFor(ClientContext &context, const string &tokenizer_path, const string &id,
-                                           const string &function);
+static shared_ptr<DecideTokenizer> TokenizerFor(ClientContext &context, const string &tokenizer_path, const string &id,
+                                                const string &function);
 
 //--- Full local path ---------------------------------------------------------
 
@@ -723,7 +788,8 @@ struct LocalSettings {
 	int64_t head_length = 512;
 	bool model_limit = false; // max_length is the checkpoint's own limit, below the setting
 	bool fail_on_truncate = true;
-	const DecideTokenizer *tok = nullptr;
+	shared_ptr<DecideTokenizer> tok; // owned: the cache it came from may be evicted while this call runs
+	std::function<bool()> is_interrupted;
 };
 
 LocalSettings ResolveLocalSettings(ClientContext &context, const DecideModelEntry &entry, const string &function) {
@@ -755,7 +821,8 @@ LocalSettings ResolveLocalSettings(ClientContext &context, const DecideModelEntr
 	if (context.TryGetCurrentSetting("anofox_decide_on_truncate", trunc_v) && !trunc_v.IsNull()) {
 		st.fail_on_truncate = trunc_v.ToString() != "ignore";
 	}
-	st.tok = &TokenizerFor(context, entry.tokenizer_path, entry.id, function);
+	st.tok = TokenizerFor(context, entry.tokenizer_path, entry.id, function);
+	st.is_interrupted = [&context]() { return DecideInterrupted(context); };
 	return st;
 }
 
@@ -783,15 +850,12 @@ vector<LocalRow> CollateQuestions(const LocalSettings &st, const string &state, 
 				    "use 'binary', 'choice' or 'score'"));
 			}
 			rows.push_back({DecideCollateJulia2Row(*st.tok, state, q.instruction, q.kind, q.kind == "noul" ? vector<string>() : q.options,
-			                                       st.max_length, function, q.id),
+			                                       st.max_length, function, q.id, st.fail_on_truncate, st.is_interrupted),
 			                &q});
-			if (st.fail_on_truncate && rows.back().c.truncation.Any()) {
-				throw InvalidInputException(DecideTruncationMessage(rows.back().c.truncation, function, q.id, q.options, false));
-			}
 		}
 		return rows;
 	}
-	const auto state_ids = DecideEncodeState(*st.tok, state); // once for all of this text's questions
+	const auto state_ids = DecideEncodeState(*st.tok, state, st.is_interrupted); // once for all of this text's questions
 	for (auto &q : questions) {
 		vector<string> options;
 		int qtype = 0;
@@ -824,7 +888,7 @@ vector<LocalRow> CollateQuestions(const LocalSettings &st, const string &state, 
 			    "use 'binary', 'choice' or 'score'"));
 		}
 		rows.push_back({DecideCollateRow(*st.tok, state, q.instruction, options, qtype, st.max_length, st.head_length,
-		                                 laya, function, q.id, &state_ids),
+		                                 laya, function, q.id, &state_ids, st.is_interrupted),
 		                &q});
 		rows.back().c.truncation.model_limit = st.model_limit;
 		if (st.fail_on_truncate && rows.back().c.truncation.Any()) {
@@ -926,19 +990,6 @@ DecideAnswer BuildLocalAnswer(const LocalSettings &st, const DecideModelEntry &e
 	return a;
 }
 
-//! The rows a batch runs with: a GPU session pads to the next power of two (an all-padding row costs it little, a new compiled shape a
-//! lot); the CPU runs exactly the rows it has (a padding row there costs as much as a real one).
-int64_t BatchRowsFor(const DecideLocalSession &session, int64_t rows) {
-	if (!DecideShapePolicyFor(session.PluginBackend()).pow2_rows) {
-		return rows;
-	}
-	int64_t p = 1;
-	while (p < rows) {
-		p *= 2;
-	}
-	return p;
-}
-
 } // namespace
 
 int64_t DecidePaddedLength(int64_t len, int64_t max_length, bool fine) {
@@ -964,6 +1015,31 @@ DecideShapePolicy DecideShapePolicyFor(const string &backend) {
 	return p;
 }
 
+int64_t DecideBatchRows(const DecideShapePolicy &shapes, int64_t rows) {
+	if (!shapes.pow2_rows) {
+		return rows;
+	}
+	int64_t p = 1;
+	while (p < rows) {
+		p *= 2;
+	}
+	return p;
+}
+
+static int64_t RunLength(const DecideShapePolicy &shapes, int64_t len, int64_t max_length) {
+	return shapes.bucket_lengths ? DecidePaddedLength(len, max_length, shapes.fine_lengths) : len;
+}
+
+size_t DecideBatchEnd(const vector<int64_t> &lengths, size_t begin, const DecideShapePolicy &shapes, int64_t max_length,
+                      int64_t batch_tokens) {
+	size_t end = begin + 1;
+	while (end < lengths.size() &&
+	       DecideBatchRows(shapes, (int64_t)(end - begin + 1)) * RunLength(shapes, lengths[end], max_length) <= batch_tokens) {
+		end++;
+	}
+	return end;
+}
+
 vector<DecideAnswer> DecideLocalScore(ClientContext &context, const DecideModelEntry &entry,
                                            const string &state, const vector<DecideQuestion> &questions,
                                            const char *function_name) {
@@ -985,8 +1061,8 @@ vector<DecideAnswer> DecideLocalScore(ClientContext &context, const DecideModelE
 	auto session = DecideLocalSession::Open(context, entry, function.c_str());
 	// padded to a bucket: a table of texts of every length compiles a few dozen graphs, not one per length (MLX: exact)
 	const auto shapes = DecideShapePolicyFor(session->PluginBackend());
-	const auto batch = BuildLocalBatch(st, ptrs, shapes.bucket_lengths ? DecidePaddedLength(T, st.max_length, shapes.fine_lengths) : T,
-	                                   BatchRowsFor(*session, (int64_t)ptrs.size()), shapes.round_markers);
+	const auto batch = BuildLocalBatch(st, ptrs, RunLength(shapes, T, st.max_length), DecideBatchRows(shapes, (int64_t)ptrs.size()),
+	                                   shapes.round_markers);
 	const auto started = std::chrono::steady_clock::now();
 	auto scores = session->Score(batch, function.c_str());
 	const double elapsed_ms =
@@ -1036,6 +1112,8 @@ void DecideLocalScoreMany(ClientContext &context, const DecideModelEntry &entry,
 	for (size_t r = 0; r < requests.size(); r++) {
 		try {
 			collated[r] = CollateQuestions(st, *requests[r].state, *requests[r].questions, function);
+		} catch (const InterruptException &) {
+			throw; // not a failure of this request: nothing collated so far needs to be scored
 		} catch (...) {
 			errors[r] = std::current_exception();
 			limit = r;
@@ -1066,24 +1144,18 @@ void DecideLocalScoreMany(ClientContext &context, const DecideModelEntry &entry,
 			return;
 		}
 		// Short rows share a batch with short rows: sort by length (stable, so equal lengths keep input order), then
-		// cut a new batch whenever one more row at the padded length of the longest would exceed the token budget.
+		// cut a new batch whenever one more row would make the batch, padded as it runs, exceed the token budget.
 		// One row always fits, however long it is.
 		std::stable_sort(slots.begin(), slots.end(), [](const Slot &a, const Slot &b) { return a.len < b.len; });
 		const auto shapes = DecideShapePolicyFor(session->PluginBackend());
-		auto padded_length = [&](int64_t len) {
-			return shapes.bucket_lengths ? DecidePaddedLength(len, st.max_length, shapes.fine_lengths) : len;
-		};
+		vector<int64_t> lengths;
+		for (const auto &slot : slots) {
+			lengths.push_back(slot.len);
+		}
 		size_t begin = 0;
 		while (begin < slots.size()) {
-			size_t end = begin + 1;
-			while (end < slots.size()) {
-				const int64_t padded = padded_length(slots[end].len);
-				if ((int64_t)(end - begin + 1) * padded > batch_tokens) {
-					break;
-				}
-				end++;
-			}
-			const int64_t T = padded_length(slots[end - 1].len);
+			const size_t end = DecideBatchEnd(lengths, begin, shapes, st.max_length, batch_tokens);
+			const int64_t T = RunLength(shapes, lengths[end - 1], st.max_length);
 			vector<const LocalRow *> ptrs;
 			int64_t batch_input_tokens = 0;
 			size_t first_request = slots[begin].request;
@@ -1097,7 +1169,7 @@ void DecideLocalScoreMany(ClientContext &context, const DecideModelEntry &entry,
 			}
 			try {
 				const auto started = std::chrono::steady_clock::now();
-				auto batch_scores = session->Score(BuildLocalBatch(st, ptrs, T, BatchRowsFor(*session, (int64_t)ptrs.size()), shapes.round_markers),
+				auto batch_scores = session->Score(BuildLocalBatch(st, ptrs, T, DecideBatchRows(shapes, (int64_t)ptrs.size()), shapes.round_markers),
 				                                  function.c_str());
 				const double elapsed_ms =
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -1134,8 +1206,8 @@ void DecideLocalScoreMany(ClientContext &context, const DecideModelEntry &entry,
 	}
 }
 
-static const DecideTokenizer &TokenizerFor(ClientContext &context, const string &tokenizer_path, const string &id,
-                                           const string &function) {
+static shared_ptr<DecideTokenizer> TokenizerFor(ClientContext &context, const string &tokenizer_path, const string &id,
+                                                const string &function) {
 	if (tokenizer_path.empty()) {
 		throw InvalidInputException(DecideMsg(
 		    function, "local model '" + id + "' has no tokenizer path",
@@ -1145,18 +1217,18 @@ static const DecideTokenizer &TokenizerFor(ClientContext &context, const string 
 	std::lock_guard<std::mutex> guard(cache->lock);
 	auto it = cache->tokenizers.find(tokenizer_path);
 	if (it != cache->tokenizers.end()) {
-		return *it->second;
+		return it->second;
 	}
 	auto tok = make_shared_ptr<DecideTokenizer>();
 	tok->SetFunction(function);
 	// Read through DuckDB's filesystem (F4): same access gate as read_csv.
 	tok->Parse(DecideReadLocalFile(context, tokenizer_path, "tokenizer"), tokenizer_path);
 	cache->tokenizers[tokenizer_path] = tok;
-	return *tok;
+	return tok;
 }
 
-void DecideEnsureTokenizer(ClientContext &context, const string &path, const string &function) {
-	TokenizerFor(context, path, path, function);
+shared_ptr<DecideTokenizer> DecideEnsureTokenizer(ClientContext &context, const string &path, const string &function) {
+	return TokenizerFor(context, path, path, function);
 }
 
 void DecideEnsureLayaConfig(ClientContext &context, const string &path, const string &function) {
@@ -1165,8 +1237,8 @@ void DecideEnsureLayaConfig(ClientContext &context, const string &path, const st
 
 int64_t DecideLocalTokenCount(ClientContext &context, const DecideModelEntry &entry, const string &text,
                               const string &function) {
-	const auto &tok = TokenizerFor(context, entry.tokenizer_path, entry.id, function);
-	return (int64_t)tok.Encode(CleanText(tok, text)).size();
+	const auto tok = TokenizerFor(context, entry.tokenizer_path, entry.id, function);
+	return (int64_t)DecideEncodeState(*tok, text, [&context]() { return DecideInterrupted(context); }).size();
 }
 
 //--- __anofox_decide_local_sessions(): which engine answered -------------------------------------------------

@@ -4,8 +4,15 @@
 
 #include "yyjson.hpp"
 
+#include "duckdb/common/exception.hpp"
+
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
+#include <map>
+#include <random>
 #include <sstream>
 
 using namespace duckdb;
@@ -195,4 +202,281 @@ TEST_CASE("Laya ModernBERT byte-level tokenizer matches HF goldens", "[anofox_de
 		INFO("text bytes: " << c.first);
 		REQUIRE(tok.Encode(c.first) == c.second);
 	}
+}
+
+namespace {
+
+using Merges = std::vector<std::pair<std::string, std::string>>;
+
+//! Greedy BPE written for clarity, not speed (quadratic): in each round, the lowest-rank pair is merged everywhere, left to right.
+std::vector<int32_t> ReferenceBpe(std::vector<std::string> word, const std::map<std::string, int32_t> &vocab, const Merges &merges, int32_t unk) {
+	std::map<std::pair<std::string, std::string>, size_t> ranks;
+	for (size_t i = 0; i < merges.size(); i++) {
+		ranks[merges[i]] = i;
+	}
+	while (true) {
+		size_t best = merges.size();
+		for (size_t i = 0; i + 1 < word.size(); i++) {
+			const auto it = ranks.find({word[i], word[i + 1]});
+			if (it != ranks.end()) {
+				best = std::min(best, it->second);
+			}
+		}
+		if (best == merges.size()) {
+			break;
+		}
+		std::vector<std::string> merged;
+		for (size_t i = 0; i < word.size(); i++) {
+			if (i + 1 < word.size() && word[i] == merges[best].first && word[i + 1] == merges[best].second) {
+				merged.push_back(word[i] + word[i + 1]);
+				i++;
+			} else {
+				merged.push_back(word[i]);
+			}
+		}
+		word.swap(merged);
+	}
+	std::vector<int32_t> ids;
+	for (auto &token : word) {
+		const auto it = vocab.find(token);
+		ids.push_back(it == vocab.end() ? unk : it->second);
+	}
+	return ids;
+}
+
+//! A Gemma-style tokenizer.json. The specials are ids 0 to 4, U+2581 is 5.
+std::string TokenizerJson(const std::map<std::string, int32_t> &vocab, const Merges &merges, const std::string &added = "") {
+	std::string json = "{\"added_tokens\": [" + added + "], \"model\": {\"type\": \"BPE\", \"byte_fallback\": true, \"vocab\": {"
+	                   "\"<pad>\": 0, \"<eos>\": 1, \"<bos>\": 2, \"<mask>\": 3, \"<unk>\": 4, \"\xe2\x96\x81\": 5";
+	for (auto &kv : vocab) {
+		json += ", \"" + kv.first + "\": " + std::to_string(kv.second);
+	}
+	json += "}, \"merges\": [";
+	for (size_t i = 0; i < merges.size(); i++) {
+		json += (i ? ", [\"" : "[\"") + merges[i].first + "\", \"" + merges[i].second + "\"]";
+	}
+	return json + "]}}";
+}
+
+std::string RandomText(std::mt19937 &rng, const std::string &alphabet, size_t length) {
+	std::string out;
+	for (size_t i = 0; i < length; i++) {
+		out.push_back(alphabet[rng() % alphabet.size()]);
+	}
+	return out;
+}
+
+//! U+2581 and then the characters of `text`: the word a Gemma-style tokenizer makes of a text without spaces.
+std::vector<std::string> GemmaWord(const std::string &text) {
+	std::vector<std::string> word = {"\xe2\x96\x81"};
+	for (char c : text) {
+		word.emplace_back(1, c);
+	}
+	return word;
+}
+
+const char *const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+const char *const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+double SecondsFor(const std::function<void()> &run) {
+	const auto start = std::chrono::steady_clock::now();
+	run();
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+//! Every character of `alphabet`, every pair of them, and 4000 random longer tokens: enough distinct merges that a rescan of the word per
+//! merge takes seconds on a long text.
+void LargeVocabulary(const std::string &alphabet, std::map<std::string, int32_t> &vocab, Merges &merges) {
+	int32_t id = 6;
+	std::vector<std::string> tokens;
+	auto add = [&](const std::string &left, const std::string &right) {
+		merges.emplace_back(left, right);
+		if (vocab.emplace(left + right, id).second) {
+			tokens.push_back(left + right);
+			id++;
+		}
+	};
+	for (char c : alphabet) {
+		vocab[std::string(1, c)] = id++;
+	}
+	for (char a : alphabet) {
+		for (char b : alphabet) {
+			add(std::string(1, a), std::string(1, b));
+		}
+	}
+	std::mt19937 rng(5);
+	for (int i = 0; i < 4000; i++) {
+		const auto left = tokens[rng() % tokens.size()];
+		add(left, tokens[rng() % (alphabet.size() * alphabet.size())]);
+	}
+}
+
+} // namespace
+
+TEST_CASE("BPE merges match a plain reference on random tokenizers", "[anofox_decide][tokenizer]") {
+	// Random merge lists reach what trained ones rarely do: a token two merges make, and a merge that outranks the one that makes its input.
+	std::mt19937 rng(42);
+	for (int round = 0; round < 200; round++) {
+		std::map<std::string, int32_t> vocab = {{"a", 6}, {"b", 7}, {"c", 8}};
+		std::vector<std::string> tokens = {"a", "b", "c"};
+		Merges merges;
+		for (int m = 0; m < 25; m++) {
+			const auto left = tokens[rng() % tokens.size()], right = tokens[rng() % tokens.size()];
+			if (left.size() + right.size() > 8) {
+				continue;
+			}
+			merges.emplace_back(left, right);
+			tokens.push_back(left + right);
+			if (rng() % 8) { // now and then a merge makes a string the vocabulary lacks: <unk>
+				vocab.emplace(left + right, 9 + m);
+			}
+		}
+		std::shuffle(merges.begin(), merges.end(), rng);
+		DecideTokenizer tok;
+		tok.Parse(TokenizerJson(vocab, merges), "random.json");
+		vocab["\xe2\x96\x81"] = 5;
+		for (int t = 0; t < 20; t++) {
+			const auto text = RandomText(rng, "abc", 1 + rng() % 60);
+			INFO("round " << round << ": " << text);
+			REQUIRE(tok.Encode(text) == ReferenceBpe(GemmaWord(text), vocab, merges, 4));
+		}
+	}
+}
+
+TEST_CASE("a long text without spaces is tokenized in well under a second", "[anofox_decide][tokenizer]") {
+	// The merge loop used to rescan the word after every merge: 20 KB of base64 took 7 s, 32,000 letters 13 s.
+	std::mt19937 rng(7);
+	const struct {
+		const char *alphabet;
+		size_t length;
+	} cases[] = {{BASE64, 20 * 1024}, {LETTERS, 32000}};
+	for (auto &c : cases) {
+		std::map<std::string, int32_t> vocab;
+		Merges merges;
+		LargeVocabulary(c.alphabet, vocab, merges);
+		DecideTokenizer tok;
+		tok.Parse(TokenizerJson(vocab, merges), "large.json");
+		const auto text = RandomText(rng, c.alphabet, c.length);
+		INFO(c.length << " characters");
+		std::vector<int32_t> ids;
+		REQUIRE(SecondsFor([&] { ids = tok.Encode(text); }) < 0.5);
+		vocab["\xe2\x96\x81"] = 5;
+		std::map<int32_t, std::string> token_of;
+		for (auto &kv : vocab) {
+			token_of[kv.second] = kv.first;
+		}
+		std::string decoded;
+		for (auto id : ids) {
+			decoded += token_of.at(id);
+		}
+		REQUIRE(decoded == "\xe2\x96\x81" + text); // nothing lost, nothing reordered
+		REQUIRE(ids.size() < text.size() * 2 / 3); // and merged: every pair of characters is a token, single ones are leftovers
+		const auto part = text.substr(0, 1500);
+		REQUIRE(tok.Encode(part) == ReferenceBpe(GemmaWord(part), vocab, merges, 4));
+	}
+}
+
+TEST_CASE("the byte-level fixture tokenizer matches the reference on long texts", "[anofox_decide][tokenizer]") {
+	std::ifstream in("test/fixtures/local_julia2/tokenizer.json");
+	REQUIRE(in.good());
+	std::stringstream file;
+	file << in.rdbuf();
+	const string json = file.str();
+	auto doc = duckdb_yyjson::yyjson_read(json.c_str(), json.size(), 0);
+	REQUIRE(doc);
+	auto model = duckdb_yyjson::yyjson_obj_get(duckdb_yyjson::yyjson_doc_get_root(doc), "model");
+	std::map<std::string, int32_t> vocab;
+	Merges merges;
+	size_t idx, max;
+	duckdb_yyjson::yyjson_val *key, *value;
+	yyjson_obj_foreach(duckdb_yyjson::yyjson_obj_get(model, "vocab"), idx, max, key, value) {
+		vocab[duckdb_yyjson::yyjson_get_str(key)] = (int32_t)duckdb_yyjson::yyjson_get_int(value);
+	}
+	yyjson_arr_foreach(duckdb_yyjson::yyjson_obj_get(model, "merges"), idx, max, value) {
+		if (duckdb_yyjson::yyjson_is_arr(value)) {
+			merges.emplace_back(duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_arr_get(value, 0)),
+			                    duckdb_yyjson::yyjson_get_str(duckdb_yyjson::yyjson_arr_get(value, 1)));
+		} else {
+			const std::string pair = duckdb_yyjson::yyjson_get_str(value);
+			merges.emplace_back(pair.substr(0, pair.find(' ')), pair.substr(pair.find(' ') + 1));
+		}
+	}
+	duckdb_yyjson::yyjson_doc_free(doc);
+	REQUIRE(merges.size() > 100);
+
+	DecideTokenizer tok;
+	tok.Load("test/fixtures/local_julia2/tokenizer.json");
+	std::mt19937 rng(11);
+	for (const auto &text : {RandomText(rng, BASE64, 20 * 1024), RandomText(rng, LETTERS, 32000)}) {
+		std::vector<int32_t> want;
+		for (auto &piece : DecideQwenSplit(text)) { // printable ASCII: the byte alphabet maps it to itself
+			std::vector<std::string> word;
+			for (char c : piece) {
+				word.emplace_back(1, c);
+			}
+			const auto ids = ReferenceBpe(word, vocab, merges, tok.Specials().unk);
+			want.insert(want.end(), ids.begin(), ids.end());
+		}
+		std::vector<int32_t> got;
+		REQUIRE(SecondsFor([&] { got = tok.Encode(text); }) < 0.5);
+		REQUIRE(got == want);
+	}
+}
+
+TEST_CASE("Encode asks its interrupt callback between words and inside a long one", "[anofox_decide][tokenizer][interrupt]") {
+	std::map<std::string, int32_t> vocab;
+	Merges merges;
+	LargeVocabulary(LETTERS, vocab, merges);
+	DecideTokenizer gemma, bytes;
+	gemma.Parse(TokenizerJson(vocab, merges), "large.json");
+	bytes.Load("test/fixtures/local_julia2/tokenizer.json");
+	std::mt19937 rng(3);
+	const auto word = RandomText(rng, LETTERS, 200000);
+	std::string words;
+	for (int i = 0; i < 1000; i++) {
+		words += "ab ";
+	}
+	for (auto *tok : {&gemma, &bytes}) {
+		for (const std::string *text : {&word, (const std::string *)&words}) {
+			int calls = 0;
+			REQUIRE_THROWS_AS(tok->Encode(*text, [&] { return ++calls == 1; }), InterruptException);
+			REQUIRE(calls == 1);
+			const auto plain = tok->Encode(*text);
+			calls = 0;
+			REQUIRE(tok->Encode(*text, [&] { return ++calls < 0; }) == plain);
+			// 200000 characters are 48 polls while the text is split; the rest come from inside the word
+			REQUIRE(calls > (text == &word ? 60 : 900));
+			const int last = calls;
+			calls = 0;
+			REQUIRE_THROWS_AS(tok->Encode(*text, [&] { return ++calls == last; }), InterruptException);
+			REQUIRE(calls == last); // stopped at once, late in the text as well
+		}
+	}
+}
+
+TEST_CASE("token ids that cannot index an embedding table are refused on load", "[anofox_decide][tokenizer]") {
+	auto parse = [](const std::string &json) {
+		DecideTokenizer tok;
+		tok.SetFunction("decide_register_model");
+		tok.Parse(json, "ids.json");
+	};
+	auto added = [](const std::string &id) {
+		return "{\"id\": " + id + ", \"content\": \"<extra>\", \"special\": true, \"normalized\": false}";
+	};
+	auto with_vocab_id = [](const std::string &id) {
+		auto json = TokenizerJson({{"a", 6}}, {});
+		const std::string entry = "\"a\": 6";
+		return json.replace(json.find(entry), entry.size(), "\"a\": " + id);
+	};
+	REQUIRE_NOTHROW(parse(TokenizerJson({{"a", 6}}, {}, added("7"))));
+	REQUIRE_NOTHROW(parse(with_vocab_id("5000"))); // a gap is fine
+	for (const char *id : {"-1", "2000000", "4294967296", "9223372036854775808", "18446744073709551615"}) {
+		INFO("id " << id);
+		REQUIRE_THROWS_AS(parse(with_vocab_id(id)), InvalidInputException);
+		REQUIRE_THROWS_WITH(parse(with_vocab_id(id)),
+		                    Contains(std::string("gives the token 'a' the id ") + id + ", which is out of range") && Contains("Fix: "));
+		REQUIRE_THROWS_AS(parse(TokenizerJson({{"a", 6}}, {}, added(id))), InvalidInputException);
+		REQUIRE_THROWS_WITH(parse(TokenizerJson({{"a", 6}}, {}, added(id))), Contains(std::string("gives the token '<extra>' the id ") + id));
+	}
+	REQUIRE_THROWS_WITH(parse(with_vocab_id("1.5")), Contains("whose id is not an integer"));
 }

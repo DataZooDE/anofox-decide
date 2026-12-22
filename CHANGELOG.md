@@ -18,11 +18,17 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `decide_join` with `one_to_one := true` and `include_unmatched := true` returns unmatched left rows as `no_match` with NULL right columns instead of their best candidate, which could belong to another left row.
 - `decide_join` checks `max_pairs` before it compares any text and can be interrupted at every stage. `one_to_one` solves each group of linked rows separately and rejects groups that need more than 4 million matrix cells.
 - `decide_sql` returns `needs_clarification` when the model refuses to pick a table; it used the first candidate before.
+- The weights of loaded local models count towards `memory_limit` (tag `EXTENSION` in `duckdb_memory()`). Under memory pressure DuckDB drops the model and the next call loads it again, so a limit below the model's size makes every query load it.
 
 ### Fixed
 - `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
 - Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
 - `decide_classify_tree` no longer adds the same child twice when a label is repeated under one parent.
+- Local models tokenize long text without spaces (base64, long ids) in milliseconds instead of 7 to 13 seconds per 20 to 32 KB, and Ctrl-C stops tokenizing.
+- `julia-2` no longer tokenizes a text that is far too long over and over, neither to cut it nor to report that it does not fit.
+- A local tokenizer could be freed while another query was still using it when DuckDB ran low on memory.
+- `anofox_decide_batch_tokens` includes the rows a GPU batch is padded with; a batch could exceed it by almost a factor of two.
+- A `tokenizer.json` with negative or far too large token ids is refused when it is loaded, and token ids beyond the model's vocabulary are refused before the model runs.
 
 ## [2026.12.22] - 2026-12-20
 

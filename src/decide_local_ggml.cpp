@@ -195,6 +195,42 @@ shared_ptr<DecideGgmlModel> DecideGgmlOpenWeightFree(const void *graph, idx_t si
 	return Finish(std::move(model), threads, function);
 }
 
+//! Rows of the table the graph looks token ids up in: the initializer a Gather reads with input_ids (through a cast, if any).
+static int64_t EmbeddingRows(const onnx::Graph &graph) {
+	std::unordered_map<string, int64_t> tables; // the 2-D initializers and their row counts
+	for (const auto &t : graph.initializers) {
+		if (t.dims.size() == 2) {
+			tables[t.name] = t.dims[0];
+		}
+	}
+	vector<string> ids = {"input_ids"};
+	auto is_ids = [&](const string &name) { return std::find(ids.begin(), ids.end(), name) != ids.end(); };
+	for (const auto &n : graph.nodes) {
+		if ((n.op_type == "Cast" || n.op_type == "Identity") && n.inputs.size() == 1 && n.outputs.size() == 1 && is_ids(n.inputs[0])) {
+			ids.push_back(n.outputs[0]);
+		} else if (n.op_type == "Gather" && n.inputs.size() == 2 && is_ids(n.inputs[1])) {
+			const auto *axis = n.Attr("axis");
+			const auto table = tables.find(n.inputs[0]);
+			if (table != tables.end() && (!axis || axis->i == 0)) {
+				return table->second;
+			}
+		}
+	}
+	return 0;
+}
+
+int64_t DecideGgmlVocabRows(const DecideGgmlModel &model) {
+	return EmbeddingRows(model.graph);
+}
+
+int64_t DecideGraphVocabRows(const void *graph, idx_t size) {
+	try {
+		return EmbeddingRows(onnx::ParseModelBytes(static_cast<const uint8_t *>(graph), size, "graph"));
+	} catch (const std::exception &) {
+		return 0; // whoever runs the graph reports what is wrong with it
+	}
+}
+
 vector<string> DecideGgmlInputs(const DecideGgmlModel &model) {
 	std::unordered_map<string, bool> init;
 	for (const auto &t : model.graph.initializers) {

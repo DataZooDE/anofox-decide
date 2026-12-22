@@ -12,6 +12,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "yyjson.hpp"
 
 #include <atomic>
@@ -1030,4 +1031,205 @@ TEST_CASE("shape policy: compiling engines bucket shapes, MLX runs exact shapes"
 	REQUIRE_FALSE(mlx.bucket_lengths);
 	REQUIRE_FALSE(mlx.round_markers);
 	REQUIRE_FALSE(mlx.pow2_rows);
+}
+
+TEST_CASE("batches: the token budget counts the rows and lengths a batch runs with", "[anofox_decide][local][shapes]") {
+	const auto gpu = DecideShapePolicyFor("cuda"), cpu = DecideShapePolicyFor("");
+	REQUIRE(DecideBatchRows(gpu, 5) == 8);
+	REQUIRE(DecideBatchRows(gpu, 8) == 8);
+	REQUIRE(DecideBatchRows(cpu, 5) == 5);
+	// 5 rows of 100 tokens run as 8 x 128 on a GPU: over a budget of 5 x 128, which they were admitted under before
+	const vector<int64_t> same(20, 100);
+	REQUIRE(DecideBatchEnd(same, 0, gpu, 1024, 5 * 128) == 4);
+	REQUIRE(DecideBatchEnd(same, 0, gpu, 1024, 8 * 128) == 8);
+	REQUIRE(DecideBatchEnd(same, 0, cpu, 1024, 5 * 104) == 5); // the CPU runs exactly its rows, at 8-token steps
+	REQUIRE(DecideBatchEnd(same, 0, gpu, 1024, 1) == 1);       // one row always fits
+	REQUIRE(DecideBatchEnd(same, 18, gpu, 1024, 1 << 20) == 20);
+	vector<int64_t> mixed;
+	for (int64_t i = 1; i <= 200; i++) {
+		mixed.push_back(3 * i);
+	}
+	for (int64_t budget : {500, 4096, 16384}) {
+		for (size_t begin = 0; begin < mixed.size();) {
+			const auto end = DecideBatchEnd(mixed, begin, gpu, 1024, budget);
+			REQUIRE(end > begin);
+			const auto tokens = DecideBatchRows(gpu, (int64_t)(end - begin)) * DecidePaddedLength(mixed[end - 1], 1024, false);
+			REQUIRE((end == begin + 1 || tokens <= budget));
+			begin = end;
+		}
+	}
+}
+
+TEST_CASE("a tokenizer in use outlives its eviction from the object cache", "[anofox_decide][local][cache]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	auto evict = [&] { ObjectCache::GetObjectCache(*con.context).Delete("anofox_decide_local_nli"); };
+	const string path = "test/fixtures/tiny_tokenizer.json";
+	auto held = DecideEnsureTokenizer(*con.context, path, "decide");
+	REQUIRE(DecideEnsureTokenizer(*con.context, path, "decide").get() == held.get());
+	evict();
+	REQUIRE(held.use_count() == 1); // the cache is gone; this is the last owner
+	REQUIRE(held->Encode("ab") == std::vector<int32_t> {9, 7});
+	REQUIRE(DecideEnsureTokenizer(*con.context, path, "decide").get() != held.get());
+
+	// queries keep scoring and counting while the cache is dropped under them, as under memory pressure
+	REQUIRE_FALSE(con.Query("SELECT decide_register_model('tiny-evict', 'local', 'test/fixtures/julia1_tiny.onnx', '" + path + "')")->HasError());
+	std::atomic<bool> done {false};
+	string error;
+	std::thread runner([&] {
+		Connection other(db);
+		for (int i = 0; i < 5 && error.empty(); i++) {
+			auto r = other.Query("SELECT sum(decide_token_count(t, 'tiny-evict')), sum(decide_probability(t, 'y?', model := 'tiny-evict')) "
+			                     "FROM (SELECT repeat('ab ', 1 + i::INT % 40) AS t FROM range(20) r(i))");
+			if (r->HasError()) {
+				error = r->GetError();
+			}
+		}
+		done = true;
+	});
+	while (!done) {
+		evict();
+		std::this_thread::sleep_for(std::chrono::microseconds(200));
+	}
+	runner.join();
+	REQUIRE(error == "");
+}
+
+TEST_CASE("the weights of cached local sessions count as DuckDB memory", "[anofox_decide][local][cache]") {
+	auto reserved = [](Connection &con) {
+		auto r = con.Query("SELECT memory_usage_bytes::BIGINT FROM duckdb_memory() WHERE tag = 'EXTENSION'");
+		REQUIRE_FALSE(r->HasError());
+		return duckdb_compat::ResultValue(*r, 0, 0).GetValue<int64_t>();
+	};
+	const string graph = "test/fixtures/julia1_tiny.onnx";
+	const auto size = (int64_t)ReadWhole(graph.c_str()).size();
+	{
+		DuckDB db(nullptr);
+		Connection con(db);
+		const auto before = reserved(con);
+		auto session = DecideLocalSession::Open(*con.context, graph);
+		REQUIRE(reserved(con) - before == size);
+		DecideLocalSession::Open(*con.context, graph);
+		REQUIRE(reserved(con) - before == size);
+		REQUIRE_FALSE(con.Query("SET threads = 3")->HasError()); // another variant replaces the first
+		DecideLocalSession::Open(*con.context, graph);
+		REQUIRE(reserved(con) - before == size);
+		REQUIRE_THROWS(DecideLocalSession::Open(*con.context, "test/fixtures/nope.onnx"));
+		REQUIRE(reserved(con) - before == size);
+		ObjectCache::GetObjectCache(*con.context).Delete("anofox_decide_local_nli");
+		REQUIRE(reserved(con) == before);
+		DecideLocalSession::Open(*con.context, graph);
+		REQUIRE(reserved(con) - before == size);
+	} // the database goes away with a session in its cache
+	shared_ptr<DecideLocalSession> survivor;
+	{
+		DuckDB db(nullptr);
+		Connection con(db);
+		survivor = DecideLocalSession::Open(*con.context, graph);
+	}
+	REQUIRE(survivor->VocabRows() > 0); // and a session somebody still holds does not refer to it
+}
+
+TEST_CASE("token ids beyond the model's embedding table are refused before the engine runs", "[anofox_decide][local]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto session = DecideLocalSession::Open(*con.context, "test/fixtures/julia1_tiny.onnx");
+	const auto rows = session->VocabRows();
+	REQUIRE(rows > 0);
+	DecideLocalBatch batch;
+	batch.batch = 1;
+	batch.seq = 4;
+	batch.markers = 2;
+	batch.ids = {2, 9, rows - 1, 1};
+	batch.mask = {1, 1, 1, 1};
+	batch.marker_pos = {1, 2};
+	batch.marker_mask = {1, 1};
+	batch.qtype = {0};
+	REQUIRE_NOTHROW(session->Score(batch));
+	const auto runs = session->Runs();
+	for (int64_t id : {rows, (int64_t)INT32_MAX, (int64_t)-1}) {
+		batch.ids[2] = id;
+		REQUIRE_THROWS_AS(session->Score(batch), InvalidInputException);
+		REQUIRE_THROWS_WITH(session->Score(batch, "decide_choice"),
+		                    Contains("decide_choice: the tokenizer gave the token id " + std::to_string(id)) &&
+		                        Contains("only the ids 0 to " + std::to_string(rows - 1)) && Contains("Fix: "));
+	}
+	REQUIRE(session->Runs() == runs);
+	// the graphs that ship with the extension show their vocabulary too (a GPU plugin gets these bytes)
+	for (const char *model : {"julia-1", "julia-2", "laya-multilingual", "laya-typed-decisions"}) {
+		INFO(model);
+		const auto bytes = ReadWhole((string("resources/graph_") + model + ".onnx").c_str());
+		REQUIRE(DecideGraphVocabRows(bytes.data(), bytes.size()) > 50000);
+	}
+	REQUIRE(DecideGraphVocabRows("junk", 4) == 0);
+}
+
+TEST_CASE("Julia-2: a text far beyond the limit is refused or cut without tokenizing it over and over", "[anofox_decide][local][julia2]") {
+	DecideTokenizer tok;
+	tok.Load("test/fixtures/local_julia2/tokenizer.json");
+	string text;
+	while (text.size() < 1000000) {
+		text += "Größe 12. ";
+	}
+	int64_t polls = 0; // one per piece of text, so a measure of the tokenizing done
+	auto count = [&] {
+		polls++;
+		return false;
+	};
+	tok.Encode(text, count);
+	const auto once = polls;
+
+	polls = 0;
+	REQUIRE_THROWS_WITH(DecideCollateJulia2Row(tok, text, "Ok?", "noul", {}, 512, "decide_probability", "", true, count),
+	                    Contains("decide_probability: the text is ") && Contains("tokens but the local model reads at most") &&
+	                        Contains("anofox_decide_max_length = 512"));
+	REQUIRE(polls < once + once / 10); // the text once, for its exact length in the message, and no search for the cut
+
+	polls = 0;
+	const auto cut = DecideCollateJulia2Row(tok, text, "Ok?", "noul", {}, 512, "decide_probability", "", false, count);
+	REQUIRE(polls < once / 10);
+	REQUIRE(cut.ids.size() <= 512);
+	REQUIRE(cut.ids.size() > 512 - 60);
+	REQUIRE(cut.truncation.StateCut());
+	// the same prompt as for a text that is only a little too long
+	const auto shorter = DecideCollateJulia2Row(tok, text.substr(0, 11 * 600), "Ok?", "noul", {}, 512);
+	const auto common = std::min(cut.ids.size(), shorter.ids.size()) - 60;
+	REQUIRE(vector<int64_t>(cut.ids.begin(), cut.ids.begin() + common) == vector<int64_t>(shorter.ids.begin(), shorter.ids.begin() + common));
+	REQUIRE(vector<int64_t>(cut.ids.end() - 20, cut.ids.end()) == vector<int64_t>(shorter.ids.end() - 20, shorter.ids.end()));
+
+	SECTION("many bytes that are few tokens still fit whole") {
+		// a tokenizer with one token for 64 dots: 40000 dots are 625 tokens, though more than 16 bytes for each of the 2000 allowed
+		std::ifstream in("test/fixtures/local_julia2/tokenizer.json");
+		string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		const string dots(64, '.');
+		const auto at = json.find("\"added_tokens\"");
+		const auto open = json.find('[', at) + 1;
+		json.insert(open, "{\"id\": 599, \"content\": \"" + dots + "\", \"special\": false, \"normalized\": false},");
+		DecideTokenizer wide;
+		wide.Parse(json, "wide.json");
+		const auto row = DecideCollateJulia2Row(wide, string(40000, '.'), "Ok?", "noul", {}, 2000);
+		REQUIRE_FALSE(row.truncation.Any());
+		REQUIRE(std::count(row.ids.begin(), row.ids.end(), 599) == 625);
+	}
+}
+
+TEST_CASE("Ctrl-C stops the tokenizer inside one long text", "[anofox_decide][local][interrupt]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	REQUIRE_FALSE(con.Query("SELECT decide_register_model('tiny-tok', 'local', 'test/fixtures/julia1_tiny.onnx', 'test/fixtures/tiny_tokenizer.json')")->HasError());
+	REQUIRE_FALSE(con.Query("CREATE TABLE t AS SELECT repeat('ab cd ', 4000000) AS text")->HasError());
+	for (const char *q : {"SELECT decide_token_count(text, 'tiny-tok') FROM t", "SELECT decide_probability(text, 'y?', model := 'tiny-tok') FROM t"}) {
+		INFO(q);
+		decltype(con.Query(q)) result;
+		std::thread runner([&] { result = con.Query(q); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		const auto t0 = std::chrono::steady_clock::now();
+		con.Interrupt();
+		runner.join();
+		REQUIRE(result->HasError());
+		REQUIRE_THAT(result->GetError(), Contains("Interrupted"));
+		REQUIRE(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 1.0); // the text takes over 2 s
+	}
 }

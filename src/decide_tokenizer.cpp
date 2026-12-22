@@ -13,7 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <limits>
+#include <queue>
 #include <sstream>
 
 namespace duckdb {
@@ -237,6 +237,52 @@ std::string ToUtf8Str(yyjson_val *v) {
 
 } // namespace
 
+//! Asks the caller's interrupt callback (if any) and throws when it says yes.
+class DecideTokenizer::InterruptPoll {
+public:
+	explicit InterruptPoll(const std::function<bool()> &is_interrupted_p) : is_interrupted(is_interrupted_p) {
+	}
+	void Now() const {
+		if (is_interrupted && is_interrupted()) {
+			throw InterruptException();
+		}
+	}
+	//! For the inner loops: asks on every 4096th call.
+	void Tick() {
+		if ((++ticks & 4095) == 0) {
+			Now();
+		}
+	}
+
+private:
+	const std::function<bool()> &is_interrupted;
+	uint32_t ticks = 0;
+};
+
+//! The buffers of BpeEncodeWord, reused from word to word.
+struct DecideTokenizer::BpeScratch {
+	std::vector<uint32_t> word; // in: the symbols of the word
+	// The word as a doubly linked list over positions; a merge keeps the left position and takes the right one out.
+	std::vector<uint32_t> prev, next;
+	std::vector<uint8_t> alive;
+	//! Candidate merges, smallest first: rank in the high half, left position in the low half.
+	std::priority_queue<uint64_t, std::vector<uint64_t>, std::greater<uint64_t>> heap;
+	std::vector<uint32_t> changed;
+};
+
+uint32_t DecideTokenizer::InternSymbol(const std::string &text) {
+	const auto added = symbols.emplace(text, (uint32_t)symbol_ids.size());
+	if (added.second) {
+		symbol_ids.push_back(-1);
+	}
+	return added.first->second;
+}
+
+uint32_t DecideTokenizer::FindSymbol(const std::string &text) const {
+	const auto it = symbols.find(text);
+	return it == symbols.end() ? NO_SYMBOL : it->second;
+}
+
 std::vector<std::string> DecideQwenSplit(const std::string &text) {
 	std::vector<char32_t> cps;
 	std::vector<size_t> off;
@@ -355,33 +401,53 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 		    "tokenizer (the one Julia-1 and Laya checkpoints ship)",
 		    "pass the tokenizer.json of a Julia-1 or Laya checkpoint"));
 	}
-	vocab.clear();
-	merge_rank.clear();
+	symbols.clear();
+	symbol_ids.clear();
+	merges.clear();
+	vocab_size = 0;
 	specials_by_content.clear();
 
 	auto vocab_v = yyjson_obj_get(model, "vocab");
 	if (!vocab_v || !yyjson_is_obj(vocab_v)) {
 		throw bad("has no model.vocab object");
 	}
+	// Ids index the model's embedding table. Files may leave gaps, but an id far above the number of tokens is a damaged file.
+	auto added_v = yyjson_obj_get(root, "added_tokens");
+	const uint64_t token_count = yyjson_obj_size(vocab_v) + (yyjson_is_arr(added_v) ? yyjson_arr_size(added_v) : 0);
+	const uint64_t max_id = std::min<uint64_t>(std::max<uint64_t>(4 * token_count, 1 << 20), INT32_MAX);
+	auto read_id = [&](yyjson_val *v, const std::string &token) {
+		if (!yyjson_is_int(v)) {
+			throw bad("has a vocabulary entry whose id is not an integer");
+		}
+		const bool negative = yyjson_is_sint(v) && yyjson_get_sint(v) < 0;
+		if (negative || yyjson_get_uint(v) > max_id) {
+			throw bad("gives the token '" + token + "' the id " +
+			          (negative ? std::to_string(yyjson_get_sint(v)) : std::to_string(yyjson_get_uint(v))) +
+			          ", which is out of range (it has " + std::to_string(token_count) + " tokens; ids must be from 0 to " +
+			          std::to_string(max_id) + ")");
+		}
+		return (int32_t)yyjson_get_sint(v);
+	};
+	symbols.reserve(yyjson_obj_size(vocab_v));
+	symbol_ids.reserve(yyjson_obj_size(vocab_v));
 	yyjson_obj_iter viter;
 	yyjson_obj_iter_init(vocab_v, &viter);
 	yyjson_val *vkey;
 	while ((vkey = yyjson_obj_iter_next(&viter))) {
 		auto vval = yyjson_obj_iter_get_val(vkey);
-		if (!yyjson_is_uint(vval) && !yyjson_is_sint(vval)) {
-			throw bad("has a vocabulary entry whose id is not an integer");
-		}
-		std::string token(yyjson_get_str(vkey), yyjson_get_len(vkey));
-		vocab[token] = (int32_t)yyjson_get_sint(vval);
+		const auto token = ToUtf8Str(vkey);
+		const auto id = read_id(vval, token);
+		symbol_ids[InternSymbol(token)] = id;
 	}
-	vocab_size = vocab.size();
+	vocab_size = symbol_ids.size();
 
 	auto merges_v = yyjson_obj_get(model, "merges");
 	if (merges_v && yyjson_is_arr(merges_v)) {
 		yyjson_val *entry;
 		yyjson_arr_iter miter;
 		yyjson_arr_iter_init(merges_v, &miter);
-		int rank = 0;
+		int32_t rank = 0;
+		merges.reserve(yyjson_arr_size(merges_v));
 		while ((entry = yyjson_arr_iter_next(&miter))) {
 			// Entries are either "left right" strings or [left, right] pairs.
 			std::string left, right;
@@ -410,7 +476,8 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 			} else {
 				throw bad("has a malformed merge entry");
 			}
-			merge_rank[left + "\x1f" + right] = rank++;
+			const auto left_symbol = InternSymbol(left), right_symbol = InternSymbol(right);
+			merges[PairKey(left_symbol, right_symbol)] = MergeTarget {rank++, InternSymbol(left + right)};
 		}
 	}
 
@@ -434,16 +501,19 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 			byte_level = byte_level || qwen_split;
 		}
 	}
+	std::string byte_to_token[256];
 	if (byte_level) {
 		byte_fallback = false;
 		InitGpt2ByteEncoder(byte_to_token);
 	} else {
 		InitByteEncoder(byte_to_token);
 	}
+	for (int b = 0; b < 256; b++) {
+		byte_symbol[b] = FindSymbol(byte_to_token[b]);
+	}
 	added_raw.clear();
 	added_norm.clear();
 
-	auto added_v = yyjson_obj_get(root, "added_tokens");
 	if (added_v && yyjson_is_arr(added_v)) {
 		yyjson_val *entry;
 		yyjson_arr_iter aiter;
@@ -459,19 +529,19 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 			if (!id_v || !content_v || !yyjson_is_str(content_v)) {
 				continue;
 			}
+			const auto content = ToUtf8Str(content_v);
+			const auto id = read_id(id_v, content);
 			bool special = special_v && yyjson_is_bool(special_v) && yyjson_get_bool(special_v);
 			bool normalized = normalized_v && yyjson_is_bool(normalized_v) && yyjson_get_bool(normalized_v);
 			// Only non-normalized specials split the text (HF behavior for
 			// special tokens); normalized ones flow through BPE.
 			if (special && !normalized) {
-				specials_by_content.emplace_back(ToUtf8Str(content_v),
-				                                 (int32_t)yyjson_get_sint(id_v));
+				specials_by_content.emplace_back(content, id);
 			}
 			if (byte_level) {
 				// HF extracts every added token (special or not) before
 				// pre-tokenization; normalized ones match post-NFC text.
-				(normalized ? added_norm : added_raw)
-				    .emplace_back(ToUtf8Str(content_v), (int32_t)yyjson_get_sint(id_v));
+				(normalized ? added_norm : added_raw).emplace_back(content, id);
 			}
 		}
 		std::sort(specials_by_content.begin(), specials_by_content.end(),
@@ -487,9 +557,9 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 				return kv.second;
 			}
 		}
-		auto it = vocab.find(content);
-		if (it != vocab.end()) {
-			return it->second;
+		const auto symbol = FindSymbol(content);
+		if (symbol != NO_SYMBOL && symbol_ids[symbol] >= 0) {
+			return symbol_ids[symbol];
 		}
 		throw bad(std::string("has no '") + content + "' token, which a local model needs as its " + role +
 		          " token (this tokenizer belongs to another model family)");
@@ -517,67 +587,85 @@ void DecideTokenizer::Parse(const std::string &tokenizer_json, const std::string
 	specials.mask_token = mask_n;
 }
 
-std::vector<int32_t> DecideTokenizer::BpeEncodeWord(const std::vector<std::string> &chars) const {
-	// Split unknown characters into byte tokens first when byte_fallbackimis
-	// enabled (HF BPE byte fallback), then greedy lowest-rank merges.
-	std::vector<std::string> word;
-	for (auto &ch : chars) {
-		if (vocab.find(ch) != vocab.end() || !byte_fallback) {
-			word.push_back(ch);
-			continue;
-		}
-		for (unsigned char b : ch) {
-			word.push_back(byte_to_token[b]);
-		}
+// Greedy lowest-rank merges, O(n log n) in the length of the word: the merge of lowest rank is applied to all its occurrences, left to
+// right without overlap, before the pairs this creates are considered.
+void DecideTokenizer::BpeEncodeWord(BpeScratch &scratch, InterruptPoll &poll, std::vector<int32_t> &ids) const {
+	auto &word = scratch.word;
+	auto &prev = scratch.prev;
+	auto &next = scratch.next;
+	auto &alive = scratch.alive;
+	auto &heap = scratch.heap;
+	auto &changed = scratch.changed;
+	const auto n = (uint32_t)word.size(); // also "no neighbour" in prev and next
+	prev.resize(n);
+	next.resize(n);
+	alive.assign(n, 1);
+	for (uint32_t i = 0; i < n; i++) {
+		prev[i] = i == 0 ? n : i - 1;
+		next[i] = i + 1;
 	}
-	while (word.size() > 1) {
-		int best_rank = std::numeric_limits<int>::max();
-		size_t best_at = 0;
-		bool found = false;
-		for (size_t i = 0; i + 1 < word.size(); i++) {
-			auto it = merge_rank.find(word[i] + "\x1f" + word[i + 1]);
-			if (it != merge_rank.end() && it->second < best_rank) {
-				best_rank = it->second;
-				best_at = i;
-				found = true;
+	// the merge of the symbol at `at` with its right neighbour, or null
+	auto merge_at = [&](uint32_t at) -> const MergeTarget * {
+		if (next[at] == n) {
+			return nullptr;
+		}
+		const auto it = merges.find(PairKey(word[at], word[next[at]]));
+		return it == merges.end() ? nullptr : &it->second;
+	};
+	auto push = [&](uint32_t at) {
+		if (const auto *merge = merge_at(at)) {
+			heap.push((uint64_t(merge->rank) << 32) | at);
+		}
+	};
+	for (uint32_t i = 0; i < n; i++) {
+		push(i);
+	}
+	while (!heap.empty()) {
+		const auto rank = (int32_t)(heap.top() >> 32);
+		changed.clear();
+		while (!heap.empty() && (int32_t)(heap.top() >> 32) == rank) {
+			const auto at = (uint32_t)heap.top();
+			heap.pop();
+			poll.Tick();
+			const auto *merge = alive[at] ? merge_at(at) : nullptr;
+			if (!merge || merge->rank != rank) {
+				continue; // a neighbour was merged away since this candidate was pushed
+			}
+			const auto right = next[at];
+			word[at] = merge->merged;
+			alive[right] = 0;
+			next[at] = next[right];
+			if (next[at] != n) {
+				prev[next[at]] = at;
+			}
+			if (prev[at] != n) {
+				changed.push_back(prev[at]);
+			}
+			changed.push_back(at);
+		}
+		for (const auto at : changed) {
+			if (alive[at]) {
+				push(at);
 			}
 		}
-		if (!found) {
-			break;
-		}
-		// Merge every non-overlapping occurrence of the best pair, left to
-		// right (HF tokenizers BPE semantics).
-		std::string left = word[best_at];
-		std::string right = word[best_at + 1];
-		std::vector<std::string> merged;
-		for (size_t i = 0; i < word.size();) {
-			if (i + 1 < word.size() && word[i] == left && word[i + 1] == right) {
-				merged.push_back(left + right);
-				i += 2;
-			} else {
-				merged.push_back(word[i]);
-				i += 1;
-			}
-		}
-		word.swap(merged);
 	}
-	std::vector<int32_t> ids;
-	for (auto &tok : word) {
-		auto it = vocab.find(tok);
-		ids.push_back(it != vocab.end() ? it->second : specials.unk);
+	for (uint32_t i = 0; i < n; i = next[i]) {
+		const auto id = word[i] == NO_SYMBOL ? -1 : symbol_ids[word[i]];
+		ids.push_back(id >= 0 ? id : specials.unk);
 	}
-	return ids;
 }
 
-std::vector<int32_t> DecideTokenizer::EncodeByteLevel(const std::string &text) const {
+std::vector<int32_t> DecideTokenizer::EncodeByteLevel(const std::string &text, InterruptPoll &poll) const {
 	std::vector<int32_t> ids;
+	BpeScratch scratch;
 	// Leftmost-longest split of `s` on `tokens`; plain spans go to `plain`.
-	auto split = [](const std::string &s, const std::vector<std::pair<std::string, int32_t>> &tokens,
+	auto split = [&poll](const std::string &s, const std::vector<std::pair<std::string, int32_t>> &tokens,
 	                const std::function<void(const std::string &)> &plain,
 	                const std::function<void(int32_t)> &token) {
 		std::string span;
 		size_t pos = 0;
 		while (pos < s.size()) {
+			poll.Tick();
 			size_t best_len = 0;
 			int32_t best_id = 0;
 			for (auto &kv : tokens) {
@@ -603,12 +691,12 @@ std::vector<int32_t> DecideTokenizer::EncodeByteLevel(const std::string &text) c
 	};
 	auto encode_plain = [&](const std::string &seg) {
 		for (auto &piece : qwen_split ? DecideQwenSplit(seg) : Gpt2Split(seg)) {
-			std::vector<std::string> chars;
+			poll.Now();
+			scratch.word.clear();
 			for (unsigned char b : piece) {
-				chars.push_back(byte_to_token[b]);
+				scratch.word.push_back(byte_symbol[b]);
 			}
-			auto piece_ids = BpeEncodeWord(chars);
-			ids.insert(ids.end(), piece_ids.begin(), piece_ids.end());
+			BpeEncodeWord(scratch, poll, ids);
 		}
 	};
 	auto normalize_and_split = [&](const std::string &seg) {
@@ -626,12 +714,15 @@ std::vector<int32_t> DecideTokenizer::EncodeByteLevel(const std::string &text) c
 	return ids;
 }
 
-std::vector<int32_t> DecideTokenizer::Encode(const std::string &text) const {
-	if (byte_level) {
-		return EncodeByteLevel(text);
-	}
+std::vector<int32_t> DecideTokenizer::Encode(const std::string &text, const std::function<bool()> &is_interrupted) const {
+	InterruptPoll poll(is_interrupted);
+	return byte_level ? EncodeByteLevel(text, poll) : EncodeSentencePiece(text, poll);
+}
+
+std::vector<int32_t> DecideTokenizer::EncodeSentencePiece(const std::string &text, InterruptPoll &poll) const {
 	static const std::string kWordBoundary = "\xe2\x96\x81"; // U+2581
 	std::vector<int32_t> ids;
+	BpeScratch scratch;
 	// 1. Longest-match split on special tokens (never normalized/BPE'd).
 	// 2. Normalizer Replace(" " -> U+2581) on the remaining spans.
 	// 3. Metaspace split (prepend always): pieces keep their leading U+2581.
@@ -682,23 +773,31 @@ std::vector<int32_t> DecideTokenizer::Encode(const std::string &text) const {
 			pieces.push_back(cur);
 		}
 		for (auto &piece : pieces) {
-			// Piece -> Unicode characters.
-			std::vector<std::string> chars;
+			poll.Now();
+			// Piece -> the symbols of its Unicode characters; one the vocabulary lacks becomes its byte tokens (HF BPE byte fallback).
+			scratch.word.clear();
 			for (size_t i = 0; i < piece.size();) {
 				char32_t cp = 0;
 				size_t n = Utf8DecodeOne(piece.c_str() + i, piece.size() - i, cp);
 				if (!n) {
 					n = 1;
 				}
-				chars.push_back(piece.substr(i, n));
+				const auto symbol = FindSymbol(piece.substr(i, n));
+				if (!byte_fallback || (symbol != NO_SYMBOL && symbol_ids[symbol] >= 0)) {
+					scratch.word.push_back(symbol);
+				} else {
+					for (size_t b = i; b < i + n; b++) {
+						scratch.word.push_back(byte_symbol[(unsigned char)piece[b]]);
+					}
+				}
 				i += n;
 			}
-			auto piece_ids = BpeEncodeWord(chars);
-			ids.insert(ids.end(), piece_ids.begin(), piece_ids.end());
+			BpeEncodeWord(scratch, poll, ids);
 		}
 		span.clear();
 	};
 	while (pos < text.size()) {
+		poll.Tick();
 		size_t best_len = 0;
 		int32_t best_id = 0;
 		for (auto &kv : specials_by_content) {
