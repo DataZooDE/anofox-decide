@@ -2,6 +2,8 @@
 
 **anofox-decide** brings calibrated, bounded-choice decision-model primitives directly into DuckDB SQL—combining a zero-reserved-keyword DuckDB 2.0 contextual PEG dialect (`SET current_dialect = 'decide'`) with full DuckDB 1.5.6 table- and scalar-function parity.
 
+![anofox-decide Architecture Overview](assets/architecture-overview.svg)
+
 ---
 
 ## 1. Background & Motivation: Why Decision Models Instead of Free-Form LLMs?
