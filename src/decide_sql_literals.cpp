@@ -837,7 +837,7 @@ void ExtractNumbers(const string &prompt, const vector<Span> &consumed, DecidePr
 		}
 		string snippet = prompt.substr(snippet_start_pos, end - snippet_start_pos);
 		string hint = raw + " (from '" + snippet + "')";
-		out.numbers.push_back({raw, val, !has_dot, looks_like_limit, hint});
+		out.numbers.push_back({raw, val, !has_dot, looks_like_limit, hint, start});
 		i = end;
 	}
 }

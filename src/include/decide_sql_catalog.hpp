@@ -17,8 +17,10 @@ struct DecideSqlColumn {
 	//! One of: "numeric", "temporal", "boolean", "string", "other"
 	string category;
 	string comment;
+	//! Member of the PRIMARY KEY, which may have more columns.
 	bool is_pk = false;
 	bool is_not_null = false;
+	//! Unique on its own: the only column of a PRIMARY KEY or UNIQUE constraint.
 	bool is_unique = false;
 	bool has_default = false;
 	string default_sql;

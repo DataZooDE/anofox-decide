@@ -63,6 +63,8 @@ constexpr const char *SENTINEL_OPT_LIMIT = "__anofox_opt_limit";
 
 constexpr idx_t STAGE1_CHUNK_SIZE = 24;
 constexpr idx_t SUBQUERY_OPTIONS_LIMIT = 100;
+//! Most options a single choice question may carry (the smallest limit among the providers).
+constexpr idx_t SUBQUERY_CHOICE_MAX = 20;
 
 string ExtractStringArg(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
@@ -187,31 +189,44 @@ void CollectTableRefNames(const TableRef &ref, vector<string> &out) {
 	}
 }
 
-vector<string> ExecuteSubqueryOptions(ClientContext &context, const string &subquery_sql) {
+struct SubqueryOptions {
+	//! Distinct non-NULL, non-empty values in ascending order, at most SUBQUERY_OPTIONS_LIMIT.
+	vector<string> options;
+	//! The subquery has more distinct values than `options` holds.
+	bool truncated = false;
+};
+
+//! Runs the option query of a `?slot(SELECT ...)`. Throws when it is not a single SELECT or fails: an empty result
+//! means "no such value" and may prune the enclosing optional clause, so a failure must never look like one.
+SubqueryOptions ExecuteSubqueryOptions(ClientContext &context, const string &subquery_sql) {
 	// Verify single SELECT_STATEMENT before executing
 	auto stmts = duckdb_compat::ParseStatements(context, subquery_sql);
 	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("decide_sql: SUBQUERY_OPTIONS must be a single SELECT statement: %s", subquery_sql);
 	}
-	const string bounded_sql =
-	    "SELECT DISTINCT * FROM (" + stmts[0]->ToString() + ") __anofox_opts LIMIT " +
-	    std::to_string(SUBQUERY_OPTIONS_LIMIT);
+	// NULL and '' are filtered in SQL, so that they do not count towards the limit.
+	const string bounded_sql = "SELECT DISTINCT __anofox_v FROM (" + stmts[0]->ToString() +
+	                           ") AS __anofox_opts(__anofox_v) WHERE __anofox_v IS NOT NULL AND "
+	                           "CAST(__anofox_v AS VARCHAR) <> '' ORDER BY 1 LIMIT " +
+	                           std::to_string(SUBQUERY_OPTIONS_LIMIT + 1);
 	auto res = DecideReadSession(context).Query(bounded_sql);
 	if (res->HasError()) {
-		return {};
+		res->ThrowError();
 	}
-	vector<string> options;
+	SubqueryOptions out;
 	unordered_set<string> seen;
 	for (const auto &row : duckdb_compat::FetchRows(*res)) {
-		if (row[0].IsNull()) {
+		auto s = row[0].ToString();
+		if (!seen.insert(s).second) {
 			continue;
 		}
-		auto s = row[0].ToString();
-		if (!s.empty() && seen.insert(s).second) {
-			options.push_back(std::move(s));
+		if (out.options.size() == SUBQUERY_OPTIONS_LIMIT) {
+			out.truncated = true;
+			break;
 		}
+		out.options.push_back(std::move(s));
 	}
-	return options;
+	return out;
 }
 
 struct ResolvedSlotValue {
@@ -220,11 +235,13 @@ struct ResolvedSlotValue {
 	string chosen_str;
 	unique_ptr<ParsedExpression> expr_override;
 	double probability = 1.0;
+	//! DATE slot for the missing bound of an open-ended span ("since X"); holds the bound that is known.
+	string open_bound_known_iso;
 };
 
 struct SlotMeta {
 	DecideTemplateSlot slot;
-	vector<string> subquery_options;
+	SubqueryOptions subquery;
 	string parent_optional_id;
 	bool force_false = false;
 };
@@ -371,20 +388,6 @@ void ComputeParentOptionalsQueryNode(const QueryNode &node, unordered_map<string
 	}
 }
 
-string DateSlotBoundIso(const string &slot_name, const DecideDateSpan &span, bool is_second_date) {
-	auto lower = StringUtil::Lower(slot_name);
-	if (lower.find("to") != string::npos || lower.find("end") != string::npos || lower.find("before") != string::npos ||
-	    lower.find("until") != string::npos || lower.find("max") != string::npos) {
-		return span.to_iso;
-	}
-	if (lower.find("from") != string::npos || lower.find("start") != string::npos ||
-	    lower.find("after") != string::npos || lower.find("since") != string::npos ||
-	    lower.find("min") != string::npos) {
-		return span.from_iso;
-	}
-	return is_second_date ? span.to_iso : span.from_iso;
-}
-
 unique_ptr<ParsedExpression> MakeDateConstant(const string &iso_date) {
 	auto d = Date::FromString(iso_date);
 	return duckdb_compat::ParsedConstant(Value::DATE(d));
@@ -407,12 +410,82 @@ struct SpecializerState {
 	unordered_set<string> pruned_aliases;
 	idx_t slot_counter = 0;
 	bool drop_current_item = false;
+	//! Set when the template cannot be specialized into a query that means what was asked.
+	string error_message;
+	//! The known bound of an open-ended date span whose other bound was left out of the query.
+	string open_span_known_iso;
 
 	string NextId() {
 		return "__anofox_slot_" + std::to_string(slot_counter++);
 	}
 };
 
+unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, SpecializerState &st);
+
+//! Walks a clause that is not part of the query, only to keep the slot ids in step.
+void DiscardExpr(unique_ptr<ParsedExpression> expr, SpecializerState &st) {
+	const bool drop = st.drop_current_item;
+	const string open_iso = st.open_span_known_iso;
+	SpecializeExpr(std::move(expr), st);
+	st.drop_current_item = drop;
+	st.open_span_known_iso = open_iso;
+}
+
+//! Specializes every child in place. False when one of them was dropped; `expr` is incomplete then and must be
+//! dropped as well (a NULL operand is an internal error in the binder).
+bool SpecializeChildren(ParsedExpression &expr, SpecializerState &st) {
+	bool complete = true;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](unique_ptr<ParsedExpression> &child) {
+		if (!child) {
+			return;
+		}
+		child = SpecializeExpr(std::move(child), st);
+		if (!child) {
+			complete = false;
+			child = duckdb_compat::ParsedConstant(Value());
+		}
+	});
+	return complete;
+}
+
+//! `x BETWEEN from AND to` with an open-ended span keeps the comparison with the bound that is known.
+unique_ptr<ParsedExpression> SpecializeBetween(unique_ptr<ParsedExpression> expr, SpecializerState &st) {
+	vector<unique_ptr<ParsedExpression>> parts;
+	vector<bool> open;
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+		string known_iso;
+		std::swap(known_iso, st.open_span_known_iso);
+		parts.push_back(SpecializeExpr(std::move(child), st));
+		open.push_back(!st.open_span_known_iso.empty());
+		if (!open.back()) {
+			std::swap(known_iso, st.open_span_known_iso);
+		}
+		child = duckdb_compat::ParsedConstant(Value());
+	});
+	if (parts.size() != 3 || !parts[0]) {
+		return nullptr;
+	}
+	unique_ptr<ParsedExpression> res;
+	if (parts[1] && parts[2]) {
+		res = make_uniq<BetweenExpression>(std::move(parts[0]), std::move(parts[1]), std::move(parts[2]));
+	} else if (parts[1] && open[2]) {
+		res = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_GREATERTHANOREQUALTO, std::move(parts[0]),
+		                                      std::move(parts[1]));
+	} else if (parts[2] && open[1]) {
+		res = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(parts[0]),
+		                                      std::move(parts[2]));
+	} else {
+		return nullptr;
+	}
+	const string alias = GetExprAlias(*expr);
+	if (!alias.empty()) {
+		SetExprAlias(*res, alias);
+	}
+	return res;
+}
+
+//! Returns nullptr when the expression is not part of the query. The caller drops the term it belongs to: the
+//! branch of an AND, otherwise the whole enclosing expression.
 unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, SpecializerState &st) {
 	if (!expr) {
 		return nullptr;
@@ -428,7 +501,7 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 			auto children = TakeFnChildExprs(fn);
 			if (!keep || children.empty()) {
 				for (auto &c : children) {
-					SpecializeExpr(std::move(c), st);
+					DiscardExpr(std::move(c), st);
 				}
 				return nullptr;
 			}
@@ -446,7 +519,7 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 			auto children = TakeFnChildExprs(fn);
 			if (!keep || children.empty()) {
 				for (auto &c : children) {
-					SpecializeExpr(std::move(c), st);
+					DiscardExpr(std::move(c), st);
 				}
 				return nullptr;
 			}
@@ -493,16 +566,26 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 					chosen_fn = opts[0];
 				}
 			}
+			const bool count_star = st.rewrite_synthesized_count_to_star && StringUtil::CIEquals(chosen_fn, "COUNT") &&
+			                        orig_alias == "metric_value" && !IsFnDistinct(fn);
 			vector<unique_ptr<ParsedExpression>> new_args;
+			bool complete = true;
 			for (idx_t i = 2; i < children.size(); i++) {
+				if (count_star) {
+					DiscardExpr(std::move(children[i]), st);
+					continue;
+				}
 				auto arg = SpecializeExpr(std::move(children[i]), st);
 				if (arg) {
 					new_args.push_back(std::move(arg));
+				} else {
+					complete = false;
 				}
 			}
-			if (st.rewrite_synthesized_count_to_star && StringUtil::CIEquals(chosen_fn, "COUNT") &&
-			    orig_alias == "metric_value" && !IsFnDistinct(fn)) {
-				new_args.clear();
+			if (!complete) {
+				return nullptr;
+			}
+			if (count_star) {
 				new_args.push_back(make_uniq<StarExpression>());
 			}
 			auto res = make_uniq<FunctionExpression>(duckdb_compat::FunctionName(chosen_fn), std::move(new_args), nullptr,
@@ -528,6 +611,10 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 		if (fname == SENTINEL_SLOT_TYPED) {
 			string id = st.NextId();
 			auto it = st.resolved.find(id);
+			if (it != st.resolved.end() && !it->second.open_bound_known_iso.empty()) {
+				st.open_span_known_iso = it->second.open_bound_known_iso;
+				return nullptr;
+			}
 			string orig_alias = GetExprAlias(*expr);
 			unique_ptr<ParsedExpression> res;
 			if (it != st.resolved.end() && it->second.expr_override) {
@@ -569,10 +656,13 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 		}
 		return make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(kept));
 	}
+	if (expr->GetExpressionClass() == ExpressionClass::BETWEEN) {
+		return SpecializeBetween(std::move(expr), st);
+	}
 
-	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
-		child = SpecializeExpr(std::move(child), st);
-	});
+	if (!SpecializeChildren(*expr, st)) {
+		return nullptr;
+	}
 	return expr;
 }
 
@@ -654,14 +744,14 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 		if (jr.condition && jr.condition->GetExpressionType() == ExpressionType::FUNCTION) {
 			auto &fn = jr.condition->Cast<FunctionExpression>();
 			const auto fname = StringUtil::Lower(GetFnName(fn));
-			auto children = TakeFnChildExprs(fn);
-			if (fname == SENTINEL_OPT_JOIN && !children.empty()) {
+			// Only a sentinel gives up its arguments: any other function (`ON a.name LIKE b.pat`) is the condition.
+			if (fname == SENTINEL_OPT_JOIN && !GetFnChildPtrs(fn).empty()) {
 				is_opt_join = true;
-				real_cond = std::move(children[0]);
+				real_cond = std::move(TakeFnChildExprs(fn)[0]);
 			} else if (fname == SENTINEL_OPT_JOIN_USING) {
 				is_opt_join = true;
 				is_using = true;
-				for (const auto &c : children) {
+				for (const auto *c : GetFnChildPtrs(fn)) {
 					using_cols.push_back(ExtractStringArg(*c));
 				}
 			}
@@ -676,7 +766,7 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 					SpecializeTableRef(std::move(jr.right), st);
 				}
 				if (real_cond) {
-					SpecializeExpr(std::move(real_cond), st);
+					DiscardExpr(std::move(real_cond), st);
 				}
 				return std::move(jr.left);
 			}
@@ -689,12 +779,23 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 				}
 			} else {
 				jr.condition = SpecializeExpr(std::move(real_cond), st);
+				if (!jr.condition) {
+					// Nothing left to join on: the optional join goes, never a cross product.
+					if (jr.right) {
+						RecordPrunedAliases(*jr.right, st.pruned_aliases);
+					}
+					return std::move(jr.left);
+				}
 			}
 			return ref;
 		}
 		jr.right = SpecializeTableRef(std::move(jr.right), st);
 		if (jr.condition) {
 			jr.condition = SpecializeExpr(std::move(jr.condition), st);
+			if (!jr.condition && st.error_message.empty()) {
+				st.error_message = "The condition of a JOIN was pruned; cannot join without it (use JOIN? ... ON to make "
+				                   "the join optional)";
+			}
 		}
 		return ref;
 	}
@@ -704,6 +805,9 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 }
 
 void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
+	// Aliases belong to one query node: what this one prunes means nothing to its CTEs, its siblings or the outer query.
+	const unordered_set<string> outer_pruned_aliases = std::move(st.pruned_aliases);
+	st.pruned_aliases.clear();
 	for (auto &cte : qnode.cte_map.map) {
 		if (cte.second) {
 			if (auto *cte_node = GetCteNodeMut(*cte.second)) {
@@ -743,8 +847,8 @@ void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
 			}
 		}
 		node.select_list = std::move(new_select);
-		if (node.select_list.empty()) {
-			node.select_list.push_back(make_uniq<StarExpression>());
+		if (node.select_list.empty() && st.error_message.empty()) {
+			st.error_message = "All projected columns were pruned; cannot emit SELECT *";
 		}
 		// Drop GROUP BY ALL if no aggregate functions remain in SELECT
 		if (!any_agg && node.aggregate_handling == AggregateHandling::FORCE_AGGREGATES &&
@@ -842,6 +946,7 @@ void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
 		}
 	}
 	qnode.modifiers = std::move(new_mods);
+	st.pruned_aliases = outer_pruned_aliases;
 }
 
 struct Stage1Audit {
@@ -878,6 +983,9 @@ string BuildDecisionsJson(const DecideSqlResult &res, const DecidePromptLiterals
 
 	duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, root, "status", res.status.c_str());
 	duckdb_yyjson::yyjson_mut_obj_add_real(doc, root, "confidence", res.confidence);
+	if (!res.bind_error.empty()) {
+		duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, root, "bind_error", res.bind_error.c_str());
+	}
 
 	auto *lit_obj = duckdb_yyjson::yyjson_mut_obj(doc);
 	auto *dates_arr = duckdb_yyjson::yyjson_mut_arr(doc);
@@ -1040,6 +1148,51 @@ vector<string> TokenizePromptWords(const string &text) {
 		out.push_back(std::move(cur));
 	}
 	return out;
+}
+
+//! The bound of `span` that a DATE slot asks for, by the last word of its name that names one: `customer_from` is a
+//! lower bound although "customer" contains "to". Empty when the span is open at that end.
+string DateSlotBoundIso(const string &slot_name, const DecideDateSpan &span, bool is_second_date) {
+	static const unordered_set<string> kUpper = {"to", "end", "before", "until", "max"};
+	static const unordered_set<string> kLower = {"from", "start", "after", "since", "min"};
+	const auto toks = TokenizePromptWords(SplitIdentifierToWords(slot_name));
+	for (auto it = toks.rbegin(); it != toks.rend(); ++it) {
+		// startdate, dateto, from1
+		string tok = *it;
+		while (!tok.empty() && std::isdigit(static_cast<unsigned char>(tok.back()))) {
+			tok.pop_back();
+		}
+		if (tok.size() > 4 && StringUtil::EndsWith(tok, "date")) {
+			tok = tok.substr(0, tok.size() - 4);
+		} else if (tok.size() > 4 && StringUtil::StartsWith(tok, "date")) {
+			tok = tok.substr(4);
+		}
+		if (kUpper.count(tok)) {
+			return span.to_iso;
+		}
+		if (kLower.count(tok)) {
+			return span.from_iso;
+		}
+	}
+	return is_second_date ? span.to_iso : span.from_iso;
+}
+
+//! Binds a DATE slot to its bound of `span`. The missing end of an open span stays unbound; the specializer then
+//! drops just that comparison instead of the whole clause.
+ResolvedSlotValue ResolveDateSlot(const string &slot_name, const DecideDateSpan &span, bool is_second_date) {
+	ResolvedSlotValue rv;
+	const string iso = DateSlotBoundIso(slot_name, span, is_second_date);
+	if (iso.empty()) {
+		rv.open_bound_known_iso = span.from_iso.empty() ? span.to_iso : span.from_iso;
+	} else {
+		rv.chosen_str = iso;
+		rv.expr_override = MakeDateConstant(iso);
+	}
+	return rv;
+}
+
+string DateSpanOptionLabel(const DecideDateSpan &d) {
+	return d.from_iso + " .. " + (d.to_iso.empty() ? string("open") : d.to_iso) + " (" + d.label + ")";
 }
 
 bool IsSingleQuotedSqlLiteral(const string &s) {
@@ -2171,6 +2324,88 @@ void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_ma
 	}
 }
 
+//! The options of a `?slot(SELECT ...)` that the prompt names literally. Short, generic and purely numeric values only
+//! count when it is clear that the prompt does not use them as ordinary words ("in", "first 3").
+vector<string> MatchSubqueryOptions(const string &prompt, const vector<string> &options,
+                                    const DecidePromptLiterals &literals) {
+	vector<string> hits;
+	for (const auto &opt : options) {
+		const string quoted = "'" + StringUtil::Replace(opt, "'", "''") + "'";
+		if (MatchPromptLiteralValue(prompt, quoted) != LiteralMatchKind::POSITIVE) {
+			continue;
+		}
+		const string lower = StringUtil::Lower(opt);
+		if (IsAllDigits(opt)) {
+			// A number that is neither a row limit nor part of a date, or a quoted one.
+			bool is_value = false;
+			for (const auto &n : literals.numbers) {
+				is_value = is_value || (n.raw == opt && !n.looks_like_limit);
+			}
+			for (const auto &str : literals.strings) {
+				is_value = is_value || str.value == opt;
+			}
+			if (!is_value) {
+				continue;
+			}
+		} else if (opt.size() < 3 || IsGenericQueryWord(lower) || IsClauseStopWord(lower)) {
+			// 'US' in "orders in US", but not in "tell us"
+			if (opt == lower || prompt.find(opt) == string::npos) {
+				continue;
+			}
+		}
+		hits.push_back(opt);
+	}
+	// "New York City" also contains the value 'New York': the longer value is the one that was named, unless the shorter
+	// one occurs elsewhere as well.
+	vector<string> named;
+	for (const auto &hit : hits) {
+		string rest = StringUtil::Lower(prompt);
+		for (const auto &other : hits) {
+			if (other.size() > hit.size() &&
+			    StringUtil::Lower(other).find(StringUtil::Lower(hit)) != string::npos) {
+				rest = StringUtil::Replace(rest, StringUtil::Lower(other), " ");
+			}
+		}
+		const string quoted = "'" + StringUtil::Replace(hit, "'", "''") + "'";
+		if (MatchPromptLiteralValue(rest, quoted) != LiteralMatchKind::NONE) {
+			named.push_back(hit);
+		}
+	}
+	return named;
+}
+
+//! Reduces `candidates` to at most SUBQUERY_CHOICE_MAX by rounds of evenly sized groups, of which the model picks one
+//! winner each, so that every candidate is scored whatever its position.
+vector<string> ShortlistSubqueryOptions(ClientContext &context, const DecideModelEntry &entry,
+                                        const DecideSqlOptions &options, const string &question_id,
+                                        const string &instruction, vector<string> candidates) {
+	while (candidates.size() > SUBQUERY_CHOICE_MAX) {
+		const idx_t n = candidates.size();
+		const idx_t groups = (n + SUBQUERY_CHOICE_MAX - 1) / SUBQUERY_CHOICE_MAX;
+		vector<DecideQuestion> round;
+		for (idx_t g = 0; g < groups; g++) {
+			DecideQuestion q;
+			q.id = question_id + "_r" + std::to_string(g);
+			q.kind = "choice";
+			q.instruction = instruction;
+			q.options.assign(candidates.begin() + g * n / groups, candidates.begin() + (g + 1) * n / groups);
+			round.push_back(std::move(q));
+		}
+		const auto answers = DecideEvaluate(context, entry, options.prompt, round, "decide_sql", options.local_only);
+		vector<string> winners;
+		for (idx_t g = 0; g < groups; g++) {
+			const auto &opts = round[g].options;
+			if (g >= answers.size() || std::find(opts.begin(), opts.end(), answers[g].choice) == opts.end()) {
+				throw InvalidInputException("decide_sql: model returned an option for '%s' that was not offered",
+				                            question_id);
+			}
+			winners.push_back(answers[g].choice);
+		}
+		candidates = std::move(winners);
+	}
+	return candidates;
+}
+
 } // namespace
 
 unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out,
@@ -2786,7 +3021,20 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			m.parent_optional_id = it->second;
 		}
 		if (slot.kind == DecideSlotKind::SUBQUERY_OPTIONS && !slot.subquery_sql.empty()) {
-			m.subquery_options = ExecuteSubqueryOptions(context, slot.subquery_sql);
+			try {
+				m.subquery = ExecuteSubqueryOptions(context, slot.subquery_sql);
+			} catch (const InterruptException &) {
+				throw;
+			} catch (const std::exception &ex) {
+				result.status = "bind_error";
+				result.bind_ok = false;
+				result.has_sql = false;
+				result.bind_error = "Option query of slot '" +
+				                    (slot.slot_name.empty() ? slot.sentinel_id : slot.slot_name) +
+				                    "' failed: " + ErrorData(ex).Message();
+				result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+				return result;
+			}
 		}
 		id_to_meta[slot.sentinel_id] = metas.size();
 		metas.push_back(std::move(m));
@@ -2835,8 +3083,24 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 	for (auto &m : metas) {
 		const auto &s = m.slot;
-		if (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.subquery_options.empty()) {
+		if (s.kind == DecideSlotKind::SUBQUERY_OPTIONS && m.subquery.options.empty()) {
 			mark_parent_false(m);
+		} else if (s.kind == DecideSlotKind::SUBQUERY_OPTIONS) {
+			const auto named = MatchSubqueryOptions(options.prompt, m.subquery.options, literals);
+			if (named.size() == 1) {
+				ResolvedSlotValue rv;
+				rv.chosen_str = named[0];
+				resolved[s.sentinel_id] = std::move(rv);
+				if (!is_stub_model && !m.parent_optional_id.empty() && !resolved.count(m.parent_optional_id)) {
+					ResolvedSlotValue prv;
+					prv.chosen_str = "true";
+					resolved[m.parent_optional_id] = std::move(prv);
+				}
+			} else if (named.size() >= 2) {
+				// The prompt names several values: the model chooses among those.
+				m.subquery.options = named;
+				m.subquery.truncated = false;
+			}
 		} else if (s.kind == DecideSlotKind::CHOICE_EXPR) {
 			const string sname = StringUtil::Lower(s.slot_name);
 			// Synthesized categorical string filter (?filter_<col>['v1', 'v2', ...]):
@@ -2966,26 +3230,8 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				if (literals.date_spans.empty()) {
 					mark_parent_false(m);
 				} else if (literals.date_spans.size() == 1) {
-					const auto &span = literals.date_spans[0];
-					string iso = DateSlotBoundIso(s.slot_name, span, date_slot_idx > 0);
-					if (iso.empty()) {
-						// Open-ended span (e.g. "since Jan 2025" has from_iso only):
-						// if slot asks for upper bound and it's empty, fall back to non-empty bound or prune optional
-						if (!m.parent_optional_id.empty()) {
-							mark_parent_false(m);
-							date_slot_idx++;
-							continue;
-						}
-						iso = !span.from_iso.empty() ? span.from_iso : span.to_iso;
-					}
-					if (iso.empty()) {
-						mark_parent_false(m);
-					} else {
-						ResolvedSlotValue rv;
-						rv.chosen_str = iso;
-						rv.expr_override = MakeDateConstant(iso);
-						resolved[s.sentinel_id] = std::move(rv);
-					}
+					resolved[s.sentinel_id] =
+					    ResolveDateSlot(s.slot_name, literals.date_spans[0], date_slot_idx > 0);
 				}
 				date_slot_idx++;
 			} else if (s.typed_kind == "NUMBER") {
@@ -3223,19 +3469,31 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			}
 			break;
 		case DecideSlotKind::SUBQUERY_OPTIONS:
-			if (m.subquery_options.size() == 1) {
+			if (m.subquery.truncated) {
+				const string slot_label = s.slot_name.empty() ? s.sentinel_id : s.slot_name;
+				result.status = "needs_clarification";
+				result.has_sql = false;
+				result.has_clarification = true;
+				result.confidence = 0.0;
+				result.clarification = "Slot '" + slot_label + "' has more than " +
+				                       std::to_string(SUBQUERY_OPTIONS_LIMIT) +
+				                       " possible values and the request names none of the first " +
+				                       std::to_string(SUBQUERY_OPTIONS_LIMIT) +
+				                       ". Please name the exact value, or narrow the option query of the slot.";
+				result.decisions_json = BuildDecisionsJson(result, literals, {}, {}, &stage1_audit);
+				return result;
+			}
+			if (m.subquery.options.size() == 1) {
 				ResolvedSlotValue rv;
-				rv.chosen_str = m.subquery_options[0];
+				rv.chosen_str = m.subquery.options[0];
 				resolved[s.sentinel_id] = std::move(rv);
-			} else if (m.subquery_options.size() >= 2) {
+			} else if (m.subquery.options.size() >= 2) {
 				q.kind = "choice";
 				q.instruction = "Which filter value for '" + (s.slot_name.empty() ? s.sentinel_id : s.slot_name) +
 				                "' matches the user's request?";
-				idx_t limit = std::min<idx_t>(m.subquery_options.size(), 24);
-				for (idx_t k = 0; k < limit; k++) {
-					q.options.push_back(m.subquery_options[k]);
-					raw_opts.push_back(m.subquery_options[k]);
-				}
+				q.options =
+				    ShortlistSubqueryOptions(context, entry, options, q.id, q.instruction, m.subquery.options);
+				raw_opts = q.options;
 				add = true;
 			}
 			break;
@@ -3276,7 +3534,7 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 				q.kind = "choice";
 				q.instruction = "Which date span from the prompt belongs in '" + s.slot_name + "'?";
 				for (const auto &d : literals.date_spans) {
-					string lbl = d.from_iso + " .. " + d.to_iso + " (" + d.label + ")";
+					string lbl = DateSpanOptionLabel(d);
 					q.options.push_back(lbl);
 					raw_opts.push_back(lbl);
 				}
@@ -3524,16 +3782,10 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 					}
 				} else if (s.kind == DecideSlotKind::TYPED_LITERAL && s.typed_kind == "DATE") {
 					for (const auto &d : literals.date_spans) {
-						string label = d.from_iso + " .. " + d.to_iso + " (" + d.label + ")";
-						if (label == validated_choice) {
-							string iso = DateSlotBoundIso(s.slot_name, d, false);
-							if (iso.empty()) {
-								iso = !d.from_iso.empty() ? d.from_iso : d.to_iso;
-							}
-							rv.chosen_str = iso;
-							if (!iso.empty()) {
-								rv.expr_override = MakeDateConstant(iso);
-							}
+						if (DateSpanOptionLabel(d) == validated_choice) {
+							const double p = rv.probability;
+							rv = ResolveDateSlot(s.slot_name, d, false);
+							rv.probability = p;
 							break;
 						}
 					}
@@ -3647,6 +3899,9 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 			    StringUtil::CIEquals(m.slot.slot_name, "metric")) {
 				continue;
 			}
+			if (!it->second.open_bound_known_iso.empty()) {
+				continue; // not in the query
+			}
 			string key = m.slot.slot_name.empty() ? m.slot.sentinel_id : m.slot.slot_name;
 			result.slots.emplace_back(key, it->second.chosen_str);
 		}
@@ -3656,6 +3911,14 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	SpecializerState st {context, resolved, !options.template_sql.has_value()};
 	if (parsed.statement->node) {
 		SpecializeQueryNode(*parsed.statement->node, st);
+		if (!st.error_message.empty()) {
+			result.status = "bind_error";
+			result.bind_ok = false;
+			result.has_sql = false;
+			result.bind_error = st.error_message;
+			result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
+			return result;
+		}
 		if (parsed.statement->node->type == QueryNodeType::SELECT_NODE &&
 		    parsed.statement->node->Cast<SelectNode>().from_table) {
 			CollectTableRefNames(*parsed.statement->node->Cast<SelectNode>().from_table, result.tables);
@@ -3663,6 +3926,16 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 	}
 
 	result.sql = parsed.statement->ToString();
+	if (!st.open_span_known_iso.empty() && result.sql.find(st.open_span_known_iso) == string::npos) {
+		// The template only compares with the missing end of the span, e.g. `d <= ?to:DATE` for "since January".
+		result.sql.clear();
+		result.status = "needs_clarification";
+		result.has_clarification = true;
+		result.clarification = "The request has an open-ended date range (" + st.open_span_known_iso +
+		                       "), but the template has no slot for that bound. Please give both dates.";
+		result.decisions_json = BuildDecisionsJson(result, literals, batch, batch_answers, &stage1_audit);
+		return result;
+	}
 	result.has_sql = true;
 
 	// Bind-verify without executing

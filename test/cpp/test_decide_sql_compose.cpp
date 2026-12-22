@@ -311,7 +311,7 @@ TEST_CASE("BuildPartJoinGraph explicit ON, shared_key fallback, and disconnected
 	}
 }
 
-TEST_CASE("ComposeTemplateParts chasm-trap detection and pre-aggregation", "[anofox_decide][decide_sql_compose]") {
+TEST_CASE("ComposeTemplateParts chasm-trap detection", "[anofox_decide][decide_sql_compose]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	SetupEcommerceSchema(con);
@@ -341,7 +341,7 @@ TEST_CASE("ComposeTemplateParts chasm-trap detection and pre-aggregation", "[ano
 		CHECK(!plan.chasm_detail.empty());
 	}
 
-	SECTION("N:1:M sibling fact with only join key + numeric measures pre-aggregates safely") {
+	SECTION("N:1:M sibling fact with only join key + numeric measures is a chasm trap as well") {
 		REQUIRE_NO_FAIL(con.Query(R"(
 			CREATE TABLE ticket_metrics (
 				ticket_id INTEGER PRIMARY KEY,
@@ -362,12 +362,8 @@ TEST_CASE("ComposeTemplateParts chasm-trap detection and pre-aggregation", "[ano
 
 		auto plan = ComposeTemplateParts(*con.context, metas, edges, {1, 2}, 1, std::nullopt);
 		CHECK(plan.connected);
-		CHECK(!plan.chasm_trap);
-		CHECK(plan.pre_agg_parts == vector<string>{"ticket_metrics"});
-		CHECK(plan.composed_template_sql.find("GROUP BY") != string::npos);
-
-		auto parsed = ParseDecideTemplate(*con.context, plan.composed_template_sql);
-		REQUIRE(parsed.statement != nullptr);
+		CHECK(plan.chasm_trap);
+		CHECK(!plan.chasm_detail.empty());
 	}
 }
 

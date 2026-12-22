@@ -1,0 +1,469 @@
+# name: test/sql/decide_sql_semantics.test
+# description: Generated SQL means what was asked, or the call abstains (compatible with DuckDB 1.5.6 and 2.0.1).
+#              The stub answers 0.5 to every yes/no question and picks the first option.
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE a (id INTEGER, name VARCHAR, amount DOUBLE, d DATE);
+
+statement ok
+INSERT INTO a VALUES (1, 'alpha', 600, DATE '2025-02-01'), (5, 'beta', 400, DATE '2024-02-01');
+
+statement ok
+CREATE TABLE b (id INTEGER, pat VARCHAR);
+
+statement ok
+INSERT INTO b VALUES (1, 'al%');
+
+# --- An ordinary function as JOIN condition keeps its operands
+
+query I
+SELECT id FROM decide_query('names', template := 'SELECT a.id FROM a JOIN b ON a.name LIKE b.pat',
+    model := 'stub', verify := false);
+----
+1
+
+query I
+SELECT 1;
+----
+1
+
+# --- NONE inside an expression drops the enclosing term, never leaves a NULL operand
+
+query III
+SELECT status, bind_ok, sql LIKE '%WHERE%' FROM decide_sql('names',
+    template := 'SELECT a.id FROM a WHERE ?c[NONE, a.id] = 5', model := 'stub', verify := false);
+----
+ok	true	false
+
+query I
+SELECT 1;
+----
+1
+
+# an OR goes as a whole, the other branch of the AND stays; ORDER BY terms are dropped
+query II
+SELECT status, id FROM decide_sql('names',
+    template := 'SELECT a.id FROM a WHERE (?c[NONE, a.id] = 5 OR a.id = 7) AND a.id < 3 ORDER BY ?o[NONE, a.id] + 1',
+    model := 'stub', verify := false),
+  decide_query('names',
+    template := 'SELECT a.id FROM a WHERE (?c[NONE, a.id] = 5 OR a.id = 7) AND a.id < 3 ORDER BY ?o[NONE, a.id] + 1',
+    model := 'stub', verify := false);
+----
+ok	1
+
+query II
+SELECT status, bind_ok FROM decide_sql('names',
+    template := 'SELECT a.id FROM a GROUP BY a.id HAVING ?c[NONE, a.id] IN (1, 2) QUALIFY CASE WHEN ?q[NONE, a.id] = 1 THEN true ELSE false END',
+    model := 'stub', verify := false);
+----
+ok	true
+
+# a join that loses its condition is an error, an optional one goes
+query II
+SELECT status, decisions LIKE '%condition of a JOIN was pruned%' FROM decide_sql('names',
+    template := 'SELECT a.id FROM a JOIN b ON ?c[NONE, a.id] = b.id', model := 'stub', verify := false);
+----
+bind_error	true
+
+query II
+SELECT status, sql LIKE '%JOIN%' FROM decide_sql('names',
+    template := 'SELECT a.id FROM a JOIN? b ON ?c[NONE, a.id] = b.id', model := 'stub', verify := false);
+----
+ok	false
+
+query I
+SELECT 1;
+----
+1
+
+# --- Pruned aliases stay in their query node; an empty select list is an error
+
+query III
+SELECT status, sql LIKE '%SELECT x.id, x."name" FROM%', sql LIKE '%*%' FROM decide_sql('q',
+    template := 'WITH c AS (SELECT a.id FROM a JOIN? b x ON ?k[NONE, a.id] = x.id) SELECT x.id, x.name FROM a x JOIN c ON c.id = x.id',
+    model := 'stub', verify := false);
+----
+ok	true	false
+
+query III
+SELECT status, sql IS NULL, decisions LIKE '%All projected columns were pruned%' FROM decide_sql('q',
+    template := 'SELECT ?c[NONE, a.id] FROM a', model := 'stub', verify := false);
+----
+bind_error	true	true
+
+# --- ?slot(SELECT ...): a failed option query is an error, only an empty result prunes
+
+query III
+SELECT status, bind_ok, decisions LIKE '%nope%' FROM decide_sql('count a in beta',
+    template := 'SELECT count(*) FROM a WHERE? a.name = ?r(SELECT nope FROM a)', model := 'stub', verify := false);
+----
+bind_error	false	true
+
+query II
+SELECT status, bind_ok FROM decide_sql('count a in beta',
+    template := 'SELECT count(*) FROM a WHERE? a.name = ?r(SELECT (name::INTEGER)::VARCHAR FROM a)',
+    model := 'stub', verify := false);
+----
+bind_error	false
+
+statement error
+SELECT * FROM decide_query('count a in beta',
+    template := 'SELECT count(*) FROM a WHERE? a.name = ?r(SELECT nope FROM a)', model := 'stub', verify := false);
+----
+nope
+
+query II
+SELECT status, sql LIKE '%WHERE%' FROM decide_sql('count a in beta',
+    template := 'SELECT count(*) FROM a WHERE? a.name = ?r(SELECT name FROM a WHERE false)',
+    model := 'stub', verify := false);
+----
+ok	false
+
+# --- ?slot(SELECT ...): a named value is found wherever it is in the list
+
+statement ok
+CREATE TABLE regions_asc AS SELECT 'region' || i AS region FROM range(40) t(i) ORDER BY i;
+
+statement ok
+CREATE TABLE regions_desc AS SELECT 'region' || i AS region FROM range(40) t(i) ORDER BY i DESC;
+
+foreach tbl regions_asc regions_desc
+
+query II
+SELECT status, slots['r'] FROM decide_sql('count orders in region37',
+    template := 'SELECT count(*) FROM ${tbl} WHERE? region = ?r(SELECT region FROM ${tbl})',
+    model := 'stub', min_confidence := 0.0, verify := false);
+----
+ok	region37
+
+endloop
+
+statement ok
+CREATE TABLE many AS SELECT 'region' || i AS region FROM range(150) t(i);
+
+query III
+SELECT status, sql IS NULL, clarification LIKE '%more than 100%' FROM decide_sql('count orders in the north',
+    template := 'SELECT count(*) FROM many WHERE? region = ?r(SELECT region FROM many)',
+    model := 'stub', min_confidence := 0.0, verify := false);
+----
+needs_clarification	true	true
+
+query II
+SELECT status, slots['r'] FROM decide_sql('count orders in region37',
+    template := 'SELECT count(*) FROM many WHERE region = ?r(SELECT region FROM many)',
+    model := 'stub', min_confidence := 0.0, verify := false);
+----
+ok	region37
+
+# exactly 100 values are not cut off, NULL and '' do not count
+statement ok
+CREATE TABLE hundred AS (SELECT 'region' || i AS region FROM range(100) t(i)) UNION ALL VALUES (NULL), ('');
+
+query I
+SELECT status FROM decide_sql('count orders in the north',
+    template := 'SELECT count(*) FROM hundred WHERE region = ?r(SELECT region FROM hundred)',
+    model := 'stub', min_confidence := 0.0, verify := false);
+----
+ok
+
+# --- "since X" without a reference date keeps the known bound
+
+foreach clause BETWEEN_?from:DATE_AND_?to:DATE >=_?from:DATE
+
+query II
+SELECT status, sql LIKE '%d >= CAST(''2025-01-01'' AS DATE)%' FROM decide_sql('total amount since Jan 2025',
+    template := replace('SELECT sum(a.amount) FROM a WHERE? a.d_${clause}', '_', ' '),
+    model := 'stub', verify := false);
+----
+ok	true
+
+endloop
+
+query I
+SELECT * FROM decide_query('total amount since Jan 2025',
+    template := 'SELECT sum(a.amount)::INTEGER FROM a WHERE? a.d BETWEEN ?from:DATE AND ?to:DATE',
+    model := 'stub', verify := false);
+----
+600
+
+# only an upper bound in the template: there is no right answer
+query II
+SELECT status, sql IS NULL FROM decide_sql('total amount since Jan 2025',
+    template := 'SELECT sum(a.amount) FROM a WHERE? a.d <= ?to:DATE', model := 'stub', verify := false);
+----
+needs_clarification	true
+
+query II
+SELECT status, sql LIKE '%BETWEEN%2025-01-01%2025-06-01%' FROM decide_sql('total amount since Jan 2025',
+    template := 'SELECT sum(a.amount) FROM a WHERE? a.d BETWEEN ?from:DATE AND ?to:DATE',
+    model := 'stub', reference_date := '2025-06-01', verify := false);
+----
+ok	true
+
+# --- The bound of a DATE slot is a word of its name, not "to" in "customer"
+
+query II
+SELECT status, sql LIKE '%2025-01-01%' FROM decide_sql('rows in 2025',
+    template := 'SELECT id FROM a WHERE a.d >= ?customer_from:DATE', model := 'stub', verify := false);
+----
+ok	true
+
+query II
+SELECT status, sql LIKE '%2025-12-31%' FROM decide_sql('rows in 2025',
+    template := 'SELECT id FROM a WHERE a.d <= ?start_table_to:DATE', model := 'stub', verify := false);
+----
+ok	true
+
+# --- Inline DECIDE predicates. With min_confidence 0.5 the stub accepts every structured candidate.
+
+statement ok
+CREATE TABLE tk (id INTEGER PRIMARY KEY, body VARCHAR, amount DOUBLE, qty INTEGER, d DATE, country VARCHAR);
+
+statement ok
+INSERT INTO tk VALUES (1, 'I am angry', 600, 3, DATE '2025-02-01', 'Germany'), (2, 'fine', 100, 9, DATE '2024-02-02', 'Austria');
+
+query TTT
+SELECT status, bind_ok, split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount more than 500'$$, model := 'stub', min_confidence := 0.5);
+----
+ok	true	(tk.amount > 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount at most $500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount <= 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount not less than 1,500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount >= 1500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount not more than 500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount <= 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount greater than or equal to 500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount >= 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount 500 or less'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount <= 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount between 100 and 500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount BETWEEN 100 AND 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount under 100 or over 500'$$, model := 'stub', min_confidence := 0.5);
+----
+((tk.amount < 100) OR (tk.amount > 500))
+
+# "min" in "admin" and "max" in "maximize" are no operators
+query II
+SELECT sql LIKE '%amount = 500%', sql LIKE '%amount >= 500%' FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount admin 500'$$, model := 'stub', min_confidence := 0.5);
+----
+true	false
+
+query II
+SELECT sql LIKE '%amount = 500%', sql LIKE '%amount <= 500%' FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'amount maximize 500'$$, model := 'stub', min_confidence := 0.5);
+----
+true	false
+
+# each literal goes to one column: the one that is named next to it, never a key by default
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'over 500'$$, model := 'stub', min_confidence := 0.5);
+----
+(tk.amount > 500)
+
+query T
+SELECT split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'qty 3 and amount 600'$$, model := 'stub', min_confidence := 0.5);
+----
+((tk.amount = 600) AND (tk.qty = 3))
+
+# two values of one column are alternatives
+query I
+SELECT count(*) FROM decide_compile_query(
+    $$SELECT id FROM tk WHERE DECIDE 'from Germany or Austria'$$, model := 'stub', min_confidence := 0.5);
+----
+2
+
+# the semantic half stays
+query III
+SELECT status, sql LIKE '%amount > 500%', sql LIKE '%anofox_decide_probability(tk.body, ''angry tone''%'
+FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'angry tone and amount over 500'$$, model := 'stub', min_confidence := 0.5);
+----
+ok	true	true
+
+# an OR of the two halves is not an AND of them: the model judges the whole row
+query III
+SELECT status, sql LIKE '%amount > 500%', sql LIKE '%row_state(%''angry tone or amount over 500''%'
+FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'angry tone or amount over 500'$$, model := 'stub', min_confidence := 0.5);
+----
+ok	false	true
+
+# purely structured: no per-row model call
+query II
+SELECT status, sql LIKE '%anofox_decide%' FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'rows from Germany in 2025 with amount over 50'$$,
+    model := 'stub', min_confidence := 0.5);
+----
+ok	false
+
+query TT
+SELECT status, split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+    $$SELECT id FROM tk WHERE DECIDE 'total amount since Jan 2025'$$, model := 'stub', min_confidence := 0.5);
+----
+ok	(tk.d >= CAST('2025-01-01' AS DATE))
+
+# --- TIMESTAMP columns include the whole last day
+
+statement ok
+CREATE TABLE ev (id INTEGER, ts TIMESTAMP);
+
+statement ok
+INSERT INTO ev VALUES (1, '2025-01-31 23:59:59'), (2, '2025-02-01 14:30:00'), (3, '2025-02-02 00:00:00'), (4, '2025-02-02 18:00:00'), (5, '2025-02-03 00:00:00');
+
+query I
+SELECT id FROM decide_compile_query(
+    $$SELECT id FROM ev WHERE DECIDE 'on 2025-02-01'$$, model := 'stub', min_confidence := 0.5);
+----
+2
+
+query I
+SELECT id FROM decide_compile_query(
+    $$SELECT id FROM ev WHERE DECIDE 'from 2025-02-01 to 2025-02-02'$$, model := 'stub', min_confidence := 0.5) ORDER BY id;
+----
+2
+3
+4
+
+query I
+SELECT count(*) FROM decide_compile_query(
+    $$SELECT id FROM ev WHERE DECIDE 'since 2025-02-02'$$, model := 'stub', min_confidence := 0.5);
+----
+3
+
+# --- N:1:M parts: customer 1 has 3 orders and 2 payments, customer 2 has orders but no payment
+
+statement ok
+CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(customer_id), amount DOUBLE);
+
+statement ok
+CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(customer_id), paid DOUBLE);
+
+statement ok
+INSERT INTO customers VALUES (1, 'Acme'), (2, 'Beta');
+
+statement ok
+INSERT INTO orders VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30), (4, 2, 500);
+
+statement ok
+INSERT INTO payments VALUES (1, 1, 60), (2, 1, 40);
+
+foreach agg SUM MAX MIN AVG COUNT
+
+query III
+SELECT status, sql IS NULL, clarification LIKE '%Chasm trap%' FROM decide_sql('total ordered and paid',
+    parts := [
+        {'name': 'customers', 'sql': 'FROM customers SELECT customer_id'},
+        {'name': 'orders', 'sql': 'FROM orders SELECT customer_id, amount'},
+        {'name': 'payments', 'sql': 'FROM payments SELECT customer_id, paid'}],
+    combine := 'SELECT ?agg[${agg}](paid) AS paid', part_threshold := 0.45,
+    model := 'stub', min_confidence := 0.0, verify := false);
+----
+needs_clarification	true	true
+
+endloop
+
+# --- Catalog-comment mode of decide_check keeps the outer query
+
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, body VARCHAR, note VARCHAR);
+
+statement ok
+COMMENT ON COLUMN t.body IS 'polite';
+
+statement ok
+COMMENT ON COLUMN t.note IS 'no phone number';
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+
+query IIIII
+SELECT status, sql LIKE 'SELECT rule_name FROM anofox_decide_check(%', sql LIKE '%WHERE (verdict = ''fail'')%',
+       sql LIKE '%LIMIT 1', sql LIKE '%polite%'
+FROM decide_compile_sql(
+    $$SELECT rule_name FROM decide_check('t', model := 'stub') WHERE verdict = 'fail' LIMIT 1$$, model := 'stub');
+----
+ok	true	true	true	true
+
+query I
+SELECT * FROM decide_compile_query(
+    $$SELECT decide_check.rule_name FROM decide_check('t', model := 'stub') WHERE verdict = 'fail' ORDER BY rule_name DESC LIMIT 1$$,
+    model := 'stub');
+----
+note
+
+# --- A member of a composite key identifies no row
+
+statement ok
+CREATE TABLE order_lines (order_id INTEGER, line_no INTEGER, sku VARCHAR UNIQUE, note VARCHAR, PRIMARY KEY (order_id, line_no), UNIQUE (order_id, note));
+
+statement ok
+COMMENT ON COLUMN order_lines.note IS 'polite';
+
+statement ok
+INSERT INTO order_lines VALUES (7, 1, 's1', 'a'), (7, 2, 's2', 'b');
+
+query III
+SELECT column_name, is_pk, is_unique FROM decide_catalog(tables := ['order_lines']) ORDER BY column_name;
+----
+line_no	true	false
+note	false	false
+order_id	true	false
+sku	false	true
+
+query I
+SELECT row_id FROM decide_check('order_lines', model := 'stub') ORDER BY row_id;
+----
+1
+2
+
+query II
+SELECT status, sql LIKE '%id_col%' FROM decide_compile_sql(
+    $$SELECT * FROM decide_check('order_lines', model := 'stub')$$, model := 'stub');
+----
+ok	false
+
+query II
+SELECT status, sql LIKE '%id_col := ''id''%' FROM decide_compile_sql(
+    $$SELECT * FROM decide_check('t', model := 'stub')$$, model := 'stub');
+----
+ok	true

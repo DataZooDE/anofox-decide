@@ -89,3 +89,47 @@ statement error
 SELECT * FROM decide_map_columns('invoices; DROP TABLE invoices', 'invoices', model := 'stub');
 ----
 Fix:
+
+# 7. Slash dates: a part above 12 tells day from month
+statement ok
+CREATE TABLE shipped (d DATE);
+
+query I
+SELECT d FROM decide_map($$SELECT * FROM (VALUES ('25/12/2024'), ('03/04/2024')) t(d)$$, 'shipped', model := 'stub') ORDER BY d;
+----
+2024-04-03
+2024-12-25
+
+query I
+SELECT d FROM decide_map($$SELECT * FROM (VALUES ('12/25/2024'), ('03/04/2024')) t(d)$$, 'shipped', model := 'stub') ORDER BY d;
+----
+2024-03-04
+2024-12-25
+
+# two-digit years, which a plain cast reads as year 25
+query I
+SELECT d FROM decide_map($$SELECT * FROM (VALUES ('25/12/24'), ('03/04/24')) t(d)$$, 'shipped', model := 'stub') ORDER BY d;
+----
+2024-04-03
+2024-12-25
+
+# nothing tells them apart, or the samples contradict each other
+query I
+SELECT status FROM decide_map_columns($$SELECT * FROM (VALUES ('03/04/2024'), ('05/06/2024')) t(d)$$, 'shipped', model := 'stub');
+----
+needs_review
+
+query I
+SELECT status FROM decide_map_columns($$SELECT * FROM (VALUES ('13/04/2024'), ('04/13/2024')) t(d)$$, 'shipped', model := 'stub');
+----
+needs_review
+
+statement error
+SELECT * FROM decide_map($$SELECT '03/04/2024' AS d$$, 'shipped', model := 'stub');
+----
+day/month order is ambiguous
+
+query I
+SELECT status FROM decide_map_columns($$SELECT '05/05/2024' AS d$$, 'shipped', model := 'stub');
+----
+mapped

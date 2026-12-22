@@ -52,6 +52,8 @@ struct DecideMapRowOut {
 	string cast_sql;
 	string sample_preview;
 	string projected_sql;
+	//! needs_review because the samples do not tell day from month.
+	bool ambiguous_day_month = false;
 };
 
 struct DecideMapBindData : public TableFunctionData {
@@ -201,7 +203,41 @@ bool IsDigitsRange(const string &s, size_t start, size_t len) {
 	return true;
 }
 
+struct SlashDate {
+	int first = 0;
+	int second = 0;
+	bool four_digit_year = false;
+};
+
+//! NN/NN/YYYY or NN/NN/YY (one or two digits per part), optionally followed by a time.
+bool ParseSlashDate(const string &s, SlashDate &out) {
+	size_t pos = 0;
+	auto read_number = [&](size_t max_digits, int &value) {
+		const size_t start = pos;
+		value = 0;
+		while (pos < s.size() && pos - start < max_digits && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+			value = value * 10 + (s[pos++] - '0');
+		}
+		return pos - start;
+	};
+	int year = 0;
+	if (read_number(2, out.first) == 0 || pos >= s.size() || s[pos++] != '/' || read_number(2, out.second) == 0 ||
+	    pos >= s.size() || s[pos++] != '/') {
+		return false;
+	}
+	const size_t year_digits = read_number(4, year);
+	if (year_digits != 2 && year_digits != 4) {
+		return false;
+	}
+	out.four_digit_year = year_digits == 4;
+	return pos == s.size() || s[pos] == ' ' || s[pos] == 'T';
+}
+
 bool IsDateFormattedSample(const string &s) {
+	SlashDate slash;
+	if (ParseSlashDate(s, slash)) {
+		return true;
+	}
 	if (s.size() < 10) {
 		return false;
 	}
@@ -209,9 +245,8 @@ bool IsDateFormattedSample(const string &s) {
 	if (IsDigitsRange(s, 0, 4) && s[4] == '-' && IsDigitsRange(s, 5, 2) && s[7] == '-' && IsDigitsRange(s, 8, 2)) {
 		return s.size() == 10 || s[10] == ' ' || s[10] == 'T';
 	}
-	// DD.MM.YYYY or MM/DD/YYYY
-	if (IsDigitsRange(s, 0, 2) && (s[2] == '.' || s[2] == '/') && IsDigitsRange(s, 3, 2) && s[5] == s[2] &&
-	    IsDigitsRange(s, 6, 4)) {
+	// DD.MM.YYYY
+	if (IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' && IsDigitsRange(s, 6, 4)) {
 		return s.size() == 10 || s[10] == ' ' || s[10] == 'T';
 	}
 	return false;
@@ -241,28 +276,53 @@ bool IsNumericSample(const string &s) {
 	return has_digit;
 }
 
-string DetectNonIsoDateFormat(const DecideSqlColumn &src_col) {
+struct NonIsoDateFormat {
+	//! strptime formats to try in this order; empty when the samples are not in a known non-ISO format.
+	vector<string> formats;
+	//! Slash dates whose samples do not tell day from month (or contradict each other).
+	bool ambiguous_day_month = false;
+};
+
+NonIsoDateFormat DetectNonIsoDateFormat(const DecideSqlColumn &src_col) {
 	size_t dot_count = 0;
 	size_t slash_count = 0;
+	bool first_is_day = false;
+	bool second_is_day = false;
+	bool parts_differ = false;
+	bool two_digit_year = false;
+	bool four_digit_year = false;
 	for (const auto &s : src_col.sample_values) {
-		if (s.size() < 10) {
-			continue;
-		}
-		if (IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' &&
-		    IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
-			dot_count++;
-		} else if (IsDigitsRange(s, 0, 2) && s[2] == '/' && IsDigitsRange(s, 3, 2) && s[5] == '/' &&
-		           IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+		SlashDate slash;
+		if (ParseSlashDate(s, slash)) {
 			slash_count++;
+			first_is_day = first_is_day || slash.first > 12;
+			second_is_day = second_is_day || slash.second > 12;
+			parts_differ = parts_differ || slash.first != slash.second;
+			(slash.four_digit_year ? four_digit_year : two_digit_year) = true;
+		} else if (s.size() >= 10 && IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' &&
+		           IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+			dot_count++;
 		}
 	}
+	NonIsoDateFormat out;
 	if (dot_count > 0 && dot_count >= slash_count) {
-		return "%d.%m.%Y";
+		out.formats.push_back("%d.%m.%Y");
+	} else if (slash_count > 0) {
+		const string order = first_is_day && !second_is_day ? "%d/%m/" : "%m/%d/";
+		// %y first: it rejects a four-digit year, while %Y would read '24' as the year 24.
+		if (two_digit_year) {
+			out.formats.push_back(order + "%y");
+		}
+		if (four_digit_year) {
+			out.formats.push_back(order + "%Y");
+		}
+		out.ambiguous_day_month = first_is_day == second_is_day && parts_differ;
 	}
-	if (slash_count > 0) {
-		return "%m/%d/%Y";
-	}
-	return "";
+	return out;
+}
+
+bool HasAmbiguousDayMonth(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_col) {
+	return tgt_col.category == "temporal" && DetectNonIsoDateFormat(src_col).ambiguous_day_month;
 }
 
 string BuildCastExpr(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_col) {
@@ -270,10 +330,18 @@ string BuildCastExpr(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_
 	const string q_tgt = KeywordHelper::WriteQuoted(tgt_col.name, '"');
 	string cast_expr = "TRY_CAST(" + q_src + " AS " + tgt_col.type_name + ")";
 	if (tgt_col.category == "temporal") {
-		string fmt = DetectNonIsoDateFormat(src_col);
-		if (!fmt.empty()) {
-			cast_expr = "COALESCE(" + cast_expr + ", CAST(TRY_STRPTIME(CAST(" + q_src + " AS VARCHAR), '" + fmt +
-			            "') AS " + tgt_col.type_name + "))";
+		const auto detected = DetectNonIsoDateFormat(src_col);
+		auto parse_with = [&](const string &fmt) {
+			return "CAST(TRY_STRPTIME(CAST(" + q_src + " AS VARCHAR), '" + fmt + "') AS " + tgt_col.type_name + ")";
+		};
+		if (detected.formats.size() == 1 && StringUtil::EndsWith(detected.formats[0], "%Y")) {
+			cast_expr = "COALESCE(" + cast_expr + ", " + parse_with(detected.formats[0]) + ")";
+		} else if (!detected.formats.empty()) {
+			// Two-digit years: no plain cast, which reads '03/04/24' as the year 3.
+			cast_expr = parse_with(detected.formats[0]);
+			if (detected.formats.size() > 1) {
+				cast_expr = "COALESCE(" + cast_expr + ", " + parse_with(detected.formats[1]) + ")";
+			}
 		}
 	}
 	return cast_expr + " AS " + q_tgt;
@@ -450,7 +518,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		}
 		double p = prob_matrix[i][static_cast<size_t>(tgt_idx)];
 		src_conf[i] = p;
-		if (p >= bind.min_confidence) {
+		if (p >= bind.min_confidence && !HasAmbiguousDayMonth(src_cols[i], tgt_cols[static_cast<size_t>(tgt_idx)])) {
 			src_status[i] = "mapped";
 			target_to_src[static_cast<size_t>(tgt_idx)] = static_cast<int>(i);
 		} else if (p >= NEEDS_REVIEW_FLOOR) {
@@ -508,6 +576,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			row.target_col = tc.name;
 			row.target_type = tc.type_name;
 			row.cast_sql = BuildCastExpr(src_cols[i], tc);
+			row.ambiguous_day_month = HasAmbiguousDayMonth(src_cols[i], tc);
 		} else {
 			row.has_target = false;
 		}
@@ -690,6 +759,7 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 
 	vector<string> missing_required;
 	vector<string> needs_review;
+	bool ambiguous_dates = false;
 	idx_t mapped_count = 0;
 	string projected_sql;
 
@@ -701,7 +771,9 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 			missing_required.push_back(r.target_col);
 		} else if (r.status == "needs_review") {
 			needs_review.push_back(r.source_col + " -> " + r.target_col + " (" +
-			                       StringUtil::Format("%.2f", r.confidence) + ")");
+			                       StringUtil::Format("%.2f", r.confidence) +
+			                       (r.ambiguous_day_month ? ", day/month order is ambiguous" : "") + ")");
+			ambiguous_dates = ambiguous_dates || r.ambiguous_day_month;
 		} else if (r.status == "mapped") {
 			mapped_count++;
 		}
@@ -716,8 +788,11 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 	}
 	if (!data.allow_partial && !needs_review.empty()) {
 		throw InvalidInputException(DecideMsg(
-		    "decide_map", "column(s) need review below min_confidence: " + StringUtil::Join(needs_review, ", "),
-		    "inspect with decide_map_columns(...), lower min_confidence, or pass allow_partial := true"));
+		    "decide_map", "column(s) need review: " + StringUtil::Join(needs_review, ", "),
+		    ambiguous_dates
+		        ? "parse the date in the source, e.g. SELECT strptime(col, '%d/%m/%Y')::DATE AS col, or pass "
+		          "allow_partial := true to read it month-first"
+		        : "inspect with decide_map_columns(...), lower min_confidence, or pass allow_partial := true"));
 	}
 	if (mapped_count == 0) {
 		throw InvalidInputException(

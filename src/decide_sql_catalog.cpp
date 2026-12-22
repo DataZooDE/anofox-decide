@@ -613,14 +613,18 @@ void DescribeEntryColumns(ClientContext &context, CatalogEntry &entry, DecideSql
 				not_null_cols.push_back(::duckdb_compat::Str(table.GetColumn(nn.index).GetName()));
 			} else if (constraint->type == ConstraintType::UNIQUE) {
 				auto &unique = constraint->Cast<UniqueConstraint>();
-				vector<string> &target = unique.IsPrimaryKey() ? pk_cols : unique_cols;
+				vector<string> key_cols;
 				if (unique.HasIndex()) {
-					target.push_back(
-					    ::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
+					key_cols.push_back(::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
 				} else {
-					for (auto &c : ::duckdb_compat::Strs(unique.GetColumnNames())) {
-						target.push_back(c);
-					}
+					key_cols = ::duckdb_compat::Strs(unique.GetColumnNames());
+				}
+				// A member of a composite key is not unique on its own.
+				if (key_cols.size() == 1) {
+					unique_cols.push_back(key_cols[0]);
+				}
+				if (unique.IsPrimaryKey()) {
+					pk_cols = std::move(key_cols);
 				}
 			} else if (constraint->type == ConstraintType::CHECK) {
 				auto &chk = constraint->Cast<CheckConstraint>();
@@ -668,7 +672,7 @@ void DescribeEntryColumns(ClientContext &context, CatalogEntry &entry, DecideSql
 			}
 			col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
 			col.is_not_null = col.is_pk || ContainsCaseInsensitive(not_null_cols, col.name);
-			col.is_unique = col.is_pk || ContainsCaseInsensitive(unique_cols, col.name);
+			col.is_unique = ContainsCaseInsensitive(unique_cols, col.name);
 			col.has_default = col_def.HasDefaultValue();
 			if (col.has_default) {
 				col.default_sql = col_def.DefaultValue().ToString();

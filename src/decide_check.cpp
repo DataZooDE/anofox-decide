@@ -408,6 +408,16 @@ string ClassifyVerdict(double p, const DecideCheckRule &rule, double review_marg
 	return "fail";
 }
 
+//! The column that identifies a row on its own; empty for a composite key, whose members repeat.
+string SingleColumnPrimaryKey(const DecideSqlRelation &rel) {
+	for (const auto &col : rel.columns) {
+		if (col.is_pk && col.is_unique) {
+			return col.name;
+		}
+	}
+	return string();
+}
+
 unique_ptr<FunctionData> DecideCheckBindImpl(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, duckdb_compat::BindNames &names,
                                              bool is_summary) {
@@ -486,12 +496,7 @@ unique_ptr<FunctionData> DecideCheckBindImpl(ClientContext &context, TableFuncti
 	if (has_rel) {
 		data->catalog_context = BuildCatalogContext(matched_rel);
 		if (data->id_col.empty()) {
-			for (const auto &col : matched_rel.columns) {
-				if (col.is_pk) {
-					data->id_col = col.name;
-					break;
-				}
-			}
+			data->id_col = SingleColumnPrimaryKey(matched_rel);
 		}
 	}
 
@@ -971,13 +976,7 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			return true;
 		}
 
-		string id_col;
-		for (const auto &col : source.rel.columns) {
-			if (col.is_pk) {
-				id_col = col.name;
-				break;
-			}
-		}
+		const string id_col = SingleColumnPrimaryKey(source.rel);
 
 		string rules_list_sql = "[";
 		for (size_t i = 0; i < rules.size(); i++) {
@@ -1001,8 +1000,18 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			args_sql += ", id_col := '" + EscapeSqlLiteral(id_col) + "'";
 		}
 
-		resolved_sql_out = "SELECT * FROM " + string(is_summary ? "anofox_decide_check_summary" : "anofox_decide_check") +
-		                   "(" + args_sql + ")";
+		// Replace only the table function call: the outer SELECT list, WHERE, ORDER BY and LIMIT are the user's.
+		const string call_sql = "SELECT * FROM " +
+		                        string(is_summary ? "anofox_decide_check_summary" : "anofox_decide_check") + "(" +
+		                        args_sql + ")";
+		auto call_stmts = duckdb_compat::ParseStatements(context, call_sql);
+		auto &call_node = call_stmts.at(0)->Cast<SelectStatement>().node->Cast<SelectNode>();
+		if (GetTableAlias(tfr).empty()) {
+			// Columns may be qualified with the function name as it was written.
+			tfr.alias = duckdb_compat::IdentifierType(GetFnName(fn));
+		}
+		tfr.function = std::move(call_node.from_table->Cast<TableFunctionRef>().function);
+		resolved_sql_out = stmt.ToString();
 		return true;
 	} catch (const std::exception &ex) {
 		error_out = ex.what();
