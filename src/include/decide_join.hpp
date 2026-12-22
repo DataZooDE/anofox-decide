@@ -21,5 +21,19 @@ void RegisterDecideJoin(ExtensionLoader &loader);
 bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, string &resolved_sql_out,
                              vector<string> &tables_out, string &error_out);
 
+//! A left row and a right row that may be matched to each other. Weights are >= 0.
+struct DecideAssignmentEdge {
+	idx_t left;
+	idx_t right;
+	double weight;
+};
+
+//! Indices of the edges that form the 1:1 assignment with the largest total weight. A (left, right)
+//! pair may occur only once in `edges`. Every connected component is solved on its own; one with L
+//! left and R right rows takes L * (R + L) matrix cells, and more than `max_cells` of them throw
+//! InvalidInputException. With a `context`, an interrupt throws InterruptException.
+vector<idx_t> SolveDecideOneToOne(const vector<DecideAssignmentEdge> &edges, uint64_t max_cells,
+                                  ClientContext *context = nullptr);
+
 } // namespace anofox
 } // namespace duckdb

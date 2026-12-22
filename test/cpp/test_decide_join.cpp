@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "anofox_decide_extension.hpp"
+#include "decide_join.hpp"
 #include "decide_provider.hpp"
 #include "decide_stats.hpp"
 
@@ -10,8 +11,13 @@
 #include "httplib.hpp"
 #include "yyjson.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <functional>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -176,6 +182,25 @@ struct JoinTestDB {
 			FAIL("SQL failed: " + sql + "\nError: " + res->GetError());
 		}
 		return res;
+	}
+	void UseMock(const MockJoinServer &server) {
+		Query("SET anofox_decide_allow_remote = true;");
+		Query("CREATE SECRET mock_jk (TYPE anofox_decide, SERVICE 'openai', API_KEY 'k', SCOPE '127.0.0.1');");
+		Query("SELECT decide_register_model('mock', 'openai', MAP {'endpoint': 'http://127.0.0.1:" +
+		      std::to_string(server.Port()) + "'});");
+	}
+	//! The result as "a|b|c" lines, in order.
+	std::vector<std::string> Lines(const std::string &sql) {
+		auto res = Query(sql);
+		std::vector<std::string> out;
+		for (idx_t r = 0; r < res->RowCount(); r++) {
+			std::string line;
+			for (idx_t c = 0; c < res->ColumnCount(); c++) {
+				line += (c > 0 ? "|" : "") + duckdb_compat::ResultValue(*res, c, r).ToString();
+			}
+			out.push_back(line);
+		}
+		return out;
 	}
 	void ExpectError(const std::string &sql, const std::string &needle) {
 		auto res = con.Query(sql);
@@ -426,8 +451,9 @@ TEST_CASE("decide_join one_to_one with unbalanced no_match pairs does not drop t
 	CHECK(duckdb_compat::ResultValue(*res, 3, 0).GetValue<double>() == Approx(0.95));
 
 	CHECK(duckdb_compat::ResultValue(*res, 0, 1).ToString() == "L1");
+	CHECK(duckdb_compat::ResultValue(*res, 1, 1).IsNull());
 	CHECK(duckdb_compat::ResultValue(*res, 2, 1).ToString() == "no_match");
-	CHECK(duckdb_compat::ResultValue(*res, 3, 1).GetValue<double>() == Approx(0.05));
+	CHECK(duckdb_compat::ResultValue(*res, 3, 1).IsNull());
 }
 
 TEST_CASE("decide_join sends identical pairs once", "[anofox_decide][decide_join]") {
@@ -449,4 +475,243 @@ TEST_CASE("decide_join sends identical pairs once", "[anofox_decide][decide_join
 	CHECK(duckdb_compat::ResultValue(*stats, 0, 0).GetValue<int64_t>() == 1);
 	CHECK(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() == 19);
 	CHECK(server.Hits() == 1);
+}
+
+namespace {
+
+using Lines = std::vector<std::string>;
+
+//! Scores a pair 0.95 when `name` occurs on both sides, else 0.05.
+MockJoinServer::ScorerFn SameName(std::vector<std::string> names) {
+	return [names](const std::string &body, bool &) {
+		for (const auto &name : names) {
+			const auto first = body.find(name);
+			if (first != std::string::npos && body.find(name, first + 1) != std::string::npos) {
+				return 0.95;
+			}
+		}
+		return 0.05;
+	};
+}
+
+double TotalWeight(const vector<DecideAssignmentEdge> &edges, const vector<idx_t> &chosen) {
+	double total = 0;
+	std::set<idx_t> lefts;
+	std::set<idx_t> rights;
+	for (auto ei : chosen) {
+		total += edges[ei].weight;
+		CHECK(lefts.insert(edges[ei].left).second);
+		CHECK(rights.insert(edges[ei].right).second);
+	}
+	return total;
+}
+
+//! The best total weight, by trying every subset of edges.
+double BruteForce(const vector<DecideAssignmentEdge> &edges, idx_t from, std::set<idx_t> &lefts,
+                  std::set<idx_t> &rights) {
+	if (from == edges.size()) {
+		return 0;
+	}
+	double best = BruteForce(edges, from + 1, lefts, rights);
+	const auto &edge = edges[from];
+	if (!lefts.count(edge.left) && !rights.count(edge.right)) {
+		lefts.insert(edge.left);
+		rights.insert(edge.right);
+		best = std::max(best, edge.weight + BruteForce(edges, from + 1, lefts, rights));
+		lefts.erase(edge.left);
+		rights.erase(edge.right);
+	}
+	return best;
+}
+
+} // namespace
+
+TEST_CASE("decide_join shortlists exact matches in every script", "[anofox_decide][decide_join]") {
+	JoinTestDB tdb;
+	struct Case {
+		std::string left;
+		std::string decoy1;
+		std::string decoy2;
+		std::string right;
+	};
+	const std::vector<Case> cases = {
+	    {"Газпром", "Лукойл", "Роснефть", "Газпром"},
+	    {"ГАЗПРОМ", "Лукойл", "Роснефть", "газпром"},
+	    {"ΟΔΟΣ", "Αθήνα", "Πάτρα", "οδος"}, // the final sigma has its own lowercase form
+	    {"أرامكو", "سابك", "الراجحي", "أرامكو"},
+	    {"東京", "大阪", "名古屋", "東京"},
+	    {"株式会社東京電力", "大阪", "名古屋鉄道", "東京電力"}, // no spaces: only trigrams overlap
+	    {"北", "南", "西", "北"},
+	    {"दिल्ली", "मुंबई", "चेन्नई", "दिल्ली"},
+	    {"Łódź", "Kraków", "Gdynia", "Lodz"},
+	    {"Škoda", "Tatra", "Avia", "SKODA"},
+	    {"Müller", "Meyer", "Schmidt", "Mueller"},
+	    {"Straße", "Gasse", "Allee", "STRASSE"},
+	};
+	for (const auto &c : cases) {
+		INFO(c.left << " -> " << c.right);
+		// Top 1 with the exact match in the last place, so that a tie broken by position fails.
+		const auto sql = "SELECT right_id, lexical_score > 0 FROM decide_join('SELECT 1 AS id, ''" + c.left +
+		                 "'' AS name', 'SELECT * FROM (VALUES (1, ''" + c.decoy1 + "''), (2, ''" + c.decoy2 +
+		                 "''), (3, ''" + c.right +
+		                 "'')) t(id, name)', 'same', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], "
+		                 "right_cols := ['name'], top_k := 1, review_threshold := 0.45, model := 'stub')";
+		CHECK(tdb.Lines(sql) == Lines {"3|true"});
+	}
+	// Composed and decomposed accents are the same text.
+	CHECK(tdb.Lines("SELECT lexical_score = 1 FROM decide_join('SELECT ''Café'' AS name', "
+	                "'SELECT ''Cafe'' || chr(769) AS name', 'same', review_threshold := 0.45, model := 'stub')") ==
+	      Lines {"true"});
+}
+
+TEST_CASE("decide_join matches a Cyrillic name behind two decoys", "[anofox_decide][decide_join]") {
+	MockJoinServer server(SameName({"Газпром"}));
+	JoinTestDB tdb;
+	tdb.UseMock(server);
+	tdb.Query("CREATE TABLE l AS SELECT 'L1' AS id, 'Газпром' AS name");
+	tdb.Query("CREATE TABLE r AS SELECT * FROM (VALUES ('R1', 'Лукойл'), ('R2', 'Роснефть'), ('R3', 'Газпром')) t(id, name)");
+	CHECK(tdb.Lines("SELECT left_id, right_id, match_status, lexical_score, candidate_rank FROM decide_join('l', 'r', "
+	                "'Same company', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], "
+	                "right_cols := ['name'], top_k := 2, model := 'mock')") == Lines {"L1|R3|match|1.0|1"});
+	CHECK(server.Hits() == 2);
+}
+
+TEST_CASE("decide_join block_on keeps scripts apart and never matches NULL", "[anofox_decide][decide_join]") {
+	JoinTestDB tdb;
+	const std::string opts = ", 'same', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], "
+	                         "right_cols := ['name'], top_k := 50, review_threshold := 0.45, model := 'stub', ";
+	tdb.Query("CREATE TABLE l AS SELECT * FROM (VALUES (1, 'a', '東京', 'x'), (2, 'a', '大阪', 'x'), (3, 'a', NULL, 'x'), "
+	          "(4, 'a', ' МОСКВА ', 'x'), (5, 'a', '京都', NULL)) t(id, name, city, unit)");
+	tdb.Query("CREATE TABLE r AS SELECT * FROM (VALUES (10, 'a', '東京', 'x'), (20, 'a', '大阪', 'x'), (30, 'a', NULL, 'x'), "
+	          "(40, 'a', 'москва', 'x'), (50, 'a', '京都', NULL)) t(id, name, city, unit)");
+
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('l', 'r'" + opts + "block_on := ['city']) ORDER BY ALL") ==
+	      Lines {"1|10", "2|20", "4|40", "5|50"});
+	// One NULL among several key columns is enough.
+	CHECK(tdb.Lines("SELECT left_id, right_id, right_row, match_p, match_status, lexical_score, candidate_rank FROM "
+	                "decide_join('l', 'r'" +
+	                opts + "block_on := ['city', 'unit'], include_unmatched := true) WHERE right_id IS NULL ORDER BY ALL") ==
+	      Lines {"3|NULL|NULL|NULL|no_match|0.0|0", "5|NULL|NULL|NULL|no_match|0.0|0"});
+
+	// Punctuation is part of a key, and column boundaries count.
+	tdb.Query("CREATE TABLE p AS SELECT * FROM (VALUES (1, 'a', 'C++', 'ab', 'c'), (2, 'a', 'C#', 'a', 'bc')) "
+	          "t(id, name, lang, k1, k2)");
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('p', 'p'" + opts + "block_on := ['lang']) ORDER BY ALL") ==
+	      Lines {"1|1", "2|2"});
+	CHECK(tdb.Lines("SELECT left_id, right_id FROM decide_join('p', 'p'" + opts +
+	                "block_on := ['k1', 'k2']) ORDER BY ALL") == Lines {"1|1", "2|2"});
+}
+
+TEST_CASE("decide_join one_to_one with include_unmatched uses a right row once", "[anofox_decide][decide_join]") {
+	MockJoinServer server([](const std::string &body, bool &) { return body.find("Acme Corp") != std::string::npos ? 0.95 : 0.90; });
+	JoinTestDB tdb;
+	tdb.UseMock(server);
+	tdb.Query("CREATE TABLE l AS SELECT * FROM (VALUES (1, 'Acme Inc'), (2, 'Acme Corp')) t(id, name)");
+	tdb.Query("CREATE TABLE r AS SELECT 10 AS id, 'Acme' AS name");
+	const std::string sql = "SELECT left_id, right_id, right_row, match_p, match_status, candidate_rank, lexical_score > 0 "
+	                        "FROM decide_join('l', 'r', 'Same', left_id_col := 'id', right_id_col := 'id', "
+	                        "left_cols := ['name'], right_cols := ['name'], include_unmatched := true, model := 'mock', "
+	                        "one_to_one := ";
+	CHECK(tdb.Lines(sql + "true) ORDER BY left_id") ==
+	      Lines {"1|NULL|NULL|NULL|no_match|0|false", "2|10|{\"name\":\"Acme\"}|0.95|match|1|true"});
+	// Without one_to_one both rows keep their match.
+	CHECK(tdb.Lines(sql + "false) ORDER BY left_id") ==
+	      Lines {"1|10|{\"name\":\"Acme\"}|0.9|match|1|true", "2|10|{\"name\":\"Acme\"}|0.95|match|1|true"});
+}
+
+TEST_CASE("decide_join checks max_pairs and max_rows before any work", "[anofox_decide][decide_join]") {
+	MockJoinServer server([](const std::string &, bool &) { return 0.9; });
+	JoinTestDB tdb;
+	tdb.UseMock(server);
+	tdb.Query("CREATE TABLE small AS SELECT i AS id, 'name ' || i AS name, i % 2 AS grp FROM range(3) t(i)");
+	tdb.Query("CREATE TABLE big AS SELECT i AS id, 'name ' || i AS name, i % 2 AS grp FROM range(1000) t(i)");
+	auto join = [](const std::string &l, const std::string &r, const std::string &opts) {
+		return "SELECT * FROM decide_join('" + l + "', '" + r + "', 'Same', model := 'mock', " + opts + ")";
+	};
+
+	tdb.ExpectError(join("big", "big", "top_k := 10, max_pairs := 50"),
+	                "candidate pairs exceed max_pairs (50): 10000 pairs to score");
+	// 200,000 x 200,000 pairs take far longer to score than this test may run.
+	const auto start = std::chrono::steady_clock::now();
+	tdb.ExpectError(join("SELECT i AS id, ''n'' AS name FROM range(200000) t(i)",
+	                     "SELECT i AS id, ''n'' AS name FROM range(200000) t(i)", "max_rows := 200000"),
+	                "1000000 pairs to score");
+	CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+	// Blocks smaller than top_k count with their size: 3 left rows see 2, 1 and 2 right rows.
+	tdb.ExpectError(join("small", "small", "block_on := ['grp'], max_pairs := 4"), "5 pairs to score");
+
+	tdb.ExpectError(join("big", "small", "max_rows := 999"), "left_source exceeds max_rows (999)");
+	tdb.ExpectError(join("small", "big", "max_rows := 999"), "right_source exceeds max_rows (999)");
+	tdb.ExpectError(join("small", "small", "max_rows := 0"), "max_rows must be >= 1");
+	tdb.ExpectError(join("SELECT i AS id FROM range(100001) t(i)", "small", "top_k := 1"),
+	                "left_source exceeds max_rows (100000)");
+	CHECK(server.Hits() == 0);
+
+	// The limits themselves are allowed, and the largest one does not overflow.
+	CHECK(tdb.Query(join("small", "small", "block_on := ['grp'], max_pairs := 5, max_rows := 3"))->RowCount() == 5);
+	CHECK(tdb.Query(join("small", "small", "max_rows := 9223372036854775807"))->RowCount() == 9);
+}
+
+TEST_CASE("SolveDecideOneToOne finds the best assignment per component", "[anofox_decide][decide_join]") {
+	CHECK(SolveDecideOneToOne({}, 0).empty());
+
+	std::mt19937 rng(42);
+	std::uniform_real_distribution<double> weight(0.0, 1.0);
+	for (int round = 0; round < 200; round++) {
+		// Three components that share no row, with their edges interleaved
+		vector<DecideAssignmentEdge> edges;
+		for (idx_t l = 0; l < 9; l++) {
+			for (idx_t r = 0; r < 9; r++) {
+				if (l % 3 == r % 3 && weight(rng) < 0.6) {
+					edges.push_back({l * 100, r * 7, weight(rng)});
+				}
+			}
+		}
+		std::shuffle(edges.begin(), edges.end(), rng);
+		std::set<idx_t> lefts;
+		std::set<idx_t> rights;
+		INFO("round " << round);
+		// 3 x (3 + 3) cells per component; one matrix over all of them would need 162.
+		CHECK(TotalWeight(edges, SolveDecideOneToOne(edges, 18)) == Approx(BruteForce(edges, 0, lefts, rights)));
+	}
+
+	// A chain of 3 left and 2 right rows is one component of 3 x (2 + 3) cells.
+	const vector<DecideAssignmentEdge> chain = {{0, 0, 0.9}, {1, 0, 0.8}, {1, 1, 0.7}, {2, 1, 0.6}};
+	CHECK(TotalWeight(chain, SolveDecideOneToOne(chain, 15)) == Approx(1.6));
+	CHECK_THROWS_WITH(SolveDecideOneToOne(chain, 14), Contains("3 left and 2 right rows") && Contains("block_on"));
+}
+
+TEST_CASE("decide_join one_to_one limits the size of a component, not of the join", "[anofox_decide][decide_join]") {
+	JoinTestDB tdb;
+	// Every left row has the one right row of its group as its only candidate.
+	const std::string sql = "SELECT count(*), count(DISTINCT left_id), count(DISTINCT right_id) FROM decide_join("
+	                        "'SELECT i AS id, ''n'' AS name, i % 10 AS grp FROM range(2500) t(i)', "
+	                        "'SELECT i AS id, ''n'' AS name, i AS grp FROM range(10) t(i)', 'Same', left_id_col := 'id', "
+	                        "right_id_col := 'id', left_cols := ['name'], right_cols := ['name'], top_k := 1, "
+	                        "review_threshold := 0.45, model := 'stub', one_to_one := true";
+	CHECK(tdb.Lines(sql + ", block_on := ['grp'])") == Lines {"10|10|10"});
+	// Unblocked, all of them tie on the first right row: 2500 x 2501 cells.
+	tdb.ExpectError(sql + ")", "2500 left and 1 right rows are linked");
+	tdb.ExpectError(sql + ")", "one_to_one := false");
+}
+
+TEST_CASE("decide_join stops lexical scoring when interrupted", "[anofox_decide][decide_join][interrupt]") {
+	JoinTestDB tdb;
+	tdb.Query("CREATE TABLE big AS SELECT i AS id, 'company number ' || hash(i) AS name FROM range(30000) t(i)");
+	std::atomic<bool> done {false};
+	std::string error;
+	std::thread query([&]() {
+		auto res = tdb.con.Query("SELECT * FROM decide_join('big', 'big', 'Same', top_k := 1, max_pairs := 30000, "
+		                         "model := 'stub')");
+		error = res->HasError() ? res->GetError() : "query finished";
+		done = true;
+	});
+	std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+	CHECK_FALSE(done.load());
+	const auto start = std::chrono::steady_clock::now();
+	tdb.con.Interrupt();
+	query.join();
+	CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+	CHECK_THAT(error, Contains("Interrupted") || Contains("INTERRUPT"));
+	CHECK(tdb.Lines("SELECT 1") == Lines {"1"});
 }

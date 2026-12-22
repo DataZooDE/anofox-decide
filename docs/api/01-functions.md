@@ -329,7 +329,7 @@ SELECT * FROM decide_map('examples/data/vendor_export_de.csv', 'invoices', min_c
 
 ### Semantic Joins & Entity Resolution (`DECIDE JOIN`, `decide_join`)
 
-Join two tables, views, or read-only `SELECT` queries without a shared key using a fast blocking + ASCII-folded 3-gram/token shortlist followed by batched pairwise `DecideEvaluateBatch` reranking:
+Join two tables, views, or read-only `SELECT` queries without a shared key using a fast blocking + 3-gram/token shortlist (any script; case and Latin accents are ignored) followed by batched pairwise `DecideEvaluateBatch` reranking:
 
 ```sql
 SELECT left_id, right_id, match_p, match_status, lexical_score, candidate_rank
@@ -348,8 +348,11 @@ WHERE match_status IN ('match', 'review');
 ```
 
 - **Catalog auto-discovery**: omits `left_id_col` / `right_id_col` to auto-detect `PRIMARY KEY` constraints, and omits `left_cols` / `right_cols` to auto-select descriptive string/`ENUM`/commented columns (excluding surrogate numeric PKs).
-- **Guardrails & 1:1 matching**: `max_pairs` (default `5000`) fails fast before scoring if candidate pairs exceed the budget; `one_to_one := true` runs exact Kuhn-Munkres (Hungarian) maximum-weight bipartite assignment; `include_unmatched := true` preserves unmatched left rows (`match_status = 'no_match'`).
-- **PEG dialect (DuckDB 2.0+)**: `FROM a DECIDE JOIN b ON '<criterion>' [WITH (...)]` lowers to `anofox_decide_join(...)`, and `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves concrete IDs and columns with 0 model calls. `EXPLAIN` performs 0 model calls and reports `Model`, `Left`, `Right`, `Block On`, `Top K`, and `Max Pairs`.
+- **Blocking**: `block_on` compares keys trimmed and case-insensitively, but otherwise exactly: `'München'` and `'Muenchen'` are different blocks. A row with a NULL in any `block_on` column matches nothing.
+- **Guardrails**: `max_rows` (default `100000`) limits the rows of each side; `max_pairs` (default `5000`) limits the candidate pairs. Both are checked before any pair is scored.
+- **1:1 matching**: `one_to_one := true` runs exact Kuhn-Munkres (Hungarian) maximum-weight bipartite assignment for each group of rows linked by candidate pairs. A group of `L` left and `R` right rows with `L * (L + R)` above 4,000,000 (e.g. 2,000 left rows that all fit one right row) raises an error after its pairs were scored; use `block_on` or a lower `top_k`.
+- **Unmatched rows**: `include_unmatched := true` keeps unmatched left rows, showing their best candidate if they have one. With `one_to_one := true`, they come back as `no_match` with NULL right columns, because that candidate may belong to another left row.
+- **PEG dialect (DuckDB 2.0+)**: `FROM a DECIDE JOIN b ON '<criterion>' [WITH (...)]` lowers to `anofox_decide_join(...)`, and `DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...')` resolves concrete IDs and columns with 0 model calls. `EXPLAIN` performs 0 model calls and reports `Model`, `Left`, `Right`, `Block On`, `Top K`, `Max Pairs`, and `Max Rows`.
 
 ### Hierarchical Taxonomy Classification (`decide_classify_tree`)
 

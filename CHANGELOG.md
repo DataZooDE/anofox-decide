@@ -8,14 +8,19 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ### Added
 - `max_options` register option for remote models: the number of options the server takes in one choice question (2 to 255; default 255, `strands` 24).
+- `max_rows` (default 100000) in `decide_join`: the number of rows each side may have.
 - `sample_rows := 0` in `decide_map` / `decide_map_columns` / `DECIDE MAP`: maps on column names and types only and reads no source values.
 
 ### Changed
 - `decide_check`, `decide_join` and `decide_classify_tree` send identical rows, pairs and texts once per batch; `decide_classify_tree` scores 2048 rows per batch (was 64). `decide_check` and `decide_join` name the row in the error of a failing request.
 - `decide_table` scores a whole input chunk in one concurrent batch. A correlated `LATERAL` call still gets one row at a time from DuckDB; use `decide_answers` there.
+- `decide_join` compares `block_on` keys exactly, apart from case and surrounding spaces: `'München'` and `'Muenchen'` no longer share a block. Rows with a NULL key match nothing; they used to match each other.
+- `decide_join` with `one_to_one := true` and `include_unmatched := true` returns unmatched left rows as `no_match` with NULL right columns instead of their best candidate, which could belong to another left row.
+- `decide_join` checks `max_pairs` before it compares any text and can be interrupted at every stage. `one_to_one` solves each group of linked rows separately and rejects groups that need more than 4 million matrix cells.
 - `decide_sql` returns `needs_clarification` when the model refuses to pick a table; it used the first candidate before.
 
 ### Fixed
+- `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
 - Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
 - `decide_classify_tree` no longer adds the same child twice when a label is repeated under one parent.
 
