@@ -1,10 +1,12 @@
 #include "decide_inline_compile.hpp"
+#include "decide_ast_compat.hpp"
 #include "decide_check.hpp"
 #include "decide_join.hpp"
 
 #include "decide_peg_dialect.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_literals.hpp"
 #include "decide_stats.hpp"
@@ -52,203 +54,22 @@ constexpr const char *HOLE_PLACEHOLDER_PREFIX = "__anofox_inline_hole_";
 constexpr idx_t MAX_STRUCTURED_CANDIDATES_PER_HOLE = 24;
 constexpr idx_t MAX_COLUMN_CHOICES_PER_NODE = 32;
 
-// Shape-based SFINAE helpers for DuckDB 1.5.6 vs 2.0 AST compatibility.
-template <class ID>
-auto InlineIdToStrImpl(const ID &id, int) -> decltype(id.GetIdentifierName()) {
-	return id.GetIdentifierName();
-}
-inline const string &InlineIdToStrImpl(const string &id, long) {
-	return id;
-}
-template <class ID>
-string InlineIdToStr(const ID &id) {
-	return InlineIdToStrImpl(id, 0);
-}
-
-template <class P = ParserOptions>
-auto MakeBuiltinParserOptionsImpl(int) -> decltype(P::Builtin()) {
-	return P::Builtin();
-}
-template <class P = ParserOptions>
-P MakeBuiltinParserOptionsImpl(long) {
-	return P();
-}
-inline ParserOptions MakeBuiltinParserOptions() {
-	return MakeBuiltinParserOptionsImpl(0);
-}
-
-inline duckdb_compat::IdentifierType MakeCompatIdent(const string &s) {
-	return duckdb_compat::IdentifierType(s);
-}
-
 inline unique_ptr<ParsedExpression> MakeStringConstExpr(const string &s) {
 	return duckdb_compat::ParsedConstant(Value(s));
 }
 
-template <class FN>
-auto InlineGetFnNameImpl(const FN &fn, int) -> decltype(fn.FunctionName().GetIdentifierName()) {
-	return fn.FunctionName().GetIdentifierName();
-}
-template <class FN>
-auto InlineGetFnNameImpl(const FN &fn, long) -> decltype(fn.function_name) {
-	return fn.function_name;
-}
-string InlineGetFnName(const FunctionExpression &fn) {
-	return InlineGetFnNameImpl(fn, 0);
-}
-
-template <class FN>
-auto InlineGetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
-	return fn.Children();
-}
-template <class FN>
-auto InlineGetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto InlineGetFnChildren(const FunctionExpression &fn) -> decltype(InlineGetFnChildrenImpl(fn, 0)) {
-	return InlineGetFnChildrenImpl(fn, 0);
-}
-
-template <class FN>
-auto InlineGetFnChildrenMutImpl(FN &fn, int) -> decltype(fn.ChildrenMutable()) {
-	return fn.ChildrenMutable();
-}
-template <class FN>
-auto InlineGetFnChildrenMutImpl(FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto InlineGetFnChildrenMut(FunctionExpression &fn) -> decltype(InlineGetFnChildrenMutImpl(fn, 0)) {
-	return InlineGetFnChildrenMutImpl(fn, 0);
-}
-
-inline const ParsedExpression *InlineExprPtrOf(const ParsedExpression &e) {
-	return &e;
-}
-inline const ParsedExpression *InlineExprPtrOf(const unique_ptr<ParsedExpression> &e) {
-	return e.get();
-}
-
-template <class ARG>
-auto InlineTakeFnArgExprImpl(ARG &arg, int) -> decltype(std::move(arg.GetExpressionMutable())) {
-	return std::move(arg.GetExpressionMutable());
-}
-template <class ARG>
-auto InlineTakeFnArgExprImpl(ARG &arg, long) -> decltype(std::move(arg)) {
-	return std::move(arg);
-}
-template <class ARG>
-unique_ptr<ParsedExpression> InlineTakeFnArgExpr(ARG &arg) {
-	return InlineTakeFnArgExprImpl(arg, 0);
-}
-
-template <class E>
-auto InlineGetExprAliasImpl(const E &e, int) -> decltype((void)e.GetAlias().GetIdentifierName(), string()) {
-	return e.GetAlias().empty() ? string() : e.GetAlias().GetIdentifierName();
-}
-template <class E>
-auto InlineGetExprAliasImpl(const E &e, long) -> decltype((void)e.GetAlias(), string()) {
-	return e.GetAlias();
-}
-string InlineGetExprAlias(const ParsedExpression &e) {
-	return InlineGetExprAliasImpl(e, 0);
-}
-inline string InlineGetExprAlias(const unique_ptr<ParsedExpression> &e) {
-	return e ? InlineGetExprAlias(*e) : string();
-}
-
-template <class E>
-auto InlineSetExprAliasImpl(E &e, const string &a, int) -> decltype(e.SetAlias(MakeCompatIdent(a)), void()) {
-	if (!a.empty()) {
-		e.SetAlias(MakeCompatIdent(a));
+//! Keeps the alias the expression already has when there is none to carry over.
+void CarryExprAlias(ParsedExpression &e, const string &alias) {
+	if (!alias.empty()) {
+		SetExprAlias(e, alias);
 	}
-}
-template <class E>
-auto InlineSetExprAliasImpl(E &e, const string &a, long) -> decltype(e.alias = a, void()) {
-	if (!a.empty()) {
-		e.alias = a;
-	}
-}
-void InlineSetExprAlias(ParsedExpression &e, const string &a) {
-	InlineSetExprAliasImpl(e, a, 0);
-}
-
-template <class BT>
-auto InlineGetTableNameImpl(const BT &bt, int) -> decltype(bt.GetQualifiedName().Name().GetIdentifierName()) {
-	return bt.GetQualifiedName().Name().GetIdentifierName();
-}
-template <class BT>
-auto InlineGetTableNameImpl(const BT &bt, long) -> decltype(bt.table_name) {
-	return bt.table_name;
-}
-
-template <class BT>
-auto InlineGetSchemaNameImpl(const BT &bt, int) -> decltype((void)bt.GetQualifiedName().Schema(), string()) {
-	const auto &s = bt.GetQualifiedName().Schema();
-	return s.empty() ? string() : s.GetIdentifierName();
-}
-template <class BT>
-auto InlineGetSchemaNameImpl(const BT &bt, long) -> decltype(bt.schema_name) {
-	return bt.schema_name;
-}
-
-template <class BT>
-auto InlineGetCatalogNameImpl(const BT &bt, int) -> decltype((void)bt.GetQualifiedName().Catalog(), string()) {
-	const auto &c = bt.GetQualifiedName().Catalog();
-	return c.empty() ? string() : c.GetIdentifierName();
-}
-template <class BT>
-auto InlineGetCatalogNameImpl(const BT &bt, long) -> decltype(bt.catalog_name) {
-	return bt.catalog_name;
-}
-
-template <class TR>
-string InlineGetTableAlias(const TR &tr) {
-	return InlineIdToStr(tr.alias);
-}
-
-vector<unique_ptr<ParsedExpression>> InlineTakeFnChildExprs(FunctionExpression &fn) {
-	vector<unique_ptr<ParsedExpression>> out;
-	for (auto &c : InlineGetFnChildrenMut(fn)) {
-		out.push_back(InlineTakeFnArgExpr(c));
-	}
-	return out;
-}
-
-template <class C>
-auto InlineExtractConstValueImpl(const C &c, int) -> decltype(c.GetLiteral().ToValue()) {
-	return c.GetLiteral().ToValue();
-}
-template <class C>
-auto InlineExtractConstValueImpl(const C &c, long) -> decltype(c.value) {
-	return c.value;
-}
-Value InlineExtractConstValue(const ConstantExpression &c) {
-	return InlineExtractConstValueImpl(c, 0);
-}
-
-template <class SUBQ>
-auto InlineGetSubqueryStmtImpl(SUBQ &s, int) -> decltype(s.SubqueryMutable().get()) {
-	return s.SubqueryMutable().get();
-}
-template <class SUBQ>
-auto InlineGetSubqueryStmtImpl(SUBQ &s, long) -> decltype(s.subquery.get()) {
-	return s.subquery.get();
-}
-
-template <class CTE>
-auto InlineGetCteNodeImpl(CTE &cte, int) -> decltype(cte.query_node.get()) {
-	return cte.query_node.get();
-}
-template <class CTE>
-auto InlineGetCteNodeImpl(CTE &cte, long) -> decltype(cte.query ? cte.query->node.get() : nullptr) {
-	return cte.query ? cte.query->node.get() : nullptr;
 }
 
 string ExtractConstStringOrEmpty(const ParsedExpression *expr) {
 	if (!expr || expr->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 		return string();
 	}
-	auto v = InlineExtractConstValue(expr->Cast<ConstantExpression>());
+	auto v = GetConstValue(expr->Cast<ConstantExpression>());
 	return v.IsNull() ? string() : v.ToString();
 }
 
@@ -256,7 +77,7 @@ bool IsNullConstant(const ParsedExpression *expr) {
 	if (!expr || expr->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 		return false;
 	}
-	return InlineExtractConstValue(expr->Cast<ConstantExpression>()).IsNull();
+	return GetConstValue(expr->Cast<ConstantExpression>()).IsNull();
 }
 
 string EscapeSqlLiteral(const string &val) {
@@ -297,9 +118,10 @@ string QuoteIdentIfNeeded(const string &ident) {
 
 unique_ptr<ParsedExpression> MakeColumnRefExpr(const string &qualifier, const string &col_name) {
 	if (qualifier.empty()) {
-		return make_uniq<ColumnRefExpression>(MakeCompatIdent(col_name));
+		return make_uniq<ColumnRefExpression>(duckdb_compat::IdentifierType(col_name));
 	}
-	return make_uniq<ColumnRefExpression>(MakeCompatIdent(col_name), MakeCompatIdent(qualifier));
+	return make_uniq<ColumnRefExpression>(duckdb_compat::IdentifierType(col_name),
+	                                      duckdb_compat::IdentifierType(qualifier));
 }
 
 unique_ptr<ParsedExpression> ParseSingleExpressionSql(const string &expr_sql) {
@@ -361,29 +183,6 @@ struct SelectNodeContext {
 	vector<ColumnCandidate> columns;
 };
 
-template <class S, class Fn>
-auto ForEachSetOpChildImpl(const S &s, Fn &&fn, int) -> decltype((s.children), void()) {
-	for (const auto &ch : s.children) {
-		fn(ch.get());
-	}
-}
-template <class S, class Fn>
-auto ForEachSetOpChildImpl(const S &s, Fn &&fn, long) -> decltype((s.left), void()) {
-	fn(s.left.get());
-	fn(s.right.get());
-}
-template <class S, class Fn>
-auto ForEachSetOpChildMutImpl(S &s, Fn &&fn, int) -> decltype((s.children), void()) {
-	for (auto &ch : s.children) {
-		fn(ch.get());
-	}
-}
-template <class S, class Fn>
-auto ForEachSetOpChildMutImpl(S &s, Fn &&fn, long) -> decltype((s.left), void()) {
-	fn(s.left.get());
-	fn(s.right.get());
-}
-
 bool ContainsInlineSentinelInNode(const QueryNode *node);
 
 bool ContainsInlineSentinelInExpr(const ParsedExpression *expr) {
@@ -392,13 +191,13 @@ bool ContainsInlineSentinelInExpr(const ParsedExpression *expr) {
 	}
 	if (expr->GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr->Cast<FunctionExpression>();
-		if (StringUtil::CIEquals(InlineGetFnName(fn), SENTINEL_INLINE_DECIDE)) {
+		if (StringUtil::CIEquals(GetFnName(fn), SENTINEL_INLINE_DECIDE)) {
 			return true;
 		}
 	}
 	if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
 		auto &sub_expr = const_cast<SubqueryExpression &>(expr->Cast<SubqueryExpression>());
-		auto *sub_stmt = InlineGetSubqueryStmtImpl(sub_expr, 0);
+		auto *sub_stmt = GetSubqueryStmtMut(sub_expr);
 		if (sub_stmt && ContainsInlineSentinelInNode(sub_stmt->node.get())) {
 			return true;
 		}
@@ -460,11 +259,11 @@ bool ContainsInlineSentinelInNode(const QueryNode *node) {
 	} else if (node->type == QueryNodeType::SET_OPERATION_NODE) {
 		const auto &setop = node->Cast<SetOperationNode>();
 		bool found = false;
-		ForEachSetOpChildImpl(setop, [&](const QueryNode *ch) {
+		ForEachSetOpChild(setop, [&](const QueryNode *ch) {
 			if (!found && ContainsInlineSentinelInNode(ch)) {
 				found = true;
 			}
-		}, 0);
+		});
 		return found;
 	}
 	return false;
@@ -477,10 +276,10 @@ void ExtractInlineHoleFromFunction(FunctionExpression &fn, idx_t hole_id, idx_t 
 	out.position = pos;
 
 	vector<string> arg_aliases;
-	for (const auto &c : InlineGetFnChildren(fn)) {
-		arg_aliases.push_back(InlineGetExprAlias(c));
+	for (const auto &c : GetFnChildren(fn)) {
+		arg_aliases.push_back(GetExprAlias(c));
 	}
-	auto children = InlineTakeFnChildExprs(fn);
+	auto children = TakeFnChildExprs(fn);
 	if (children.size() < 2) {
 		throw InvalidInputException("decide_compile_sql: malformed inline DECIDE sentinel");
 	}
@@ -503,7 +302,7 @@ void ExtractInlineHoleFromFunction(FunctionExpression &fn, idx_t hole_id, idx_t 
 		if (children[3] && !IsNullConstant(children[3].get())) {
 			if (children[3]->GetExpressionType() == ExpressionType::FUNCTION) {
 				auto &list_fn = children[3]->Cast<FunctionExpression>();
-				auto list_children = InlineTakeFnChildExprs(list_fn);
+				auto list_children = TakeFnChildExprs(list_fn);
 				for (auto &opt_expr : list_children) {
 					if (opt_expr) {
 						string opt_str = opt_expr->GetExpressionType() == ExpressionType::VALUE_CONSTANT
@@ -522,13 +321,13 @@ void ExtractInlineHoleFromFunction(FunctionExpression &fn, idx_t hole_id, idx_t 
 		string alias = i < arg_aliases.size() ? arg_aliases[i] : string();
 		auto &val_expr = children[i];
 		if (alias.empty() && val_expr) {
-			alias = InlineGetExprAlias(*val_expr);
+			alias = GetExprAlias(*val_expr);
 		}
 		const auto key = StringUtil::Lower(alias);
 		if (key == "model" && val_expr) {
 			out.model_override = ExtractConstStringOrEmpty(val_expr.get());
 		} else if (key == "local_only" && val_expr && val_expr->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-			auto v = InlineExtractConstValue(val_expr->Cast<ConstantExpression>());
+			auto v = GetConstValue(val_expr->Cast<ConstantExpression>());
 			if (!v.IsNull()) {
 				out.local_only_override = BooleanValue::Get(v.DefaultCastAs(LogicalType::BOOLEAN));
 				out.has_local_only_override = true;
@@ -558,7 +357,7 @@ void CollectAndReplaceHolesInExpr(unique_ptr<ParsedExpression> &expr, idx_t node
 	}
 	if (expr->GetExpressionType() == ExpressionType::FUNCTION) {
 		auto &fn = expr->Cast<FunctionExpression>();
-		if (StringUtil::CIEquals(InlineGetFnName(fn), SENTINEL_INLINE_DECIDE)) {
+		if (StringUtil::CIEquals(GetFnName(fn), SENTINEL_INLINE_DECIDE)) {
 			HolePosition pos = HolePosition::SCORING_EXPR;
 			if (in_predicate_root && !in_comparison_or_func) {
 				pos = HolePosition::STANDALONE_PREDICATE;
@@ -568,12 +367,12 @@ void CollectAndReplaceHolesInExpr(unique_ptr<ParsedExpression> &expr, idx_t node
 			InlineDecideHole hole;
 			idx_t hid = holes.size();
 			ExtractInlineHoleFromFunction(fn, hid, node_id, pos, hole);
-			const string alias = InlineGetExprAlias(*expr);
+			const string alias = GetExprAlias(*expr);
 			holes.push_back(std::move(hole));
 			auto placeholder = make_uniq<FunctionExpression>(
-			    MakeCompatIdent(HOLE_PLACEHOLDER_PREFIX + std::to_string(hid)),
+			    duckdb_compat::IdentifierType(HOLE_PLACEHOLDER_PREFIX + std::to_string(hid)),
 			    vector<unique_ptr<ParsedExpression>> {});
-			InlineSetExprAlias(*placeholder, alias);
+			CarryExprAlias(*placeholder, alias);
 			expr = std::move(placeholder);
 			return;
 		}
@@ -605,21 +404,12 @@ void CollectFromBindings(ClientContext &context, const TableRef *ref, const Deci
 	}
 	if (ref->type == TableReferenceType::BASE_TABLE) {
 		const auto &bt = ref->Cast<BaseTableRef>();
-		DecideSqlScope s = options.scope;
-		s.tables.clear();
-		const string tbl_name = InlineGetTableNameImpl(bt, 0);
-		const string sch_name = InlineGetSchemaNameImpl(bt, 0);
-		const string cat_name = InlineGetCatalogNameImpl(bt, 0);
-		const string tbl_alias = InlineGetTableAlias(bt);
-		if (!sch_name.empty()) {
-			s.schema = sch_name;
-		}
-		if (!cat_name.empty()) {
-			s.catalog = cat_name;
-		}
+		const auto written = GetBaseTableParts(bt);
+		const string &tbl_name = written.name;
+		const string tbl_alias = GetTableAlias(bt);
 		// Check CTEs first
 		auto cte_it = cte_rels.find(StringUtil::Lower(tbl_name));
-		if (cte_it != cte_rels.end() && sch_name.empty() && cat_name.empty()) {
+		if (cte_it != cte_rels.end() && written.schema.empty() && written.catalog.empty()) {
 			FromRelationBinding b;
 			b.qualifier = tbl_alias.empty() ? tbl_name : tbl_alias;
 			b.relation = cte_it->second;
@@ -630,13 +420,12 @@ void CollectFromBindings(ClientContext &context, const TableRef *ref, const Deci
 			return;
 		}
 
-		s.tables.push_back(tbl_name);
-		auto rels = DecideIntrospectCatalog(context, s);
-		if (rels.empty()) {
+		// The relation the compiled SQL is going to read, resolved the way the binder does it.
+		DecideSqlRelation rel;
+		if (!LookupDecideCatalogRelation(context, written.catalog, written.schema, written.name, rel)) {
 			throw InvalidInputException("decide_compile_sql: table or view '%s' not found in catalog",
 			                            bt.ToString());
 		}
-		auto rel = rels[0];
 		if (!(options.sample_values_explicit && !options.scope.sample_values)) {
 			DecidePopulateSampleValues(context, rel, options.scope.sample_limit > 0 ? options.scope.sample_limit : 25);
 		}
@@ -658,7 +447,7 @@ void CollectFromBindings(ClientContext &context, const TableRef *ref, const Deci
 		CollectFromBindings(context, jr.right.get(), options, cte_rels, bindings, referenced_tables, seen_tables);
 	} else if (ref->type == TableReferenceType::SUBQUERY) {
 		const auto &sr = ref->Cast<SubqueryRef>();
-		const string sub_alias = InlineGetTableAlias(sr);
+		const string sub_alias = GetTableAlias(sr);
 		DecideSqlRelation sub_rel;
 		sub_rel.name = sub_alias.empty() ? "subquery" : sub_alias;
 		sub_rel.display_name = sub_rel.name;
@@ -668,8 +457,8 @@ void CollectFromBindings(ClientContext &context, const TableRef *ref, const Deci
 			const auto &sub_sn = sr.subquery->node->Cast<SelectNode>();
 			for (const auto &expr : sub_sn.select_list) {
 				DecideSqlColumn col;
-				const string ealias = InlineGetExprAlias(*expr);
-				col.name = ealias.empty() ? InlineIdToStr(expr->GetName()) : ealias;
+				const string ealias = GetExprAlias(*expr);
+				col.name = ealias.empty() ? IdToStr(expr->GetName()) : ealias;
 				col.type_name = "ANY";
 				col.category = "string";
 				if (!col.name.empty()) {
@@ -892,7 +681,7 @@ unique_ptr<ParsedExpression> BuildRowStateExpression(const SelectNodeContext &nc
 	if (args.empty()) {
 		throw InvalidInputException("decide_compile_sql: no columns available for anofox_decide_row_state");
 	}
-	return make_uniq<FunctionExpression>(MakeCompatIdent("anofox_decide_row_state"), std::move(args));
+	return make_uniq<FunctionExpression>(duckdb_compat::IdentifierType("anofox_decide_row_state"), std::move(args));
 }
 
 unique_ptr<ParsedExpression> BuildCompiledScoringExpr(const InlineDecideHole &hole,
@@ -906,21 +695,22 @@ unique_ptr<ParsedExpression> BuildCompiledScoringExpr(const InlineDecideHole &ho
 		for (const auto &oe : hole.option_exprs) {
 			list_elems.push_back(oe->Copy());
 		}
-		args.push_back(make_uniq<FunctionExpression>(MakeCompatIdent("list_value"), std::move(list_elems)));
+		args.push_back(
+		    make_uniq<FunctionExpression>(duckdb_compat::IdentifierType("list_value"), std::move(list_elems)));
 	}
 	if (!explicit_model.empty()) {
 		auto m_arg = MakeStringConstExpr(explicit_model);
-		InlineSetExprAlias(*m_arg, "model");
+		CarryExprAlias(*m_arg, "model");
 		args.push_back(std::move(m_arg));
 	}
 	if (local_only) {
 		auto lo_arg = duckdb_compat::ParsedConstant(Value::BOOLEAN(true));
-		InlineSetExprAlias(*lo_arg, "local_only");
+		CarryExprAlias(*lo_arg, "local_only");
 		args.push_back(std::move(lo_arg));
 	}
 	const char *fn_name = hole.kind == "binary" ? "anofox_decide_probability"
 	                                            : (hole.kind == "choice" ? "anofox_decide_choice" : "anofox_decide_score");
-	return make_uniq<FunctionExpression>(MakeCompatIdent(fn_name), std::move(args));
+	return make_uniq<FunctionExpression>(duckdb_compat::IdentifierType(fn_name), std::move(args));
 }
 
 void ReplaceHolePlaceholdersInNode(QueryNode *node,
@@ -933,18 +723,18 @@ void ReplaceHolePlaceholdersInExpr(unique_ptr<ParsedExpression> &expr,
 	}
 	if (expr->GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr->Cast<FunctionExpression>();
-		const auto fname = InlineGetFnName(fn);
+		const auto fname = GetFnName(fn);
 		auto it = replacements.find(fname);
 		if (it != replacements.end()) {
-			const string alias = InlineGetExprAlias(*expr);
+			const string alias = GetExprAlias(*expr);
 			expr = it->second->Copy();
-			InlineSetExprAlias(*expr, alias);
+			CarryExprAlias(*expr, alias);
 			return;
 		}
 	}
 	if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
 		auto &sub_expr = expr->Cast<SubqueryExpression>();
-		auto *sub_stmt = InlineGetSubqueryStmtImpl(sub_expr, 0);
+		auto *sub_stmt = GetSubqueryStmtMut(sub_expr);
 		if (sub_stmt) {
 			ReplaceHolePlaceholdersInNode(sub_stmt->node.get(), replacements);
 		}
@@ -961,7 +751,7 @@ void ReplaceHolePlaceholdersInNode(QueryNode *node,
 	}
 	for (auto &cte_entry : node->cte_map.map) {
 		if (cte_entry.second) {
-			auto *cte_qnode = InlineGetCteNodeImpl(*cte_entry.second, 0);
+			auto *cte_qnode = GetCteNodeMut(*cte_entry.second);
 			ReplaceHolePlaceholdersInNode(cte_qnode, replacements);
 		}
 	}
@@ -1002,7 +792,7 @@ void ReplaceHolePlaceholdersInNode(QueryNode *node,
 		}
 	} else if (node->type == QueryNodeType::SET_OPERATION_NODE) {
 		auto &setop = node->Cast<SetOperationNode>();
-		ForEachSetOpChildMutImpl(setop, [&](QueryNode *ch) { ReplaceHolePlaceholdersInNode(ch, replacements); }, 0);
+		ForEachSetOpChildMut(setop, [&](QueryNode *ch) { ReplaceHolePlaceholdersInNode(ch, replacements); });
 	}
 }
 
@@ -1016,12 +806,12 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 	// Collect CTEs defined on this QueryNode
 	for (auto &cte_entry : node->cte_map.map) {
 		if (cte_entry.second) {
-			auto *cte_qnode = InlineGetCteNodeImpl(*cte_entry.second, 0);
+			auto *cte_qnode = GetCteNodeMut(*cte_entry.second);
 			if (cte_qnode) {
 				WalkAndCollectSelectNodes(context, cte_qnode, options, cte_rels, node_contexts, holes,
 				                          referenced_tables, seen_tables);
 				// Build lightweight CTE relation metadata for column resolution
-				const string cte_name = InlineIdToStr(cte_entry.first);
+				const string cte_name = IdToStr(cte_entry.first);
 				DecideSqlRelation cte_rel;
 				cte_rel.name = cte_name;
 				cte_rel.display_name = cte_name;
@@ -1031,8 +821,8 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 					const auto &sn = cte_qnode->Cast<SelectNode>();
 					for (const auto &expr : sn.select_list) {
 						DecideSqlColumn col;
-						const string ealias = InlineGetExprAlias(*expr);
-						col.name = ealias.empty() ? InlineIdToStr(expr->GetName()) : ealias;
+						const string ealias = GetExprAlias(*expr);
+						col.name = ealias.empty() ? IdToStr(expr->GetName()) : ealias;
 						col.type_name = "ANY";
 						col.category = "string";
 						if (!col.name.empty()) {
@@ -1047,10 +837,10 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 
 	if (node->type == QueryNodeType::SET_OPERATION_NODE) {
 		auto &setop = node->Cast<SetOperationNode>();
-		ForEachSetOpChildMutImpl(setop, [&](QueryNode *ch) {
+		ForEachSetOpChildMut(setop, [&](QueryNode *ch) {
 			WalkAndCollectSelectNodes(context, ch, options, cte_rels, node_contexts, holes, referenced_tables,
 			                          seen_tables);
-		}, 0);
+		});
 		return;
 	}
 
@@ -1065,7 +855,7 @@ void WalkAndCollectSelectNodes(ClientContext &context, QueryNode *node, const De
 		}
 		if (expr->GetExpressionType() == ExpressionType::SUBQUERY) {
 			auto &sub_expr = expr->Cast<SubqueryExpression>();
-			auto *sub_stmt = InlineGetSubqueryStmtImpl(sub_expr, 0);
+			auto *sub_stmt = GetSubqueryStmtMut(sub_expr);
 			if (sub_stmt) {
 				WalkAndCollectSelectNodes(context, sub_stmt->node.get(), options, cte_rels, node_contexts, holes,
 				                          referenced_tables, seen_tables);
@@ -1215,8 +1005,8 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 					auto &tfr = sn.from_table->Cast<TableFunctionRef>();
 					if (tfr.function && tfr.function->GetExpressionType() == ExpressionType::FUNCTION) {
 						auto &tfn = tfr.function->Cast<FunctionExpression>();
-						if (StringUtil::CIEquals(InlineGetFnName(tfn), "anofox_decide_compile_query")) {
-							auto targs = InlineTakeFnChildExprs(tfn);
+						if (StringUtil::CIEquals(GetFnName(tfn), "anofox_decide_compile_query")) {
+							auto targs = TakeFnChildExprs(tfn);
 							if (!targs.empty()) {
 								string inner_sql = ExtractConstStringOrEmpty(targs[0].get());
 								if (!inner_sql.empty()) {

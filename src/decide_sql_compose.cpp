@@ -372,6 +372,9 @@ bool IsProseStringCol(const DecideSqlColumn &col) {
 			return true;
 		}
 	}
+	if (col.has_long_values) {
+		return true;
+	}
 	if (!col.sample_values.empty()) {
 		size_t total_len = 0;
 		for (const auto &sv : col.sample_values) {
@@ -1324,6 +1327,7 @@ DecideSqlPartMeta AnalyzeTemplatePart(ClientContext &context, const DecideSqlTem
 				col.comment = cat_col->comment;
 				col.is_pk = cat_col->is_pk;
 				col.sample_values = cat_col->sample_values;
+				col.has_long_values = cat_col->has_long_values;
 			} else {
 				col.category = "other";
 			}

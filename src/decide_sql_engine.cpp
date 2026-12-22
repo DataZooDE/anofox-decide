@@ -1,14 +1,15 @@
 #include "decide_sql_engine.hpp"
 
+#include "decide_ast_compat.hpp"
 #include "decide_peg_dialect.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_literals.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -63,219 +64,9 @@ constexpr const char *SENTINEL_OPT_LIMIT = "__anofox_opt_limit";
 constexpr idx_t STAGE1_CHUNK_SIZE = 24;
 constexpr idx_t SUBQUERY_OPTIONS_LIMIT = 100;
 
-// --- Shape-based SFINAE helpers for DuckDB 1.5.6 vs 2.0 AST compatibility ---
-
-template <class ID>
-auto IdToStrImpl(const ID &id, int) -> decltype(id.GetIdentifierName()) {
-	return id.GetIdentifierName();
-}
-inline const string &IdToStrImpl(const string &id, long) {
-	return id;
-}
-template <class ID>
-string IdToStr(const ID &id) {
-	return IdToStrImpl(id, 0);
-}
-
-template <class FN>
-auto GetFnNameImpl(const FN &fn, int) -> decltype(fn.FunctionName().GetIdentifierName()) {
-	return fn.FunctionName().GetIdentifierName();
-}
-template <class FN>
-auto GetFnNameImpl(const FN &fn, long) -> decltype(fn.function_name) {
-	return fn.function_name;
-}
-string GetFnName(const FunctionExpression &fn) {
-	return GetFnNameImpl(fn, 0);
-}
-
-template <class FN>
-auto GetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
-	return fn.Children();
-}
-template <class FN>
-auto GetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto GetFnChildren(const FunctionExpression &fn) -> decltype(GetFnChildrenImpl(fn, 0)) {
-	return GetFnChildrenImpl(fn, 0);
-}
-
-template <class FN>
-auto GetFnChildrenMutImpl(FN &fn, int) -> decltype(fn.ChildrenMutable()) {
-	return fn.ChildrenMutable();
-}
-template <class FN>
-auto GetFnChildrenMutImpl(FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto GetFnChildrenMut(FunctionExpression &fn) -> decltype(GetFnChildrenMutImpl(fn, 0)) {
-	return GetFnChildrenMutImpl(fn, 0);
-}
-
-inline const ParsedExpression *ExprPtrOf(const ParsedExpression &e) {
-	return &e;
-}
-inline const ParsedExpression *ExprPtrOf(const unique_ptr<ParsedExpression> &e) {
-	return e.get();
-}
-
-vector<const ParsedExpression *> GetFnChildPtrs(const FunctionExpression &fn) {
-	vector<const ParsedExpression *> out;
-	for (const auto &c : GetFnChildren(fn)) {
-		out.push_back(ExprPtrOf(c));
-	}
-	return out;
-}
-
-template <class ARG>
-auto TakeFnArgExprImpl(ARG &arg, int) -> decltype(std::move(arg.GetExpressionMutable())) {
-	return std::move(arg.GetExpressionMutable());
-}
-template <class ARG>
-auto TakeFnArgExprImpl(ARG &arg, long) -> decltype(std::move(arg)) {
-	return std::move(arg);
-}
-template <class ARG>
-unique_ptr<ParsedExpression> TakeFnArgExpr(ARG &arg) {
-	return TakeFnArgExprImpl(arg, 0);
-}
-
-vector<unique_ptr<ParsedExpression>> TakeFnChildExprs(FunctionExpression &fn) {
-	vector<unique_ptr<ParsedExpression>> out;
-	for (auto &c : GetFnChildrenMut(fn)) {
-		out.push_back(TakeFnArgExpr(c));
-	}
-	return out;
-}
-
-template <class FN>
-auto IsFnDistinctImpl(const FN &fn, int) -> decltype(fn.Distinct()) {
-	return fn.Distinct();
-}
-template <class FN>
-auto IsFnDistinctImpl(const FN &fn, long) -> decltype(fn.distinct) {
-	return fn.distinct;
-}
-bool IsFnDistinct(const FunctionExpression &fn) {
-	return IsFnDistinctImpl(fn, 0);
-}
-
-template <class EXPR>
-auto GetExprAliasImpl(const EXPR &e, int) -> decltype(IdToStr(e.GetAlias())) {
-	return IdToStr(e.GetAlias());
-}
-template <class EXPR>
-auto GetExprAliasImpl(const EXPR &e, long) -> decltype(string(e.alias)) {
-	return e.alias;
-}
-string GetExprAlias(const ParsedExpression &e) {
-	return GetExprAliasImpl(e, 0);
-}
-
-template <class EXPR>
-auto SetExprAliasImpl(EXPR &e, const string &alias, int) -> decltype(e.SetAlias(Identifier(alias)), void()) {
-	e.SetAlias(Identifier(alias));
-}
-template <class EXPR>
-auto SetExprAliasImpl(EXPR &e, const string &alias, long) -> decltype(e.alias = alias, void()) {
-	e.alias = alias;
-}
-void SetExprAlias(ParsedExpression &e, const string &alias) {
-	SetExprAliasImpl(e, alias, 0);
-}
-
-template <class CE>
-auto ExtractConstStrImpl(const CE &ce, int) -> decltype(ce.GetLiteral().IsNull(), string()) {
-	const auto &lit = ce.GetLiteral();
-	return lit.IsNull() ? string() : lit.ToValue().ToString();
-}
-template <class CE>
-auto ExtractConstStrImpl(const CE &ce, long) -> decltype(ce.value.IsNull(), string()) {
-	return ce.value.IsNull() ? string() : ce.value.ToString();
-}
-
-template <class CR>
-auto GetColumnNamesImpl(const CR &cr, int) -> decltype(cr.ColumnNames()) {
-	return cr.ColumnNames();
-}
-template <class CR>
-auto GetColumnNamesImpl(const CR &cr, long) -> decltype((cr.column_names)) {
-	return cr.column_names;
-}
-vector<string> GetColumnNameStrings(const ColumnRefExpression &cr) {
-	vector<string> out;
-	for (const auto &c : GetColumnNamesImpl(cr, 0)) {
-		out.push_back(IdToStr(c));
-	}
-	return out;
-}
-
-template <class BT>
-auto GetBaseTableNameImpl(const BT &bt, int) -> decltype(bt.Table().GetIdentifierName()) {
-	return bt.Table().GetIdentifierName();
-}
-template <class BT>
-auto GetBaseTableNameImpl(const BT &bt, long) -> decltype(bt.table_name) {
-	return bt.table_name;
-}
-string GetBaseTableName(const BaseTableRef &bt) {
-	return GetBaseTableNameImpl(bt, 0);
-}
-
-template <class BT>
-auto GetBaseTableFullImpl(const BT &bt, int) -> decltype(bt.GetQualifiedName().Name(), string()) {
-	const auto &qn = bt.GetQualifiedName();
-	string full;
-	if (!qn.Catalog().empty()) {
-		full += qn.Catalog().GetIdentifierName() + ".";
-	}
-	if (!qn.Schema().empty()) {
-		full += qn.Schema().GetIdentifierName() + ".";
-	}
-	full += qn.Name().GetIdentifierName();
-	return full;
-}
-template <class BT>
-auto GetBaseTableFullImpl(const BT &bt, long) -> decltype(bt.table_name) {
-	string full;
-	if (!bt.catalog_name.empty()) {
-		full += bt.catalog_name + ".";
-	}
-	if (!bt.schema_name.empty()) {
-		full += bt.schema_name + ".";
-	}
-	full += bt.table_name;
-	return full;
-}
-string GetBaseTableFull(const BaseTableRef &bt) {
-	return GetBaseTableFullImpl(bt, 0);
-}
-
-template <class BT>
-auto SetBaseTableNameImpl(BT &bt, const string &name, int) -> decltype(bt.SetTable(Identifier(name)), void()) {
-	bt.SetTable(Identifier(name));
-}
-template <class BT>
-auto SetBaseTableNameImpl(BT &bt, const string &name, long) -> decltype(bt.table_name = name, void()) {
-	bt.table_name = name;
-}
-void SetBaseTableName(BaseTableRef &bt, const string &name) {
-	SetBaseTableNameImpl(bt, name, 0);
-}
-
-template <class CONJ>
-auto GetConjChildrenMutImpl(CONJ &c, int) -> decltype(c.ChildrenMutable()) {
-	return c.ChildrenMutable();
-}
-template <class CONJ>
-auto GetConjChildrenMutImpl(CONJ &c, long) -> decltype((c.children)) {
-	return c.children;
-}
-
 string ExtractStringArg(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-		return ExtractConstStrImpl(expr.Cast<ConstantExpression>(), 0);
+		return GetConstString(expr.Cast<ConstantExpression>());
 	}
 	return expr.ToString();
 }
@@ -299,15 +90,6 @@ vector<string> SplitCommaOptions(const string &csv) {
 		out.push_back(cur);
 	}
 	return out;
-}
-
-template <class CTE>
-auto GetCteNodeMutImpl(CTE &cte, int) -> decltype(cte.query_node.get()) {
-	return cte.query_node.get();
-}
-template <class CTE>
-auto GetCteNodeMutImpl(CTE &cte, long) -> decltype(cte.query->node.get()) {
-	return cte.query ? cte.query->node.get() : nullptr;
 }
 
 unique_ptr<ParsedExpression> ParseSingleExpression(ClientContext &context, const string &expr_sql) {
@@ -411,22 +193,20 @@ vector<string> ExecuteSubqueryOptions(ClientContext &context, const string &subq
 	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("decide_sql: SUBQUERY_OPTIONS must be a single SELECT statement: %s", subquery_sql);
 	}
-	Connection conn(*context.db);
 	const string bounded_sql =
 	    "SELECT DISTINCT * FROM (" + stmts[0]->ToString() + ") __anofox_opts LIMIT " +
 	    std::to_string(SUBQUERY_OPTIONS_LIMIT);
-	auto res = conn.Query(bounded_sql);
+	auto res = DecideReadSession(context).Query(bounded_sql);
 	if (res->HasError()) {
 		return {};
 	}
 	vector<string> options;
 	unordered_set<string> seen;
-	for (idx_t r = 0; r < res->RowCount() && options.size() < SUBQUERY_OPTIONS_LIMIT; r++) {
-		auto val = duckdb_compat::ResultValue(*res, 0, r);
-		if (val.IsNull()) {
+	for (const auto &row : duckdb_compat::FetchRows(*res)) {
+		if (row[0].IsNull()) {
 			continue;
 		}
-		auto s = val.ToString();
+		auto s = row[0].ToString();
 		if (!s.empty() && seen.insert(s).second) {
 			options.push_back(std::move(s));
 		}
@@ -537,7 +317,7 @@ void ComputeParentOptionalsQueryNode(const QueryNode &node, unordered_map<string
                                       idx_t &walk_idx) {
 	for (const auto &cte : node.cte_map.map) {
 		if (cte.second) {
-			if (auto *cte_node = GetCteNodeMutImpl(const_cast<CommonTableExpressionInfo &>(*cte.second), 0)) {
+			if (auto *cte_node = GetCteNodeMut(const_cast<CommonTableExpressionInfo &>(*cte.second))) {
 				ComputeParentOptionalsQueryNode(*cte_node, child_to_opt, walk_idx);
 			}
 		}
@@ -775,7 +555,7 @@ unique_ptr<ParsedExpression> SpecializeExpr(unique_ptr<ParsedExpression> expr, S
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		auto &conj = expr->Cast<ConjunctionExpression>();
 		vector<unique_ptr<ParsedExpression>> kept;
-		for (auto &child : GetConjChildrenMutImpl(conj, 0)) {
+		for (auto &child : GetConjChildrenMut(conj)) {
 			auto spec = SpecializeExpr(std::move(child), st);
 			if (spec && !ReferencesAnyAlias(*spec, st.pruned_aliases)) {
 				kept.push_back(std::move(spec));
@@ -926,7 +706,7 @@ unique_ptr<TableRef> SpecializeTableRef(unique_ptr<TableRef> ref, SpecializerSta
 void SpecializeQueryNode(QueryNode &qnode, SpecializerState &st) {
 	for (auto &cte : qnode.cte_map.map) {
 		if (cte.second) {
-			if (auto *cte_node = GetCteNodeMutImpl(*cte.second, 0)) {
+			if (auto *cte_node = GetCteNodeMut(*cte.second)) {
 				SpecializeQueryNode(*cte_node, st);
 			}
 		}
@@ -2393,7 +2173,8 @@ void BuildSemanticChoiceQuestion(const DecideTemplateSlot &s, const unordered_ma
 
 } // namespace
 
-unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out) {
+unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out,
+                                                vector<string> *col_names_out, vector<LogicalType> *col_types_out) {
 	try {
 		auto stmts = duckdb_compat::ParseStatements(context, sql);
 		if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
@@ -2404,7 +2185,13 @@ unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const st
 		auto bind_check = [&]() {
 			auto copy = unique_ptr_cast<SQLStatement, SelectStatement>(stmt->Copy());
 			auto binder = Binder::CreateBinder(context);
-			binder->Bind(*static_cast<SQLStatement *>(copy.get()));
+			auto bound = binder->Bind(*static_cast<SQLStatement *>(copy.get()));
+			if (col_names_out) {
+				*col_names_out = duckdb_compat::Strs(bound.names);
+			}
+			if (col_types_out) {
+				*col_types_out = bound.types;
+			}
 		};
 		if (context.transaction.HasActiveTransaction()) {
 			bind_check();

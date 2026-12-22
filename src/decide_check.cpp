@@ -1,26 +1,25 @@
 #include "decide_check.hpp"
 
 #include "anofox_function_alias.hpp"
+#include "decide_ast_compat.hpp"
 #include "decide_errors.hpp"
 #include "decide_function_docs.hpp"
 #include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
 #include "telemetry.hpp"
 #include "yyjson.hpp"
@@ -99,7 +98,6 @@ struct DecideCheckBindData : public TableFunctionData {
 
 struct DecideCheckGlobalState : public GlobalTableFunctionState {
 	DecideModelEntry entry;
-	unique_ptr<Connection> conn;
 	unique_ptr<QueryResult> query_res;
 	DecideStatsCollector stats;
 
@@ -147,114 +145,6 @@ string SanitizePreview(const string &s) {
 		}
 	}
 	return TruncateUtf8(cleaned, MAX_PREVIEW_BYTES);
-}
-
-bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
-	parts_out.clear();
-	string trimmed = TrimCopy(raw);
-	if (trimmed.empty()) {
-		return false;
-	}
-	size_t i = 0;
-	while (i < trimmed.size()) {
-		if (trimmed[i] == '"') {
-			i++;
-			string part;
-			bool closed = false;
-			while (i < trimmed.size()) {
-				if (trimmed[i] == '"') {
-					if (i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-						part.push_back('"');
-						i += 2;
-					} else {
-						closed = true;
-						i++;
-						break;
-					}
-				} else {
-					part.push_back(trimmed[i++]);
-				}
-			}
-			if (!closed || part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-				i++;
-			}
-			if (i < trimmed.size()) {
-				if (trimmed[i] != '.') {
-					return false;
-				}
-				i++;
-				while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-					i++;
-				}
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		} else {
-			string part;
-			while (i < trimmed.size() && trimmed[i] != '.') {
-				unsigned char c = static_cast<unsigned char>(trimmed[i]);
-				if (std::isspace(c) || c == ';' || c == '(' || c == ')' || c == '\'' || c == ',') {
-					return false;
-				}
-				part.push_back(trimmed[i++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			if (i < trimmed.size()) {
-				i++; // skip '.'
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		}
-	}
-	return !parts_out.empty() && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out.push_back('.');
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
-}
-
-void ProbeSourceSchema(ClientContext &context, const string &source_sql, const string &fn_name,
-                       vector<string> &col_names, vector<LogicalType> &col_types) {
-	const string probe_sql = "SELECT * FROM (" + source_sql + ") AS _decide_chk_src LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(DecideMsg(fn_name, "source must be a valid table/view name or single SELECT query",
-		                                      "pass a table name like 'expenses' or a SELECT query"));
-	}
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		col_names.clear();
-		col_types.clear();
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			col_names.push_back(duckdb_compat::Str(bound.names[i]));
-			col_types.push_back(bound.types[i]);
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (col_names.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, "source query returned zero columns"));
-	}
 }
 
 string BuildCatalogContext(const DecideSqlRelation &rel) {
@@ -305,68 +195,6 @@ string BuildCatalogContext(const DecideSqlRelation &rel) {
 		out = TruncateUtf8(out, 597);
 	}
 	return out;
-}
-
-void ValidateAndResolveSource(ClientContext &context, const string &raw_source, const string &fn_name,
-                              string &source_sql_out, vector<string> &source_tables_out,
-                              vector<string> &col_names_out, vector<LogicalType> &col_types_out,
-                              DecideSqlRelation &matched_rel_out, bool &has_rel_out) {
-	source_tables_out.clear();
-	has_rel_out = false;
-	string trimmed = TrimCopy(raw_source);
-	if (trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source cannot be empty", "pass a table/view name or a single SELECT query"));
-	}
-
-	vector<string> rel_parts;
-	if (ParseRelationParts(trimmed, rel_parts)) {
-		const string quoted_rel = BuildQuotedRelation(rel_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(DecideMsg(fn_name, "invalid source '" + trimmed + "': " + bind_err,
-			                                      "pass an existing table/view name or a single SELECT query"));
-		}
-		source_sql_out = rel_sql;
-		source_tables_out.push_back(trimmed);
-		ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
-
-		DecideSqlScope scope;
-		if (rel_parts.size() == 3) {
-			scope.catalog = rel_parts[0];
-			scope.schema = rel_parts[1];
-			scope.tables = {rel_parts[2]};
-		} else if (rel_parts.size() == 2) {
-			scope.schema = rel_parts[0];
-			scope.tables = {rel_parts[1]};
-		} else {
-			scope.tables = {rel_parts[0]};
-		}
-		auto rels = DecideIntrospectCatalog(context, scope);
-		if (rels.empty() && rel_parts.size() == 2) {
-			DecideSqlScope cat_scope;
-			cat_scope.catalog = rel_parts[0];
-			cat_scope.tables = {rel_parts[1]};
-			rels = DecideIntrospectCatalog(context, cat_scope);
-		}
-		if (!rels.empty()) {
-			matched_rel_out = std::move(rels[0]);
-			has_rel_out = true;
-		}
-		return;
-	}
-
-	string bind_err;
-	auto verified = VerifyDecideSqlBind(context, trimmed, bind_err);
-	if (!verified) {
-		throw InvalidInputException(DecideMsg(
-		    fn_name, "source must be a relation name or a single read-only SELECT statement (" + bind_err + ")",
-		    "pass a table/view name like 'expenses' or a single SELECT query"));
-	}
-	source_sql_out = verified->ToString();
-	ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
 }
 
 vector<DecideCheckRule> ParseExplicitRules(const Value &rules_val, const string &fn_name) {
@@ -645,18 +473,17 @@ unique_ptr<FunctionData> DecideCheckBindImpl(ClientContext &context, TableFuncti
 		}
 	}
 
-	DecideSqlRelation matched_rel;
-	bool has_rel = false;
-	ValidateAndResolveSource(context, data->source_raw, fn_name, data->source_sql, data->source_tables,
-	                         data->col_names, data->col_types, matched_rel, has_rel);
+	auto source = ResolveDecideSource(context, data->source_raw, fn_name);
+	data->source_sql = std::move(source.source_sql);
+	data->col_names = std::move(source.col_names);
+	data->col_types = std::move(source.col_types);
+	if (source.is_relation_name) {
+		data->source_tables.push_back(TrimCopy(data->source_raw));
+	}
+	const auto &matched_rel = source.rel;
+	const bool has_rel = source.has_rel;
 
 	if (has_rel) {
-		if (StringUtil::CIEquals(matched_rel.catalog, "temp")) {
-			throw InvalidInputException(DecideMsg(
-			    fn_name,
-			    "TEMP table '" + data->source_raw + "' is not visible to the separate read-only scan connection",
-			    "COMMIT or materialize into a non-TEMP table first"));
-		}
 		data->catalog_context = BuildCatalogContext(matched_rel);
 		if (data->id_col.empty()) {
 			for (const auto &col : matched_rel.columns) {
@@ -780,24 +607,15 @@ unique_ptr<GlobalTableFunctionState> DecideCheckInitGlobal(ClientContext &contex
 		}
 	}
 
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
-	}
-	gstate->conn = make_uniq<Connection>(*context.db);
-	const int64_t probe_limit =
-	    bind.max_rows < std::numeric_limits<int64_t>::max() ? (bind.max_rows + 1) : bind.max_rows;
-	const string exec_sql =
-	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_chk_src LIMIT " + std::to_string(probe_limit);
-	gstate->query_res = gstate->conn->Query(exec_sql);
-	if (!gstate->query_res || gstate->query_res->HasError()) {
-		const string err = gstate->query_res ? gstate->query_res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    fn_name, "failed to read source: " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to read source: " + err));
+	// Reads one row past the limit, so an oversized source fails here, before any model call.
+	const idx_t max_rows = static_cast<idx_t>(bind.max_rows);
+	idx_t row_count = 0;
+	gstate->query_res = DecideReadSession(context).QueryValidated(
+	    DecideSourceScanSql(bind.source_sql, max_rows + 1), bind.col_names, bind.col_types, fn_name, &row_count);
+	if (row_count > max_rows) {
+		throw InvalidInputException(
+		    DecideMsg(fn_name, "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
+		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
 	}
 
 	return std::move(gstate);
@@ -816,13 +634,6 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 
 	const char *fn_name = bind.is_summary ? "decide_check_summary" : "decide_check";
 	const idx_t nrows = chunk->size();
-	if (gstate.global_row_idx + nrows > static_cast<idx_t>(bind.max_rows)) {
-		gstate.scan_finished.store(true, std::memory_order_relaxed);
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
-		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
-	}
-
 	struct RowMeta {
 		string row_id;
 		string row_json;
@@ -1072,49 +883,6 @@ void AttachCheckHooks(TableFunction &tf) {
 #endif
 }
 
-template <class FN>
-auto CheckGetFnNameImpl(const FN &fn, int) -> decltype(duckdb_compat::Str(fn.FunctionName())) {
-	return duckdb_compat::Str(fn.FunctionName());
-}
-template <class FN>
-string CheckGetFnNameImpl(const FN &fn, long) {
-	return duckdb_compat::Str(fn.function_name);
-}
-string CheckGetFnName(const FunctionExpression &fn) {
-	return CheckGetFnNameImpl(fn, 0);
-}
-
-template <class FN>
-auto CheckGetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
-	return fn.Children();
-}
-template <class FN>
-auto CheckGetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto CheckGetFnChildren(const FunctionExpression &fn) -> decltype(CheckGetFnChildrenImpl(fn, 0)) {
-	return CheckGetFnChildrenImpl(fn, 0);
-}
-
-template <class CE>
-auto CheckGetConstValueImpl(const CE &ce, int) -> decltype(ce.GetLiteral().ToValue()) {
-	return ce.GetLiteral().ToValue();
-}
-template <class CE>
-auto CheckGetConstValueImpl(const CE &ce, long) -> decltype(ce.value) {
-	return ce.value;
-}
-Value CheckGetConstValue(const ConstantExpression &ce) {
-	return CheckGetConstValueImpl(ce, 0);
-}
-
-static const ParsedExpression &CheckDerefExpr(const ParsedExpression &e) {
-	return e;
-}
-static const ParsedExpression &CheckDerefExpr(const unique_ptr<ParsedExpression> &e) {
-	return *e;
-}
-
 } // namespace
 
 bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, string &resolved_sql_out,
@@ -1137,7 +905,7 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			return false;
 		}
 		const auto &fn = tfr.function->Cast<FunctionExpression>();
-		const string fn_name = StringUtil::Lower(CheckGetFnName(fn));
+		const string fn_name = StringUtil::Lower(GetFnName(fn));
 		const bool is_summary = (fn_name == "anofox_decide_check_summary" || fn_name == "decide_check_summary");
 		const bool is_check = is_summary || (fn_name == "anofox_decide_check" || fn_name == "decide_check");
 		if (!is_check) {
@@ -1150,8 +918,8 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 		bool has_id_col_arg = false;
 		vector<string> named_args_sql;
 		idx_t positional_idx = 0;
-		for (const auto &ch_raw : CheckGetFnChildren(fn)) {
-			const auto &ch = CheckDerefExpr(ch_raw);
+		for (const auto &ch_raw : GetFnChildren(fn)) {
+			const auto &ch = DerefExpr(ch_raw);
 			const string ch_alias = duckdb_compat::Str(ch.GetAlias());
 			if (!ch_alias.empty()) {
 				if (StringUtil::CIEquals(ch_alias, "id_col")) {
@@ -1162,13 +930,13 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			}
 			if (positional_idx == 0 && ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
 				auto &ce = ch.Cast<ConstantExpression>();
-				const Value cv = CheckGetConstValue(ce);
+				const Value cv = GetConstValue(ce);
 				if (!cv.IsNull()) {
 					source_raw = cv.ToString();
 				}
 			} else if (positional_idx == 1) {
 				if (ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT &&
-				    CheckGetConstValue(ch.Cast<ConstantExpression>()).IsNull()) {
+				    GetConstValue(ch.Cast<ConstantExpression>()).IsNull()) {
 					// NULL 2nd argument falls back to catalog-comment mode.
 				} else {
 					has_explicit_rules = true;
@@ -1181,24 +949,22 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 			return false;
 		}
 
-		string source_sql;
-		vector<string> col_names;
-		vector<LogicalType> col_types;
-		DecideSqlRelation matched_rel;
-		bool has_rel = false;
-		ValidateAndResolveSource(context, source_raw, fn_name, source_sql, tables_out, col_names, col_types,
-		                         matched_rel, has_rel);
+		const auto source = ResolveDecideSource(context, source_raw, fn_name);
+		tables_out.clear();
+		if (source.is_relation_name) {
+			tables_out.push_back(TrimCopy(source_raw));
+		}
 
 		if (has_explicit_rules) {
 			resolved_sql_out = stmt.ToString();
 			return true;
 		}
 
-		if (!has_rel) {
+		if (!source.has_rel) {
 			error_out = "no rules provided and source is not a catalog table";
 			return true;
 		}
-		auto rules = ExtractCatalogCommentRules(matched_rel);
+		auto rules = ExtractCatalogCommentRules(source.rel);
 		if (rules.empty()) {
 			error_out = "no rules provided and no COMMENT ON COLUMN / COMMENT ON TABLE metadata found for '" +
 			            source_raw + "'";
@@ -1206,7 +972,7 @@ bool TryResolveDecideCheckSql(ClientContext &context, const string &raw_sql, str
 		}
 
 		string id_col;
-		for (const auto &col : matched_rel.columns) {
+		for (const auto &col : source.rel.columns) {
 			if (col.is_pk) {
 				id_col = col.name;
 				break;

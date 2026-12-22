@@ -1,26 +1,25 @@
 #include "decide_join.hpp"
 
 #include "anofox_function_alias.hpp"
+#include "decide_ast_compat.hpp"
 #include "decide_errors.hpp"
 #include "decide_function_docs.hpp"
 #include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
 #include "yyjson.hpp"
 
@@ -145,182 +144,6 @@ string TruncateUtf8(const string &s, size_t max_bytes) {
 		end--;
 	}
 	return s.substr(0, end) + "...";
-}
-
-bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
-	parts_out.clear();
-	string trimmed = TrimCopy(raw);
-	if (trimmed.empty()) {
-		return false;
-	}
-	size_t i = 0;
-	while (i < trimmed.size()) {
-		if (trimmed[i] == '"') {
-			i++;
-			string part;
-			bool closed = false;
-			while (i < trimmed.size()) {
-				if (trimmed[i] == '"') {
-					if (i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-						part.push_back('"');
-						i += 2;
-					} else {
-						closed = true;
-						i++;
-						break;
-					}
-				} else {
-					part.push_back(trimmed[i++]);
-				}
-			}
-			if (!closed || part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-				i++;
-			}
-			if (i < trimmed.size()) {
-				if (trimmed[i] != '.') {
-					return false;
-				}
-				i++;
-				while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-					i++;
-				}
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		} else {
-			string part;
-			while (i < trimmed.size() && trimmed[i] != '.') {
-				unsigned char c = static_cast<unsigned char>(trimmed[i]);
-				if (std::isspace(c) || c == ';' || c == '(' || c == ')' || c == '\'' || c == ',') {
-					return false;
-				}
-				part.push_back(trimmed[i++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			if (i < trimmed.size()) {
-				i++; // skip '.'
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		}
-	}
-	return !parts_out.empty() && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out.push_back('.');
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
-}
-
-void ProbeSourceSchema(ClientContext &context, const string &source_sql, const string &fn_name,
-                       vector<string> &col_names, vector<LogicalType> &col_types) {
-	const string probe_sql = "SELECT * FROM (" + source_sql + ") AS _decide_join_src LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(DecideMsg(fn_name, "source must be a valid table/view name or single SELECT query",
-		                                      "pass a table name like 'my_table' or a SELECT query"));
-	}
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		col_names.clear();
-		col_types.clear();
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			col_names.push_back(duckdb_compat::Str(bound.names[i]));
-			col_types.push_back(bound.types[i]);
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (col_names.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, "source query returned zero columns"));
-	}
-}
-
-void ValidateAndResolveSource(ClientContext &context, const string &raw_source, const string &fn_name,
-                              const string &side_label, string &source_sql_out, vector<string> &tables_out,
-                              vector<string> &col_names_out, vector<LogicalType> &col_types_out,
-                              DecideSqlRelation &matched_rel_out, bool &has_rel_out) {
-	has_rel_out = false;
-	string trimmed = TrimCopy(raw_source);
-	if (trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, side_label + " cannot be empty", "pass a table/view name or a single SELECT query"));
-	}
-
-	vector<string> rel_parts;
-	if (ParseRelationParts(trimmed, rel_parts)) {
-		const string quoted_rel = BuildQuotedRelation(rel_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(DecideMsg(fn_name, "invalid " + side_label + " '" + trimmed + "': " + bind_err,
-			                                      "pass an existing table/view name or a single SELECT query"));
-		}
-		source_sql_out = rel_sql;
-		tables_out.push_back(trimmed);
-		ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
-
-		DecideSqlScope scope;
-		if (rel_parts.size() == 3) {
-			scope.catalog = rel_parts[0];
-			scope.schema = rel_parts[1];
-			scope.tables = {rel_parts[2]};
-		} else if (rel_parts.size() == 2) {
-			scope.schema = rel_parts[0];
-			scope.tables = {rel_parts[1]};
-		} else {
-			scope.tables = {rel_parts[0]};
-		}
-		auto rels = DecideIntrospectCatalog(context, scope);
-		if (rels.empty() && rel_parts.size() == 2) {
-			DecideSqlScope cat_scope;
-			cat_scope.catalog = rel_parts[0];
-			cat_scope.tables = {rel_parts[1]};
-			rels = DecideIntrospectCatalog(context, cat_scope);
-		}
-		if (!rels.empty()) {
-			matched_rel_out = std::move(rels[0]);
-			has_rel_out = true;
-			if (StringUtil::CIEquals(matched_rel_out.catalog, "temp")) {
-				throw InvalidInputException(DecideMsg(
-				    fn_name,
-				    "TEMP table '" + trimmed + "' is not visible to the separate read-only scan connection",
-				    "COMMIT or materialize into a non-TEMP table first"));
-			}
-		}
-		return;
-	}
-
-	// Single read-only SELECT_STATEMENT
-	string bind_err;
-	auto verified = VerifyDecideSqlBind(context, trimmed, bind_err);
-	if (!verified) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "invalid " + side_label + " SQL: " + bind_err,
-		              "pass a single read-only SELECT query or a table/view name"));
-	}
-	source_sql_out = trimmed;
-	ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
 }
 
 idx_t FindColumnIndex(const vector<string> &col_names, const string &target) {
@@ -668,20 +491,12 @@ string BuildPairText(const string &left_row_json, const string &right_row_json) 
 	return "Left: " + FormatRowJsonAsText(left_row_json) + ". Right: " + FormatRowJsonAsText(right_row_json) + ".";
 }
 
-vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const string &fn_name,
-                               const string &side_label, idx_t id_col_idx, const vector<string> &cols,
+vector<LoadedRow> LoadSideRows(DecideReadSession &session, const string &source_sql, const string &fn_name,
+                               const string &side_label, const vector<string> &col_names,
+                               const vector<LogicalType> &col_types, idx_t id_col_idx, const vector<string> &cols,
                                const vector<idx_t> &col_indices, const vector<idx_t> &block_indices) {
-	auto res = conn.Query(source_sql);
-	if (!res || res->HasError()) {
-		const string err = res ? res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    fn_name, "failed to read " + side_label + ": " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to read " + side_label + ": " + err));
-	}
+	auto res = session.QueryValidated(DecideSourceScanSql(source_sql), col_names, col_types, fn_name, nullptr,
+	                                  side_label);
 
 	vector<LoadedRow> rows;
 	idx_t row_num = 0;
@@ -914,20 +729,19 @@ unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBin
 		// Leave provider as "unresolved" for EXPLAIN if model/remote resolution is deferred or fails
 	}
 
-	vector<string> dummy_tables;
-	DecideSqlRelation left_rel;
-	bool has_left_rel = false;
-	ValidateAndResolveSource(context, data->left_raw, fn_name, "left_source", data->left_sql, dummy_tables,
-	                         data->left_col_names, data->left_col_types, left_rel, has_left_rel);
+	auto left = ResolveDecideSource(context, data->left_raw, fn_name, "left_source");
+	data->left_sql = std::move(left.source_sql);
+	data->left_col_names = std::move(left.col_names);
+	data->left_col_types = std::move(left.col_types);
 
-	DecideSqlRelation right_rel;
-	bool has_right_rel = false;
-	ValidateAndResolveSource(context, data->right_raw, fn_name, "right_source", data->right_sql, dummy_tables,
-	                         data->right_col_names, data->right_col_types, right_rel, has_right_rel);
+	auto right = ResolveDecideSource(context, data->right_raw, fn_name, "right_source");
+	data->right_sql = std::move(right.source_sql);
+	data->right_col_names = std::move(right.col_names);
+	data->right_col_types = std::move(right.col_types);
 
-	ResolveSideColumns(fn_name, "left", data->left_col_names, left_rel, has_left_rel, explicit_left_cols,
+	ResolveSideColumns(fn_name, "left", data->left_col_names, left.rel, left.has_rel, explicit_left_cols,
 	                   data->left_id_col, data->left_id_col_idx, data->left_cols, data->left_col_indices);
-	ResolveSideColumns(fn_name, "right", data->right_col_names, right_rel, has_right_rel, explicit_right_cols,
+	ResolveSideColumns(fn_name, "right", data->right_col_names, right.rel, right.has_rel, explicit_right_cols,
 	                   data->right_id_col, data->right_id_col_idx, data->right_cols, data->right_col_indices);
 
 	for (auto &bcol : data->block_on) {
@@ -975,15 +789,13 @@ unique_ptr<GlobalTableFunctionState> DecideJoinInitGlobal(ClientContext &context
 
 void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJoinGlobalState &gstate) {
 	const char *fn_name = "decide_join";
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
-	}
-
-	Connection conn(*context.db);
-	auto left_rows = LoadSideRows(conn, bind.left_sql, fn_name, "left_source", bind.left_id_col_idx, bind.left_cols,
-	                              bind.left_col_indices, bind.left_block_indices);
-	auto right_rows = LoadSideRows(conn, bind.right_sql, fn_name, "right_source", bind.right_id_col_idx,
-	                               bind.right_cols, bind.right_col_indices, bind.right_block_indices);
+	DecideReadSession session(context);
+	auto left_rows = LoadSideRows(session, bind.left_sql, fn_name, "left_source", bind.left_col_names,
+	                              bind.left_col_types, bind.left_id_col_idx, bind.left_cols, bind.left_col_indices,
+	                              bind.left_block_indices);
+	auto right_rows = LoadSideRows(session, bind.right_sql, fn_name, "right_source", bind.right_col_names,
+	                               bind.right_col_types, bind.right_id_col_idx, bind.right_cols,
+	                               bind.right_col_indices, bind.right_block_indices);
 
 	if (left_rows.empty()) {
 		gstate.scan_finished.store(true, std::memory_order_relaxed);
@@ -1311,49 +1123,6 @@ double DecideJoinProgress(ClientContext &context, const FunctionData *bind_data,
 	return std::min(99.0, std::max(0.0, pct));
 }
 
-template <class FN>
-auto JoinGetFnNameImpl(const FN &fn, int) -> decltype(duckdb_compat::Str(fn.FunctionName())) {
-	return duckdb_compat::Str(fn.FunctionName());
-}
-template <class FN>
-string JoinGetFnNameImpl(const FN &fn, long) {
-	return duckdb_compat::Str(fn.function_name);
-}
-string JoinGetFnName(const FunctionExpression &fn) {
-	return JoinGetFnNameImpl(fn, 0);
-}
-
-template <class FN>
-auto JoinGetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
-	return fn.Children();
-}
-template <class FN>
-auto JoinGetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto JoinGetFnChildren(const FunctionExpression &fn) -> decltype(JoinGetFnChildrenImpl(fn, 0)) {
-	return JoinGetFnChildrenImpl(fn, 0);
-}
-
-template <class CE>
-auto JoinGetConstValueImpl(const CE &ce, int) -> decltype(ce.GetLiteral().ToValue()) {
-	return ce.GetLiteral().ToValue();
-}
-template <class CE>
-auto JoinGetConstValueImpl(const CE &ce, long) -> decltype(ce.value) {
-	return ce.value;
-}
-Value JoinGetConstValue(const ConstantExpression &ce) {
-	return JoinGetConstValueImpl(ce, 0);
-}
-
-const ParsedExpression &JoinDerefExpr(const ParsedExpression &e) {
-	return e;
-}
-const ParsedExpression &JoinDerefExpr(const unique_ptr<ParsedExpression> &e) {
-	return *e;
-}
-
 string FormatStringListSql(const vector<string> &items) {
 	string out = "[";
 	for (size_t i = 0; i < items.size(); i++) {
@@ -1388,7 +1157,7 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 			return false;
 		}
 		const auto &fn = tfr.function->Cast<FunctionExpression>();
-		const string fn_name = StringUtil::Lower(JoinGetFnName(fn));
+		const string fn_name = StringUtil::Lower(GetFnName(fn));
 		if (fn_name != "anofox_decide_join" && fn_name != "decide_join") {
 			return false;
 		}
@@ -1403,8 +1172,8 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 		vector<string> named_args_sql;
 		idx_t positional_idx = 0;
 
-		for (const auto &ch_raw : JoinGetFnChildren(fn)) {
-			const auto &ch = JoinDerefExpr(ch_raw);
+		for (const auto &ch_raw : GetFnChildren(fn)) {
+			const auto &ch = DerefExpr(ch_raw);
 			const string ch_alias = duckdb_compat::Str(ch.GetAlias());
 			if (!ch_alias.empty()) {
 				if (StringUtil::CIEquals(ch_alias, "left_id_col")) {
@@ -1420,7 +1189,7 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 				continue;
 			}
 			if (ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-				const Value cv = JoinGetConstValue(ch.Cast<ConstantExpression>());
+				const Value cv = GetConstValue(ch.Cast<ConstantExpression>());
 				if (!cv.IsNull()) {
 					if (positional_idx == 0) {
 						left_raw = cv.ToString();
@@ -1438,34 +1207,27 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 			return false;
 		}
 
-		string left_sql;
-		vector<string> left_col_names;
-		vector<LogicalType> left_col_types;
-		DecideSqlRelation left_rel;
-		bool has_left_rel = false;
-		ValidateAndResolveSource(context, left_raw, fn_name, "left_source", left_sql, tables_out, left_col_names,
-		                         left_col_types, left_rel, has_left_rel);
-
-		string right_sql;
-		vector<string> right_col_names;
-		vector<LogicalType> right_col_types;
-		DecideSqlRelation right_rel;
-		bool has_right_rel = false;
-		ValidateAndResolveSource(context, right_raw, fn_name, "right_source", right_sql, tables_out, right_col_names,
-		                         right_col_types, right_rel, has_right_rel);
+		const auto left = ResolveDecideSource(context, left_raw, fn_name, "left_source");
+		if (left.is_relation_name) {
+			tables_out.push_back(TrimCopy(left_raw));
+		}
+		const auto right = ResolveDecideSource(context, right_raw, fn_name, "right_source");
+		if (right.is_relation_name) {
+			tables_out.push_back(TrimCopy(right_raw));
+		}
 
 		string left_id_col;
 		idx_t left_id_idx = DConstants::INVALID_INDEX;
 		vector<string> left_cols;
 		vector<idx_t> left_col_indices;
-		ResolveSideColumns(fn_name, "left", left_col_names, left_rel, has_left_rel, {}, left_id_col, left_id_idx,
+		ResolveSideColumns(fn_name, "left", left.col_names, left.rel, left.has_rel, {}, left_id_col, left_id_idx,
 		                   left_cols, left_col_indices);
 
 		string right_id_col;
 		idx_t right_id_idx = DConstants::INVALID_INDEX;
 		vector<string> right_cols;
 		vector<idx_t> right_col_indices;
-		ResolveSideColumns(fn_name, "right", right_col_names, right_rel, has_right_rel, {}, right_id_col,
+		ResolveSideColumns(fn_name, "right", right.col_names, right.rel, right.has_rel, {}, right_id_col,
 		                   right_id_idx, right_cols, right_col_indices);
 
 		vector<string> resolved_args;

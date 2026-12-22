@@ -6,17 +6,16 @@
 #include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
 #include "telemetry.hpp"
 
@@ -59,6 +58,8 @@ struct DecideMapBindData : public TableFunctionData {
 	string source_raw;
 	string source_sql;
 	string source_from_sql;
+	vector<string> source_col_names;
+	vector<LogicalType> source_col_types;
 	string target_raw;
 	DecideSqlRelation target_rel;
 	vector<DecideSqlColumn> source_cols;
@@ -112,109 +113,6 @@ string SanitizeSampleValue(const string &s) {
 	return TruncateUtf8(cleaned, MAX_SAMPLE_VALUE_BYTES);
 }
 
-bool EndsWithCI(const string &s, const string &suffix) {
-	if (s.size() < suffix.size()) {
-		return false;
-	}
-	return StringUtil::CIEquals(s.substr(s.size() - suffix.size()), suffix);
-}
-
-bool IsDataFilePath(const string &trimmed, string &reader_fn_out) {
-	if (EndsWithCI(trimmed, ".csv")) {
-		reader_fn_out = "read_csv";
-		return true;
-	}
-	if (EndsWithCI(trimmed, ".parquet")) {
-		reader_fn_out = "read_parquet";
-		return true;
-	}
-	if (EndsWithCI(trimmed, ".json") || EndsWithCI(trimmed, ".jsonl") || EndsWithCI(trimmed, ".ndjson")) {
-		reader_fn_out = "read_json";
-		return true;
-	}
-	return false;
-}
-
-bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
-	parts_out.clear();
-	string trimmed = TrimCopy(raw);
-	if (trimmed.empty()) {
-		return false;
-	}
-	size_t i = 0;
-	while (i < trimmed.size()) {
-		if (trimmed[i] == '"') {
-			i++;
-			string part;
-			bool closed = false;
-			while (i < trimmed.size()) {
-				if (trimmed[i] == '"') {
-					if (i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-						part.push_back('"');
-						i += 2;
-					} else {
-						closed = true;
-						i++;
-						break;
-					}
-				} else {
-					part.push_back(trimmed[i++]);
-				}
-			}
-			if (!closed || part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-				i++;
-			}
-			if (i < trimmed.size()) {
-				if (trimmed[i] != '.') {
-					return false;
-				}
-				i++;
-				while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-					i++;
-				}
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		} else {
-			string part;
-			while (i < trimmed.size() && trimmed[i] != '.') {
-				unsigned char c = static_cast<unsigned char>(trimmed[i]);
-				if (std::isspace(c) || c == ';' || c == '(' || c == ')' || c == '\'' || c == ',') {
-					return false;
-				}
-				part.push_back(trimmed[i++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			if (i < trimmed.size()) {
-				i++;
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		}
-	}
-	return !parts_out.empty() && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out.push_back('.');
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
-}
-
 string CategorizeLogicalType(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
@@ -253,133 +151,38 @@ string CategorizeLogicalType(const LogicalType &type) {
 	}
 }
 
-bool LookupCatalogRelation(ClientContext &context, const vector<string> &parts, DecideSqlRelation &rel_out) {
-	DecideSqlScope scope;
-	if (parts.size() == 3) {
-		scope.catalog = parts[0];
-		scope.schema = parts[1];
-		scope.tables = {parts[2]};
-	} else if (parts.size() == 2) {
-		scope.schema = parts[0];
-		scope.tables = {parts[1]};
-	} else {
-		scope.tables = {parts[0]};
-	}
-	auto rels = DecideIntrospectCatalog(context, scope);
-	if (rels.empty() && parts.size() == 2) {
-		DecideSqlScope cat_scope;
-		cat_scope.catalog = parts[0];
-		cat_scope.tables = {parts[1]};
-		rels = DecideIntrospectCatalog(context, cat_scope);
-	}
-	if (rels.empty()) {
-		return false;
-	}
-	rel_out = std::move(rels[0]);
-	return true;
-}
-
-void ProbeSourceColumns(ClientContext &context, const string &source_sql, const string &fn_name,
-                        vector<DecideSqlColumn> &cols_out) {
-	const string probe_sql = "SELECT * FROM (" + source_sql + ") AS _decide_map_src LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source must be a file path, table/view name, or single SELECT query",
-		              "pass a file path like 'data.csv', a table name, or a SELECT query"));
-	}
-	cols_out.clear();
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			DecideSqlColumn col;
-			col.name = duckdb_compat::Str(bound.names[i]);
-			col.type_name = bound.types[i].ToString();
-			col.category = CategorizeLogicalType(bound.types[i]);
-			cols_out.push_back(std::move(col));
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (cols_out.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, "source returned zero columns"));
-	}
-}
-
 void ResolveSourceAndTarget(ClientContext &context, const string &raw_source, const string &raw_target,
                             const string &fn_name, DecideMapBindData &data) {
-	string src_trimmed = TrimCopy(raw_source);
-	if (src_trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source cannot be empty",
-		              "pass a file path (.csv/.parquet/.json/.jsonl), table/view name, or SELECT query"));
-	}
-
-	string reader_fn;
-	vector<string> src_parts;
-	DecideSqlRelation src_rel;
-	bool has_src_rel = false;
-	if (IsDataFilePath(src_trimmed, reader_fn)) {
-		data.source_from_sql = reader_fn + "('" + EscapeSqlLiteral(src_trimmed) + "')";
-		data.source_sql = "SELECT * FROM " + data.source_from_sql;
-	} else if (ParseRelationParts(src_trimmed, src_parts)) {
-		const string quoted_rel = BuildQuotedRelation(src_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "invalid source '" + src_trimmed + "': " + bind_err,
-			              "pass an existing file path, table/view name, or single SELECT query"));
-		}
-		data.source_from_sql = quoted_rel;
-		data.source_sql = rel_sql;
-		has_src_rel = LookupCatalogRelation(context, src_parts, src_rel);
-		if (has_src_rel && StringUtil::CIEquals(src_rel.catalog, "temp")) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name,
-			              "TEMP table '" + src_trimmed + "' is not visible to the separate read-only scan connection",
-			              "COMMIT or materialize into a non-TEMP table first"));
-		}
-	} else {
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, src_trimmed, bind_err);
-		if (!verified) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "invalid source '" + src_trimmed + "': " + bind_err,
-			              "pass a file path (.csv/.parquet/.json/.jsonl), table/view name, or single read-only SELECT"));
-		}
-		data.source_sql = verified->ToString();
-		data.source_from_sql = "(" + data.source_sql + ")";
-	}
-
-	ProbeSourceColumns(context, data.source_sql, fn_name, data.source_cols);
-
-	// Attach source column comments if source is a catalog relation (never leak into sample values).
-	if (has_src_rel) {
-		for (auto &sc : data.source_cols) {
-			for (const auto &rc : src_rel.columns) {
-				if (StringUtil::CIEquals(sc.name, rc.name)) {
-					sc.comment = rc.comment;
-					break;
-				}
+	auto source = ResolveDecideSource(context, raw_source, fn_name, "source", true);
+	data.source_sql = std::move(source.source_sql);
+	data.source_from_sql = std::move(source.from_sql);
+	data.source_col_names = std::move(source.col_names);
+	data.source_col_types = std::move(source.col_types);
+	for (idx_t i = 0; i < data.source_col_names.size(); i++) {
+		DecideSqlColumn col;
+		col.name = data.source_col_names[i];
+		col.type_name = data.source_col_types[i].ToString();
+		col.category = CategorizeLogicalType(data.source_col_types[i]);
+		// Column comments of a catalog relation help the matching (never leak them into sample values).
+		for (const auto &rc : source.rel.columns) {
+			if (StringUtil::CIEquals(col.name, rc.name)) {
+				col.comment = rc.comment;
+				break;
 			}
 		}
+		data.source_cols.push_back(std::move(col));
 	}
 
 	// Resolve target catalog table
 	string tgt_trimmed = TrimCopy(raw_target);
 	vector<string> tgt_parts;
-	if (!ParseRelationParts(tgt_trimmed, tgt_parts)) {
+	if (!ParseDecideRelationParts(tgt_trimmed, tgt_parts)) {
 		throw InvalidInputException(
 		    DecideMsg(fn_name, "target must be a valid table name (e.g. 'my_table' or 'main.my_table')",
 		              "pass an existing catalog table name"));
 	}
-	if (!LookupCatalogRelation(context, tgt_parts, data.target_rel) || data.target_rel.columns.empty()) {
+	if (!LookupDecideCatalogRelation(context, tgt_parts, data.target_rel) ||
+	    data.target_rel.columns.empty()) {
 		throw InvalidInputException(
 		    DecideMsg(fn_name, "target table '" + tgt_trimmed + "' not found in catalog",
 		              "CREATE TABLE " + tgt_trimmed + " (...) first or pass a catalog-qualified name"));
@@ -529,23 +332,9 @@ string BuildSamplePreview(const vector<string> &samples) {
 
 void PopulateSourceSamples(ClientContext &context, const DecideMapBindData &bind, const char *fn_name,
                            vector<DecideSqlColumn> &src_cols) {
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
-	}
-	Connection conn(*context.db);
-	const string sample_sql =
-	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_map_sample LIMIT " + std::to_string(bind.sample_rows);
-	auto res = conn.Query(sample_sql);
-	if (!res || res->HasError()) {
-		const string err = res ? res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "failed to sample source: " + err,
-			              "TEMP tables and uncommitted transaction tables are not visible to a separate read-only "
-			              "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to sample source: " + err));
-	}
+	auto res = DecideReadSession(context).QueryValidated(
+	    DecideSourceScanSql(bind.source_sql, static_cast<idx_t>(bind.sample_rows)), bind.source_col_names,
+	    bind.source_col_types, fn_name);
 
 	vector<unordered_set<string>> seen(src_cols.size());
 	while (true) {
