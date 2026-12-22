@@ -397,6 +397,27 @@ SECRET (TYPE anofox_decide, SERVICE 'gemini', API_KEY '<key>'); (2) export GEMIN
 starting DuckDB
 ```
 
+**What `key_env` can reach.** `key_env` is not restricted to API keys: the name goes to `getenv` as it is, and the
+value is sent as the key to the endpoint registered with it. Anyone who can run SQL can therefore send any
+environment variable of the DuckDB process to a host of their choice. That fits the deployment this extension is
+built for, a trusted team without untrusted SQL authors
+([threat model](../REVIEW_FOLLOWUP.md#q1--deployment-threat-model-settled)). Where SQL authors are not trusted, turn
+remote calls off and lock the configuration:
+
+```sql
+-- no external access for all of DuckDB (files, extensions, HTTP) and no remote model calls
+SET enable_external_access = false;
+SET lock_configuration = true;
+
+-- or only this extension's remote model calls
+SET anofox_decide_allow_remote = false;
+SET lock_configuration = true;
+```
+
+`enable_external_access = false` blocks every remote model call before a key is looked up, whatever
+`anofox_decide_allow_remote` says. Servers on this machine (`strands`, `127.0.0.1`) are blocked too. DuckDB cannot
+turn the setting on again while the database is running.
+
 A key is never sent to a host it was not configured for. Cleartext `http://` works for loopback hosts only.
 Behind a proxy, see [Environment variables](05-settings.md#environment-variables). Hugging Face tokens are only
 needed for gated repositories: [Local models](03-local-models.md#gated-repositories).

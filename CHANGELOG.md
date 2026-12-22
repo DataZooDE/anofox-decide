@@ -19,6 +19,9 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `decide_join` checks `max_pairs` before it compares any text and can be interrupted at every stage. `one_to_one` solves each group of linked rows separately and rejects groups that need more than 4 million matrix cells.
 - `decide_sql` returns `needs_clarification` when the model refuses to pick a table; it used the first candidate before.
 - The weights of loaded local models count towards `memory_limit` (tag `EXTENSION` in `duckdb_memory()`). Under memory pressure DuckDB drops the model and the next call loads it again, so a limit below the model's size makes every query load it.
+- `SET enable_external_access = false` blocks all remote model calls, including servers on this machine, with a permission error before any key is read.
+- `anofox_decide_timeout_ms` limits the whole remote request. Before, it restarted with every byte, so a slow-dripping server could hold a query without limit; values below 1000 were rounded up.
+- Remote retries wait with random jitter (never less than `Retry-After`, which counts up to 30 s) and none starts after 2 minutes, or twice the timeout if that is longer. Responses over 8 MB are rejected.
 
 ### Fixed
 - `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
@@ -28,6 +31,8 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `julia-2` no longer tokenizes a text that is far too long over and over, neither to cut it nor to report that it does not fit.
 - A local tokenizer could be freed while another query was still using it when DuckDB ran low on memory.
 - `anofox_decide_batch_tokens` includes the rows a GPU batch is padded with; a batch could exceed it by almost a factor of two.
+- Ctrl-C stops a query that waits for a remote retry or a free request slot within about 0.1 s; a request already in flight ends within its timeout. A failing row also stops later rows that are waiting to retry.
+- A remote request that timed out on a reused connection was sent a second time.
 - A `tokenizer.json` with negative or far too large token ids is refused when it is loaded, and token ids beyond the model's vocabulary are refused before the model runs.
 
 ## [2026.12.22] - 2026-12-20

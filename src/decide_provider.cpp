@@ -9,6 +9,7 @@
 #include "decide_stats.hpp"
 
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -619,7 +620,12 @@ DecideModelStatus DecideDescribeModel(ClientContext &context, const DecideModelE
 		return status;
 	}
 	if (DecideFindRemoteProfile(entry.provider)) {
-		// Same order as a call: the opt-in gate first, then endpoint and key.
+		// Same order as a call: external access, the opt-in gate, then endpoint and key.
+		if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+			status.detail = "remote calls are not allowed because enable_external_access is off";
+			status.fix = "use a local model, or start DuckDB with enable_external_access = true";
+			return status;
+		}
 		Value allow_v;
 		bool allow = false;
 		if (context.TryGetCurrentSetting("anofox_decide_allow_remote", allow_v) && !allow_v.IsNull()) {
@@ -943,7 +949,12 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			ApplyCalibration(entry, answers[k]);
 		}
 	}
-	DecideRemoteRunJobs(jobs);
+	std::exception_ptr interrupted; // raised once the requests that were sent are in the stats
+	try {
+		DecideRemoteRunJobs(jobs, [&context]() { return DecideInterrupted(context); });
+	} catch (const InterruptException &) {
+		interrupted = std::current_exception();
+	}
 	for (idx_t j = 0; j < jobs.size(); j++) {
 		if (jobs[j].stats.batches > 0 || jobs[j].stats.http_requests > 0) {
 			const auto &entry = requests[firsts[job_unique[j]]].entry;
@@ -952,11 +963,17 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			jobs[j].stats.device = "remote";
 			DecideRecordEvalStats(context, jobs[j].stats);
 		}
+		if (interrupted) {
+			continue;
+		}
 		answers[job_unique[j]] = std::move(jobs[j].answers);
 		errors[job_unique[j]] = jobs[j].error;
 		if (!errors[job_unique[j]]) {
 			ApplyCalibration(requests[firsts[job_unique[j]]].entry, answers[job_unique[j]]);
 		}
+	}
+	if (interrupted) {
+		std::rethrow_exception(interrupted);
 	}
 	for (idx_t k = 0; k < u; k++) {
 		if (errors[k]) {

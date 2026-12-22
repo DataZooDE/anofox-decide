@@ -177,7 +177,9 @@ struct DecideRemoteTarget {
 class DecideInflightGate {
 public:
 	explicit DecideInflightGate(int limit);
-	void Acquire();
+	// Waits for a free slot and takes it (true). `cancel` is polled about every 50 ms while waiting: once it
+	// returns true the wait ends without a slot (false), and Release() must not be called.
+	bool Acquire(const std::function<bool()> &cancel = {});
 	void Release();
 	// A request was rate limited: allow fewer in flight from now on. Bursts of 429s that arrive
 	// within the same second shrink the window only once.
@@ -201,6 +203,9 @@ private:
 // the configured limit again. A caller asking for a lower limit lowers it for everyone sharing it.
 std::shared_ptr<DecideInflightGate> DecideSharedGate(const string &host, int port, const string &api_key, int limit);
 
+// Largest response body read from a service (after decompression); a real answer is a few KB.
+constexpr size_t DECIDE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 struct DecideRemoteConfig {
 	string host = "api.typesafe.ai";
 	int port = 443;
@@ -210,6 +215,10 @@ struct DecideRemoteConfig {
 	string model = "jev-latest";
 	int timeout_ms = 30000;
 	int max_retries = 3;
+	// No retry starts once a request has spent this long on attempts and backoff (waiting for the in-flight gate
+	// does not count), so it ends after at most this plus one timeout_ms. Raised to 2 x timeout_ms when that is
+	// more, so a slow model still gets a retry.
+	int retry_budget_ms = 120000;
 	bool allow_remote = false;
 	// Choice criteria style and whether to send the Authorization header.
 	bool criteria_names = false;
@@ -250,7 +259,8 @@ struct DecideHttpResponse {
 	// Retry-After header (seconds) of an HTTP response, "" when absent.
 	string retry_after;
 	// Why the transport failed: "connection" (refused, or the host name did not resolve), "timeout",
-	// "read" (dropped or timed out mid-request), "tls", "proxy", "invalid_endpoint", "other".
+	// "read" (dropped or timed out mid-request), "tls", "proxy", "invalid_endpoint", "too_large" (body over
+	// DECIDE_MAX_RESPONSE_BYTES), "cancelled" (the caller's cancel predicate stopped it), "other".
 	string error_kind;
 };
 
@@ -365,18 +375,21 @@ DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemot
 // problems (a missing Cloudflare account id, a bad path), so diagnostics never report those as a missing key.
 DecideResolvedKey DecideResolveTargetKey(ClientContext &context, const DecideRemoteTarget &target);
 
-// Full round trip over an explicit transport (tests inject fakes).
+// Full round trip over an explicit transport (tests inject fakes). `cancel` is polled before each attempt, while
+// waiting for the gate and during backoff (at most 50 ms apart); once it returns true the call throws
+// InterruptException. A request already in flight ends with its next body bytes or its timeout.
 vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
                                                        const vector<DecideQuestion> &questions,
                                                        const DecideHttpPost &transport,
-                                                       DecideEvalStats *stats_out = nullptr);
+                                                       DecideEvalStats *stats_out = nullptr,
+                                                       const std::function<bool()> &cancel = {});
 // The same round trip with an already resolved config over the real httplib transport (used by tests
 // that talk to a server on loopback).
 vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state,
                                                   const vector<DecideQuestion> &questions);
-// The part of a remote call that needs the ClientContext: the allow_remote gate (checked first), then
-// config resolution (key, endpoint, concurrency). Everything after it is context-free, so it can run on
-// worker threads.
+// The part of a remote call that needs the ClientContext: DuckDB's enable_external_access (checked first, loopback
+// included; throws PermissionException), the allow_remote gate, then config resolution (key, endpoint,
+// concurrency). Everything after it is context-free, so it can run on worker threads.
 DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemoteTarget &target,
                                        const string &function);
 
@@ -392,8 +405,14 @@ struct DecideRemoteJob {
 // Runs the jobs with at most min(max_concurrency of the jobs, jobs.size()) requests in flight, each
 // worker reusing its connections. A job's failure is stored in `error` and stops jobs that have not
 // started yet (they keep neither answers nor error). Jobs start in order, so when job k fails every
-// job before k has been started: the lowest index with an error is the first failing row.
-void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs);
+// job before k has been started: the lowest index with an error is the first failing row. Jobs after k that are
+// waiting (gate or backoff) are abandoned, also without an error; jobs before k finish, because their error would
+// come first.
+// `is_interrupted` is called from the worker threads. When it stops a job, every worker stops and
+// InterruptException is thrown; jobs that finished before keep their answers and stats.
+// `transport_factory` is called once per worker, on that worker's thread (default: the httplib transport).
+void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs, const std::function<bool()> &is_interrupted = {},
+                         const std::function<DecideHttpPost()> &transport_factory = {});
 
 // Full round trip over DuckDB's bundled httplib (production path).
 vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &state,

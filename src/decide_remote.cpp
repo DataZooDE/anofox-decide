@@ -10,9 +10,11 @@
 #include "yyjson.hpp"
 
 #include "decide_errors.hpp"
+#include "decide_interrupt.hpp"
 #include "decide_remote.hpp"
 
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -28,6 +30,7 @@
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <random>
 #include <thread>
 #include <unordered_map>
 #include <chrono>
@@ -2037,6 +2040,10 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 		fix = "give a slow model more time: SET anofox_decide_timeout_ms = " +
 		      std::to_string(std::max(60000, cfg.timeout_ms * 2)) +
 		      "; or fail fast with SET anofox_decide_max_retries = 0;";
+	} else if (kind == "too_large") {
+		what = who + ": the " + response.transport_error;
+		fix = "check that the endpoint is a decision server (SELECT * FROM decide_models() shows it); an answer is "
+		      "normally a few KB";
 	} else if (kind == "tls") {
 		what = "the secure connection to " + HostPort(cfg) + " failed (" + response.transport_error + ")";
 		fix = "check the system CA certificates and any proxy that intercepts HTTPS; plain http:// is only allowed "
@@ -2057,10 +2064,27 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 DecideInflightGate::DecideInflightGate(int limit_p) : limit(std::max(1, limit_p)) {
 }
 
-void DecideInflightGate::Acquire() {
+// How often a wait looks at its cancel predicate.
+static constexpr std::chrono::milliseconds CANCEL_POLL(50);
+
+bool DecideInflightGate::Acquire(const std::function<bool()> &cancel) {
 	std::unique_lock<std::mutex> guard(lock);
-	cv.wait(guard, [&]() { return inflight < limit; });
+	auto has_slot = [&]() { return inflight < limit; };
+	if (!cancel) {
+		cv.wait(guard, has_slot);
+	} else {
+		bool ready = has_slot();
+		while (!ready) {
+			ready = cv.wait_for(guard, CANCEL_POLL, has_slot);
+			if (cancel()) {
+				guard.unlock();
+				cv.notify_one(); // this waiter may have used up the wake-up of a Release()
+				return false;
+			}
+		}
+	}
 	inflight++;
+	return true;
 }
 
 void DecideInflightGate::Release() {
@@ -2148,21 +2172,30 @@ static DecideHttpResponse DecideTransportFailure(duckdb_httplib_openssl::Error e
 	return out;
 }
 
-static DecideHttpPost DecideMakeHttplibTransport() {
+// `cancel` (optional) is polled whenever response bytes arrive.
+static DecideHttpPost DecideMakeHttplibTransport(const std::function<bool()> &cancel = {}) {
 	auto connections = std::make_shared<DecideConnections>();
-	return [connections](const string &host, int port, bool ssl, const string &path, const DecideHeaderList &headers,
-	                     const string &body, int timeout_ms) -> DecideHttpResponse {
+	return [connections, cancel](const string &host, int port, bool ssl, const string &path,
+	                             const DecideHeaderList &headers, const string &body,
+	                             int timeout_ms) -> DecideHttpResponse {
 		try {
 			duckdb_httplib_openssl::Headers h;
 			for (auto &kv : headers) {
 				h.emplace(kv.first, kv.second);
 			}
-			const int secs = std::max(1, timeout_ms / 1000);
+			const int secs = timeout_ms / 1000;
 			const long usecs = (long)(timeout_ms % 1000) * 1000;
 			const string key = string(ssl ? "https://" : "http://") + host + ":" + std::to_string(port) + "/" +
 			                   std::to_string(timeout_ms);
 			// A reused connection may have been closed by the server while it sat idle; a failure on one
-			// is retried once on a fresh connection and never reaches the caller's retry accounting.
+			// is retried once on a fresh connection and never reaches the caller's retry accounting. Both share
+			// one timeout_ms.
+			const auto started = std::chrono::steady_clock::now();
+			auto remaining_ms = [&]() {
+				return timeout_ms - (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+				                        std::chrono::steady_clock::now() - started)
+				                        .count();
+			};
 			for (int fresh = 0; fresh < 2; fresh++) {
 				auto it = connections->clients.find(key);
 				const bool reused = it != connections->clients.end();
@@ -2189,12 +2222,28 @@ static DecideHttpPost DecideMakeHttplibTransport() {
 					cli->set_write_timeout(secs, usecs);
 					it = connections->clients.emplace(key, std::move(cli)).first;
 				}
-				auto res = it->second->Post(path.c_str(), h, body, "application/json");
+				// The timeouts above restart with every byte; this one covers the whole request.
+				it->second->set_max_timeout((time_t)std::max<int64_t>(1, remaining_ms()));
+				string received;
+				string stopped; // error_kind when the receiver ended the request
+				auto res = it->second->Post(path.c_str(), h, body, "application/json", [&](const char *data, size_t n) {
+					if (cancel && cancel()) {
+						stopped = "cancelled";
+					} else if (n > DECIDE_MAX_RESPONSE_BYTES - received.size()) {
+						stopped = "too_large";
+					} else if (remaining_ms() <= 0) {
+						stopped = "read"; // httplib only times out when no bytes are waiting
+					} else {
+						received.append(data, n);
+						return true;
+					}
+					return false;
+				});
 				if (res) {
 					DecideHttpResponse out;
 					out.transport_ok = true;
 					out.status = res->status;
-					out.body = res->body;
+					out.body = std::move(received);
 					out.retry_after = res->get_header_value("Retry-After", "");
 					if (res->get_header_value("Connection", "") == "close") {
 						connections->clients.erase(key);
@@ -2202,12 +2251,30 @@ static DecideHttpPost DecideMakeHttplibTransport() {
 					return out;
 				}
 				connections->clients.erase(key);
+				if (!stopped.empty()) {
+					DecideHttpResponse out;
+					out.error_kind = stopped;
+					out.transport_error =
+					    stopped == "too_large" ? "response exceeds maximum allowed size of " +
+					                                 std::to_string(DECIDE_MAX_RESPONSE_BYTES / (1024 * 1024)) + " MB"
+					    : stopped == "cancelled" ? "cancelled"
+					                             : "the response did not finish in time";
+					return out;
+				}
 				const auto error = res.error();
-				const bool stale = reused && (error == duckdb_httplib_openssl::Error::Read ||
-				                              error == duckdb_httplib_openssl::Error::Write ||
-				                              error == duckdb_httplib_openssl::Error::Connection);
+				const bool timed_out = remaining_ms() <= 0;
+				const bool stale =
+				    reused && !timed_out &&
+				    (error == duckdb_httplib_openssl::Error::Read || error == duckdb_httplib_openssl::Error::Write ||
+				     error == duckdb_httplib_openssl::Error::Connection);
 				if (!stale || fresh == 1) {
-					return DecideTransportFailure(error);
+					auto failure = DecideTransportFailure(error);
+					// 2.0's httplib has an Error::Timeout that 1.5.6 lacks, so it cannot be named here. Running out of
+					// time is the same failure under any name ("timeout" stands for a connect timeout).
+					if (timed_out && failure.error_kind == "other") {
+						failure.error_kind = "read";
+					}
+					return failure;
 				}
 			}
 			return DecideTransportFailure(duckdb_httplib_openssl::Error::Unknown);
@@ -2822,9 +2889,47 @@ static void PopulateRemoteUsageStats(const string &response_body, const string &
 	}
 }
 
+// The wait before the retry after attempt `attempt` (0-based). Exponential, with jitter so that workers which were
+// rate limited together do not come back together; never shorter than the service's Retry-After, which counts up
+// to 30 s.
+static int64_t RetryWaitMs(int attempt, const string &retry_after) {
+	constexpr int64_t MAX_WAIT_MS = 30000;
+	static thread_local std::minstd_rand rng(
+	    (unsigned)(std::hash<std::thread::id> {}(std::this_thread::get_id()) ^
+	               (size_t)std::chrono::steady_clock::now().time_since_epoch().count()));
+	const int64_t base = std::min<int64_t>((int64_t)200 << std::min(attempt, 10), 5000);
+	const int64_t jitter = std::uniform_int_distribution<int64_t>(0, base / 2)(rng);
+	if (!retry_after.empty()) {
+		try {
+			const long long seconds = std::stoll(retry_after); // an HTTP date throws: use the backoff
+			if (seconds >= 0) {
+				return std::min(std::min<int64_t>(seconds, MAX_WAIT_MS / 1000) * 1000 + jitter, MAX_WAIT_MS);
+			}
+		} catch (const std::exception &) {
+		}
+	}
+	return base - jitter;
+}
+
+// False when `cancel` ended the wait.
+static bool SleepUnlessCancelled(int64_t wait_ms, const std::function<bool()> &cancel) {
+	const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+	while (true) {
+		if (cancel && cancel()) {
+			return false;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= until) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(until - now, CANCEL_POLL));
+	}
+}
+
 vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
                                                        const vector<DecideQuestion> &questions,
-                                                       const DecideHttpPost &transport, DecideEvalStats *stats_out) {
+                                                       const DecideHttpPost &transport, DecideEvalStats *stats_out,
+                                                       const std::function<bool()> &cancel) {
 	if (!cfg.allow_remote) {
 		throw InvalidInputException(GateMessage(cfg.function, cfg.registered_id.empty() ? cfg.model : cfg.registered_id,
 		                                        cfg.display, string(cfg.ssl ? "https://" : "http://") + HostPort(cfg)));
@@ -2874,9 +2979,24 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		stats_out->inference_ms = elapsed() * 1000.0;
 		PopulateRemoteUsageStats(resp_body, body, ans, *stats_out);
 	};
+	auto throw_cancelled = [&]() {
+		if (attempts_run > 0) {
+			finalize_stats("", {}); // requests were sent, and may be billed
+		}
+		throw InterruptException();
+	};
+	const double retry_budget_s = std::max<int64_t>(cfg.retry_budget_ms, 2 * (int64_t)cfg.timeout_ms) / 1000.0;
+	double gate_wait_s = 0;
 	for (int attempt = 0; attempt < max_attempts; attempt++) {
+		if (cancel && cancel()) {
+			throw_cancelled();
+		}
 		if (cfg.gate) {
-			cfg.gate->Acquire();
+			const double wait_from = elapsed();
+			if (!cfg.gate->Acquire(cancel)) {
+				throw_cancelled();
+			}
+			gate_wait_s += elapsed() - wait_from;
 		}
 		try {
 			last = transport(cfg.host, cfg.port, cfg.ssl, cfg.path, headers, body, cfg.timeout_ms);
@@ -2893,6 +3013,9 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 			}
 		}
 		attempts_run++;
+		if (!last.transport_ok && last.error_kind == "cancelled") {
+			throw_cancelled();
+		}
 		// Only a connect timeout is reported as "timeout" (a slow answer is "read"). On this machine a
 		// connect can only time out when nothing is listening: Windows does not refuse a closed
 		// loopback port at once but lets the SYN time out, so report both the same way.
@@ -2924,25 +3047,22 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 			retryable = false;
 		}
 		// A refused connection to a server on this machine will not fix itself in a second, and a
-		// malformed endpoint never will: do not make the user wait for retries.
-		if (!last.transport_ok && (last.error_kind == "invalid_endpoint" ||
+		// malformed endpoint never will: do not make the user wait for retries. An oversized answer would only be
+		// downloaded again.
+		if (!last.transport_ok && (last.error_kind == "invalid_endpoint" || last.error_kind == "too_large" ||
 		                           (last.error_kind == "connection" && DecideHostIsLoopback(cfg.host)))) {
 			retryable = false;
 		}
 		if (!retryable || attempt + 1 == max_attempts) {
 			break;
 		}
-		long wait_ms = std::min<long>(200L << attempt, 5000L);
-		if (!last.retry_after.empty()) {
-			try {
-				long ra = std::stol(last.retry_after) * 1000L;
-				if (ra >= 0) {
-					wait_ms = std::min(ra, 30000L);
-				}
-			} catch (...) {
-			}
+		const int64_t wait_ms = RetryWaitMs(attempt, last.retry_after);
+		if (elapsed() - gate_wait_s + wait_ms / 1000.0 >= retry_budget_s) {
+			break;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+		if (!SleepUnlessCancelled(wait_ms, cancel)) {
+			throw_cancelled();
+		}
 	}
 	if (!last.transport_ok) {
 		finalize_stats("", {});
@@ -2982,7 +3102,18 @@ vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg,
 
 DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemoteTarget &target,
                                        const string &function) {
-	// The opt-in comes first: it is the one thing every remote model needs, and a missing key
+	// The operator's switch comes before everything a session can set, and before any secret is read. It has no
+	// loopback exception in DuckDB, so there is none here.
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException(DecideMsg(
+		    function,
+		    "model '" + (target.registered_id.empty() ? target.wire_model : target.registered_id) +
+		        "' is called over HTTP, which is not allowed because enable_external_access is off (this includes "
+		        "servers on this machine)",
+		    "use a local model (SELECT model FROM decide_models() WHERE mode = 'local'), or start DuckDB with "
+		    "enable_external_access = true (it cannot be turned on again while the database is running)"));
+	}
+	// The opt-in comes next: it is the one thing every remote model needs, and a missing key
 	// should not be the first thing a user hits only to meet the gate right after.
 	Value allow_v;
 	bool allow = false;
@@ -3014,7 +3145,9 @@ vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &
 	auto cfg = DecideRemotePrepare(context, target, function);
 	DecideEvalStats stats;
 	try {
-		auto out = DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport(), &stats);
+		const std::function<bool()> cancel = [&context]() { return DecideInterrupted(context); };
+		auto out = DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport(cancel), &stats,
+		                                             cancel);
 		DecideRecordEvalStats(context, stats);
 		return out;
 	} catch (...) {
@@ -3025,7 +3158,8 @@ vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &
 	}
 }
 
-void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
+void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs, const std::function<bool()> &is_interrupted,
+                         const std::function<DecideHttpPost()> &transport_factory) {
 	if (jobs.empty()) {
 		return;
 	}
@@ -3038,20 +3172,39 @@ void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
 		job.cfg.gate = DecideSharedGate(job.cfg.host, job.cfg.port, job.cfg.api_key, limit);
 	}
 	std::atomic<size_t> next {0};
-	std::atomic<bool> failed {false};
+	std::atomic<size_t> first_failed {jobs.size()}; // lowest index of a failed job
+	std::atomic<bool> interrupted {false};          // a job was stopped by is_interrupted
 	auto worker = [&]() {
-		auto transport = DecideMakeHttplibTransport(); // this worker's connections
-		while (!failed.load()) {
-			const size_t i = next.fetch_add(1);
+		size_t i = 0; // the job this worker is on
+		const std::function<bool()> cancel = [&]() {
+			if (interrupted.load() || (is_interrupted && is_interrupted())) {
+				interrupted.store(true);
+				return true;
+			}
+			return first_failed.load() < i;
+		};
+		DecideHttpPost transport; // this worker's connections
+		while (!interrupted.load() && first_failed.load() == jobs.size()) {
+			i = next.fetch_add(1);
 			if (i >= jobs.size()) {
 				break;
 			}
 			try {
+				if (!transport) {
+					transport = transport_factory ? transport_factory() : DecideMakeHttplibTransport(cancel);
+				}
 				jobs[i].answers = DecideRemoteEvaluateWithTransport(jobs[i].cfg, *jobs[i].state, *jobs[i].questions,
-				                                                    transport, &jobs[i].stats);
+				                                                    transport, &jobs[i].stats, cancel);
+			} catch (const InterruptException &) {
+				if (first_failed.load() > i) { // not stopped by the failure of an earlier row
+					interrupted.store(true);
+				}
+				break;
 			} catch (...) {
 				jobs[i].error = std::current_exception();
-				failed.store(true);
+				size_t seen = first_failed.load();
+				while (i < seen && !first_failed.compare_exchange_weak(seen, i)) {
+				}
 			}
 		}
 	};
@@ -3067,6 +3220,9 @@ void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
 	worker();
 	for (auto &t : pool) {
 		t.join();
+	}
+	if (interrupted.load()) {
+		throw InterruptException();
 	}
 }
 
