@@ -23,6 +23,13 @@
 #include <openssl/ssl.h>
 #include <openssl/x509_vfy.h>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <pthread.h>
+#include <sys/socket.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -2110,12 +2117,85 @@ std::shared_ptr<DecideInflightGate> DecideSharedGate(const string &host, int por
 	return gate;
 }
 
+//--- SIGPIPE -----------------------------------------------------------------
+
+namespace {
+
+// Holds SIGPIPE back in this thread. OpenSSL writes without MSG_NOSIGNAL, so a connection that the server dropped
+// raises it, and that ends every program that does not ignore it: the DuckDB CLI, for one. It has to live as long as
+// the connection is used, destruction included. A signal that was already waiting, and the process's own handling,
+// stay as they are. macOS sends it to the whole process: there the sockets are told to raise none.
+class HoldSigpipe {
+public:
+#ifdef _WIN32
+	HoldSigpipe() = default;
+#else
+	HoldSigpipe() {
+		sigset_t waiting;
+		sigemptyset(&waiting);
+		sigpending(&waiting);
+		was_waiting = sigismember(&waiting, SIGPIPE) == 1;
+		sigemptyset(&sigpipe);
+		sigaddset(&sigpipe, SIGPIPE);
+		pthread_sigmask(SIG_BLOCK, &sigpipe, &before);
+	}
+	~HoldSigpipe() {
+		const auto saved_errno = errno;
+		sigset_t waiting;
+		sigemptyset(&waiting);
+		sigpending(&waiting);
+		if (!was_waiting && sigismember(&waiting, SIGPIPE) == 1) {
+			int which;
+			sigwait(&sigpipe, &which); // ours: taken out before the mask is as it was
+		}
+		pthread_sigmask(SIG_SETMASK, &before, nullptr);
+		errno = saved_errno;
+	}
+
+private:
+	sigset_t sigpipe, before;
+	bool was_waiting;
+#endif
+	HoldSigpipe(const HoldSigpipe &) = delete;
+	HoldSigpipe &operator=(const HoldSigpipe &) = delete;
+};
+
+void NoSigpipe(duckdb_httplib_openssl::Client &client) {
+#ifdef SO_NOSIGPIPE
+	client.set_socket_options([](socket_t sock) {
+		int on = 1;
+		::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	});
+#else
+	(void)client;
+#endif
+}
+
+// httplib ends a TLS session politely: it writes, and waits for the other side up to the read time-out. Whoever
+// discards a connection must not wait for a peer that is gone: with the read side shut, there is nothing to wait for.
+struct CloseConnection {
+	void operator()(duckdb_httplib_openssl::Client *client) const {
+		HoldSigpipe hold;
+		if (client->is_socket_open()) {
+#ifdef _WIN32
+			::shutdown(client->socket(), SD_RECEIVE);
+#else
+			::shutdown(client->socket(), SHUT_RD);
+#endif
+		}
+		delete client;
+	}
+};
+using ClientPtr = std::unique_ptr<duckdb_httplib_openssl::Client, CloseConnection>;
+
+} // namespace
+
 //--- Transport ---------------------------------------------------------------
 
 // Connections kept open between the requests of one worker (HTTP keep-alive): a chunk of rows pays the
 // TCP and TLS handshake once per worker instead of once per row. Not thread safe: one per worker.
 struct DecideConnections {
-	std::map<string, std::unique_ptr<duckdb_httplib_openssl::Client>> clients;
+	std::map<string, ClientPtr> clients;
 };
 
 static DecideHttpResponse DecideTransportFailure(duckdb_httplib_openssl::Error error) {
@@ -2152,6 +2232,7 @@ static DecideHttpPost DecideMakeHttplibTransport() {
 	auto connections = std::make_shared<DecideConnections>();
 	return [connections](const string &host, int port, bool ssl, const string &path, const DecideHeaderList &headers,
 	                     const string &body, int timeout_ms) -> DecideHttpResponse {
+		HoldSigpipe hold;
 		try {
 			duckdb_httplib_openssl::Headers h;
 			for (auto &kv : headers) {
@@ -2167,12 +2248,9 @@ static DecideHttpPost DecideMakeHttplibTransport() {
 				auto it = connections->clients.find(key);
 				const bool reused = it != connections->clients.end();
 				if (!reused) {
-					std::unique_ptr<duckdb_httplib_openssl::Client> cli;
-					if (ssl) {
-						cli = make_uniq<duckdb_httplib_openssl::Client>("https://" + host + ":" + std::to_string(port));
-					} else {
-						cli = make_uniq<duckdb_httplib_openssl::Client>(host, port);
-					}
+					ClientPtr cli(ssl ? new duckdb_httplib_openssl::Client("https://" + host + ":" + std::to_string(port))
+					                  : new duckdb_httplib_openssl::Client(host, port));
+					NoSigpipe(*cli);
 					ApplyProxyEnv(*cli, ssl, host);
 					if (!cli->is_valid()) {
 						DecideHttpResponse bad;
@@ -2361,6 +2439,13 @@ BioPtr RawConnect(bool ssl, const string &host, int port, int timeout_ms, Decide
 		result.error_kind = use_proxy ? "proxy" : "connection";
 		return nullptr;
 	}
+#ifdef SO_NOSIGPIPE
+	int fd = -1;
+	if (BIO_get_fd(conn.get(), &fd) >= 0 && fd >= 0) {
+		int on = 1;
+		::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	}
+#endif
 	if (use_proxy && ssl) {
 		const string connect_req = "CONNECT " + host + ":" + std::to_string(port) + " HTTP/1.1\r\nHost: " + host + ":" +
 		                           std::to_string(port) + "\r\n\r\n";
@@ -2453,6 +2538,7 @@ static DecideGetResult DecideRawGet(const string &url, int64_t range_from, int t
 		result.error_kind = "other";
 		return result;
 	}
+	HoldSigpipe hold; // declared first: freeing the BIO writes, too
 	try {
 		auto bio = RawConnect(ssl, host, port, timeout_ms, result);
 		if (!bio) {
@@ -2647,13 +2733,11 @@ DecideGetResult DecideHttpGet(const string &url, int64_t range_from, int timeout
 		result.error_kind = "invalid_endpoint";
 		return result;
 	}
+	HoldSigpipe hold;
 	try {
-		std::unique_ptr<duckdb_httplib_openssl::Client> cli;
-		if (ssl) {
-			cli = make_uniq<duckdb_httplib_openssl::Client>("https://" + host + ":" + std::to_string(port));
-		} else {
-			cli = make_uniq<duckdb_httplib_openssl::Client>(host, port);
-		}
+		ClientPtr cli(ssl ? new duckdb_httplib_openssl::Client("https://" + host + ":" + std::to_string(port))
+		                  : new duckdb_httplib_openssl::Client(host, port));
+		NoSigpipe(*cli);
 		ApplyProxyEnv(*cli, ssl, host);
 		if (!cli->is_valid()) {
 			result.error = ssl ? "invalid HTTPS endpoint" : "invalid HTTP endpoint";

@@ -6,6 +6,9 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
+
 ## [2026.12.22] - 2026-12-20
 
 ### Added

@@ -81,6 +81,9 @@ test_release_internal:
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_taxonomy.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_plot.test"
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/release/test/unittest --test-dir "$(PROJ_DIR)" "[anofox_decide]"
+ifneq ($(OS),Windows_NT)
+	$(DECIDE_OFFLINE_ENV) python3 scripts/broken_tls_test.py ./$(BUILD_ROOT)/release/duckdb
+endif
 
 test_debug_internal:
 	$(DECIDE_OFFLINE_ENV) ./$(BUILD_ROOT)/debug/test/unittest --test-dir "$(PROJ_DIR)" "test/sql/decide_contract.test"
