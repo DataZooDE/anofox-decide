@@ -3,7 +3,7 @@
 #include "anofox_decide_extension.hpp"
 #include "anofox_decide_banner.hpp"
 #include "decide_registration.hpp"
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -99,6 +99,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 		}
 	}
 
+	// Before any event: none is sent while enable_external_access is false.
+	FollowExternalAccess(loader.GetDatabaseInstance());
 	auto &telemetry = PostHogTelemetry::Instance();
 	telemetry.SetEnabled(telemetry_enabled);
 

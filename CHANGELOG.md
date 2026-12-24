@@ -10,6 +10,7 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ### Changed
 - **Breaking: `enable_external_access = false` blocks every remote model**, a server on this machine included. Until now it only stopped downloads.
+- Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no longer ends the process.
 - **A timeout is no longer retried**, because the provider may have billed the request: the error comes after one timeout instead of four. A request whose answer was lost on the way is sent at most once more.
 - `anofox_decide_max_concurrency` holds for all queries of the process that use the same endpoint and key, `decide_table` and `decide_sql` included. The smallest value holds. After a `429`, all of them slow down.
 - A proxy without `http://` in its address is used, and a SOCKS proxy is an error. Both were ignored, and the request went out directly.
