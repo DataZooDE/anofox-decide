@@ -83,5 +83,9 @@ string DecideCleanExceptionMessage(const std::exception &e) {
 	return msg;
 }
 
+bool DecideIsAccessRefused(const std::exception &e) {
+	return ErrorData(e).Type() == ExceptionType::PERMISSION;
+}
+
 } // namespace anofox
 } // namespace duckdb
