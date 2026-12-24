@@ -1,6 +1,6 @@
 # Moving Decide to datazoo-http
 
-Status: proposed. The questions of section 8 are open.
+Status: accepted, in work. Section 8 has the decisions.
 
 Decide has two HTTP clients of its own: one on httplib for models, one on raw OpenSSL for downloads. This document says what
 depends on them, what replaces them, and what a user will notice.
@@ -199,21 +199,22 @@ TLS errors or a wrong sha256); 6 redirects; a Gemini refusal as an answer. The l
    does not hold while another query of the same key announces 8.
 4. Optional: time-outs per request instead of per transport. Otherwise one transport and pool per value of the setting.
 
-## 8. Open questions
+## 8. Decisions
 
-1. **Repeats that may be paid twice.** Recommendation: the table of section 4 (time-out: none, lost answer: one).
-2. **`enable_external_access = false` and servers on this machine.** Recommendation: blocked too. The decision says every request,
-   and an exception for loopback would open every local service to a restricted session.
-3. **Telemetry.** It has its own httplib client on a thread that does not block signals, so by reading it can still end the
-   process, and it ignores `enable_external_access`. Recommendation: fix both in its own repository, for all extensions at once.
-   Until then the crash is not fully gone; users can switch telemetry off.
-4. **A proxy address that cannot be used** (SOCKS). Recommendation: an error that names the variable without its value. An address
-   without a scheme is taken as http, as curl does.
-5. **Meaning of `anofox_decide_timeout_ms`.** Recommendation: keep it per wait, and correct the documentation. A limit for the whole
-   request would break long answers that arrive steadily.
-6. **Keeping paid answers when a statement fails.** Recommendation: a separate feature later (a cache the user switches on).
-7. **De-duplication in join, check and taxonomy** (section 5) **and billed `EXPLAIN`** (section 2). Recommendation: fix the first in a
-   commit of its own after the move, document the second now.
+1. **Repeats that may be paid twice.** A time-out is not repeated, an answer that was lost on the way at most once. 429, 503 and 529,
+   500, 502 and 504, and "never connected" are repeated up to `max_retries` (section 4).
+2. **`enable_external_access = false` blocks servers on this machine too.** An exception for loopback would open every local service
+   to a restricted session.
+3. **Telemetry is not part of this move.** It has its own httplib client on a thread that does not block signals, so by reading it can
+   still end the process, and it ignores `enable_external_access`. Both belong in its own repository. Until then the crash is not
+   fully gone; users can switch telemetry off.
+4. **A proxy address that cannot be used** (SOCKS) is an error that names the variable without its value. An address without a scheme
+   is taken as http, as curl does.
+5. **`anofox_decide_timeout_ms` stays a limit per wait**; the documentation is corrected. A limit for the whole request would break
+   long answers that arrive steadily.
+6. **Keeping paid answers when a statement fails** is a separate feature for later (a cache the user switches on).
+7. **De-duplication in join, check and taxonomy** (section 5) is fixed in a commit of its own after the move. **Billed `EXPLAIN`**
+   (section 2) is documented.
 
 ## 9. Order of work
 
