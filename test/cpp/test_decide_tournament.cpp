@@ -30,6 +30,9 @@ namespace {
 
 // A System One server whose choice questions take 2 to `cap` options. The option with the highest `weight` wins; weights
 // are normalized to probabilities. Yes/no questions are answered by `yes`.
+//! How long a server holds each request where requests have to overlap: longer than a slow machine needs for a new connection.
+constexpr int kHoldMs = 250;
+
 class CappedServer {
 public:
 	using WeightFn = std::function<double(const std::string &state, const std::string &question, const std::string &option)>;
@@ -297,7 +300,7 @@ TEST_CASE("DecideChooseTournament finds the winner wherever it is, within the op
 TEST_CASE("the groups of a round go out together; two rounds of groups for 401 options", "[anofox_decide][tournament]") {
 	CappedServer server([](const std::string &, const std::string &, const std::string &option) {
 		return option == "opt400" ? 19.0 : 1.0;
-	}, 20, 30);
+	}, 20, kHoldMs);
 	Fixture fx;
 	fx.Register(server);
 	auto result = DecideChooseTournament(*fx.con.context, fx.Entry("capped"), "state", "Which one?", Options(401), false, "test");
@@ -415,7 +418,7 @@ TEST_CASE("the max_options register option is validated", "[anofox_decide][tourn
 
 TEST_CASE("decide_sql selects among more tables than one question may carry", "[anofox_decide][tournament][decide_sql]") {
 	for (int n : {21, 25, 49}) {
-		CappedServer server(Prefer("zz_target"), 20, 10);
+		CappedServer server(Prefer("zz_target"), 20, kHoldMs);
 		Fixture fx;
 		fx.Register(server);
 		for (int i = 0; i + 1 < n; i++) {
@@ -646,7 +649,7 @@ TEST_CASE("decide_map maps onto targets with more columns than one question may 
 TEST_CASE("decide_classify_tree takes nodes with more children than one question may carry",
           "[anofox_decide][tournament][decide_taxonomy]") {
 	for (int n : {21, 25, 49}) {
-		CappedServer server(Prefer("best", "second"), 20, 5);
+		CappedServer server(Prefer("best", "second"), 20, kHoldMs);
 		Fixture fx;
 		fx.Register(server);
 		// 'best' and 'second' are neighbours: the beam needs both of them out of one group.
