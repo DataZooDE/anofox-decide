@@ -117,17 +117,30 @@ TEST_CASE("remote response parser reads noul and choice answers", "[anofox_decid
 }
 
 TEST_CASE("remote retry policy distinguishes transient from fatal", "[anofox_decide][remote]") {
-	REQUIRE(DecideStatusRetryable(429));
-	REQUIRE(DecideStatusRetryable(529));
-	REQUIRE(DecideStatusRetryable(500));
-	REQUIRE(DecideStatusRetryable(502));
-	REQUIRE(DecideStatusRetryable(503));
-	REQUIRE(DecideStatusRetryable(504));
-	REQUIRE_FALSE(DecideStatusRetryable(200));
-	REQUIRE_FALSE(DecideStatusRetryable(400));
-	REQUIRE_FALSE(DecideStatusRetryable(401));
-	REQUIRE_FALSE(DecideStatusRetryable(403));
-	REQUIRE_FALSE(DecideStatusRetryable(422));
+	DecideRemoteConfig cfg;
+	cfg.host = "127.0.0.1";
+	cfg.port = 9;
+	cfg.ssl = false;
+	cfg.model = "m";
+	cfg.max_retries = 1;
+	cfg.allow_remote = true;
+	const auto asked = [&](int status) {
+		int calls = 0;
+		FakePost post = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &, int) {
+			calls++;
+			return FakeReply {true, status, "{}", "", "0"};
+		};
+		REQUIRE_THROWS(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, post));
+		return calls;
+	};
+	for (int status : {429, 500, 502, 503, 504, 529}) {
+		INFO(status);
+		REQUIRE(asked(status) == 2);
+	}
+	for (int status : {301, 400, 401, 403, 404, 422, 501}) {
+		INFO(status);
+		REQUIRE(asked(status) == 1);
+	}
 }
 
 TEST_CASE("remote evaluate retries transient failures over injected transport", "[anofox_decide][remote]") {

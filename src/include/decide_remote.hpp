@@ -277,8 +277,6 @@ vector<DecideQuestion> DecideParseManyQuestions(const string &json_arg, idx_t ma
 string DecideBuildManyResultJson(const string &model, const vector<DecideQuestion> &questions,
                                  const vector<DecideAnswer> &answers);
 
-// Retry policy: 429/529 per the API docs plus transient 5xx.
-bool DecideStatusRetryable(int status);
 
 // Trusted-deployment endpoint hardening (pure; tested): the TYPESAFE_API_KEY
 // env key attaches only to the default host (an explicit session key works

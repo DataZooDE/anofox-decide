@@ -419,7 +419,7 @@ TEST_CASE("decide_classify_tree beam search computes exact conditional product, 
 	    "SELECT row_id, leaf_id, leaf_label, path, path_ids, confidence, level_probs, abstained, "
 	    "runner_up_path, runner_up_confidence "
 	    "FROM decide_classify_tree('tickets', 'text', 'tax', beam_width := 2, min_confidence := 0.30, model := 'mock_tax')");
-	INFO(res->GetError());
+	INFO((res->HasError() ? res->GetError() : ""));
 	REQUIRE(!res->HasError());
 	REQUIRE(res->RowCount() == 1);
 	REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "T1");
@@ -474,7 +474,7 @@ TEST_CASE("decide_classify_tree early abstention and refusal handling", "[anofox
 		auto res = con.Query(
 		    "SELECT leaf_id, path, confidence, abstained FROM decide_classify_tree("
 		    "'tickets', 'text', 'tax', beam_width := 1, min_confidence := 0.60, model := 'mock_tax')");
-		INFO(res->GetError());
+		INFO((res->HasError() ? res->GetError() : ""));
 		REQUIRE(!res->HasError());
 		REQUIRE(res->RowCount() == 1);
 		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "billing");
@@ -517,7 +517,7 @@ TEST_CASE("decide_classify_tree early abstention and refusal handling", "[anofox
 		auto res = con.Query(
 		    "SELECT leaf_id, path, confidence, abstained FROM decide_classify_tree("
 		    "'tickets', 'text', 'tax', beam_width := 2, min_confidence := 0.40, model := 'mock_tax')");
-		INFO(res->GetError());
+		INFO((res->HasError() ? res->GetError() : ""));
 		REQUIRE(!res->HasError());
 		REQUIRE(res->RowCount() == 1);
 		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "login");
@@ -547,7 +547,7 @@ TEST_CASE("decide_classify_tree early abstention and refusal handling", "[anofox
 		auto res = con.Query(
 		    "SELECT leaf_id, confidence, abstained FROM decide_classify_tree("
 		    "'tickets', 'text', 'tax', beam_width := 1, min_confidence := 0.50, model := 'mock_tax')");
-		INFO(res->GetError());
+		INFO((res->HasError() ? res->GetError() : ""));
 		REQUIRE(!res->HasError());
 		REQUIRE(res->RowCount() == 1);
 		REQUIRE(duckdb_compat::ResultValue(*res, 0, 0).ToString() == "billing");
@@ -646,7 +646,7 @@ TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection,
 		}
 
 		auto stats = con.Query("SELECT scope, batches, questions FROM decide_stats() WHERE scope = 'last_query'");
-		INFO(stats->GetError());
+		INFO((stats->HasError() ? stats->GetError() : ""));
 		REQUIRE(!stats->HasError());
 		REQUIRE(stats->RowCount() >= 1);
 		REQUIRE(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() >= 1);

@@ -21,7 +21,6 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
-#include <thread>
 #include <unordered_map>
 #include <chrono>
 #include <cstdlib>
@@ -1079,12 +1078,6 @@ string DecideBuildManyResultJson(const string &model, const vector<DecideQuestio
 	string body(out, len);
 	free(out);
 	return body;
-}
-
-//--- Retry policy ------------------------------------------------------------
-
-bool DecideStatusRetryable(int status) {
-	return status == 429 || status == 529 || status == 500 || status == 502 || status == 503 || status == 504;
 }
 
 //--- Config ------------------------------------------------------------------
