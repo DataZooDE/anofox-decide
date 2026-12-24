@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "decide_http.hpp"
+
 #include "duckdb/common/common.hpp"
 
 namespace duckdb {
@@ -47,12 +49,14 @@ vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const Dec
 //! Checks `plugin_path` against the sidecar next to it (fetching the sidecar when absent). Throws IOException
 //! and deletes the plugin on EVERY failure (a mismatch, a sidecar that does not name it, a sidecar that cannot be
 //! fetched), so nothing unverified stays where a later call would load it.
-void DecideVerifyPluginDigest(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms);
+void DecideVerifyPluginDigest(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms,
+                                const DecideQueryScope &query);
 
 //! The same check for bytes held under another name (`candidate`, the quarantined download), vouched for by the
 //! sidecar of `plugin_path`. Deletes both `candidate` and `plugin_path` on any failure.
 void DecideVerifyPluginDigestOf(const DecideRuntimeArtifact &artifact, const string &candidate,
-                                const string &plugin_path, int timeout_ms);
+                                const string &plugin_path, int timeout_ms,
+                                const DecideQueryScope &query);
 
 //! TEST HOOK, never called by the extension: the release download root the plugin URLs are built from, so a
 //! loopback server can stand in for GitHub. Empty restores the default.

@@ -172,12 +172,13 @@ TEST_CASE("remote 200 with an error body instead of answers shows the server's m
 TEST_CASE("remote timeout: says how long it waited and how to change it", "[anofox_decide][remote][http]") {
 	LoopbackServer server({200, "{}", "application/json", "", 2500});
 	auto cfg = Cfg(server.port);
-	cfg.max_retries = 0;
+	cfg.max_retries = 3;
 	cfg.timeout_ms = 1000;
 	auto msg = Run(cfg);
 	REQUIRE_THAT(msg, Contains("did not answer within 1000 ms"));
 	REQUIRE_THAT(msg, Contains("SET anofox_decide_timeout_ms = 60000;"));
-	REQUIRE_THAT(msg, Contains("SET anofox_decide_max_retries = 0;"));
+	REQUIRE_THAT(msg, !Contains("max_retries")); // a time-out is not repeated: the request may have been billed
+	REQUIRE(server.hits == 1);
 }
 
 TEST_CASE("remote connection refused on loopback: start the server, and do not retry", "[anofox_decide][remote][http]") {

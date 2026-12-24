@@ -28,7 +28,7 @@ template <class RESULT>
 #define REQUIRE_NO_FAIL(x)                                                                                             \
 	do {                                                                                                               \
 		auto &nf_result = Res(x);                                                                                      \
-		INFO(nf_result.GetError());                                                                                    \
+		INFO((nf_result.HasError() ? nf_result.GetError() : ""));                                                                                    \
 		REQUIRE(!nf_result.HasError());                                                                                \
 	} while (0)
 

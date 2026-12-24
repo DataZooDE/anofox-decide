@@ -793,7 +793,7 @@ static string BatchRequestKey(const DecideBatchRequest &request) {
 	key += request.state;
 	for (auto &q : request.questions) {
 		key += '\x1e';
-		key += q.id;
+		key += request.ids_are_numbers ? string() : q.id;
 		key += '\x1f';
 		key += q.kind;
 		key += '\x1f';
@@ -910,7 +910,9 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			ApplyCalibration(entry, answers[k]);
 		}
 	}
-	DecideRemoteRunJobs(jobs);
+	if (!jobs.empty()) {
+		DecideRemoteRunJobs(jobs, DecideModelQuery(context, function, requests[firsts[job_unique[0]]].entry.id));
+	}
 	for (idx_t j = 0; j < jobs.size(); j++) {
 		if (jobs[j].stats.batches > 0 || jobs[j].stats.http_requests > 0) {
 			const auto &entry = requests[firsts[job_unique[j]]].entry;
@@ -932,6 +934,9 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 	}
 	for (idx_t i = 0; i < n; i++) {
 		out[i] = answers[unique_of[i]];
+		for (idx_t q = 0; requests[i].ids_are_numbers && q < out[i].size() && q < requests[i].questions.size(); q++) {
+			out[i][q].id = requests[i].questions[q].id;
+		}
 	}
 	return out;
 }

@@ -1,16 +1,15 @@
 // DecideRemote — TypeSafe System One remote provider.
 //
-// The ONLY translation unit that includes DuckDB's bundled cpp-httplib and
-// yyjson, so their implementations compile exactly once (see decide_remote.hpp).
+// The only translation unit that includes yyjson together with the wire formats (see decide_remote.hpp). Requests go out through
+// decide_http.cpp.
 
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#include "httplib.hpp"
-#include "duckdb_compat/httplib.hpp"
 #include "duckdb_compat/dispatch.hpp"
 #include "yyjson.hpp"
 
 #include "decide_errors.hpp"
 #include "decide_remote.hpp"
+
+#include "datazoo/http/redactor.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/exception.hpp"
@@ -18,17 +17,10 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
-#include <openssl/bio.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-#include <openssl/x509_vfy.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstring>
-#include <map>
-#include <thread>
 #include <unordered_map>
 #include <chrono>
 #include <cstdlib>
@@ -1088,110 +1080,6 @@ string DecideBuildManyResultJson(const string &model, const vector<DecideQuestio
 	return body;
 }
 
-//--- Retry policy ------------------------------------------------------------
-
-bool DecideStatusRetryable(int status) {
-	return status == 429 || status == 529 || status == 500 || status == 502 || status == 503 || status == 504;
-}
-
-static string TrimSpaces(const string &s) {
-	size_t b = s.find_first_not_of(" \t");
-	if (b == string::npos) {
-		return "";
-	}
-	size_t e = s.find_last_not_of(" \t");
-	return s.substr(b, e - b + 1);
-}
-
-bool DecideProxyBypass(const string &no_proxy_list, const string &target_host) {
-	if (target_host == "localhost" || target_host == "127.0.0.1" || target_host == "::1") {
-		return true;
-	}
-	size_t pos = 0;
-	while (pos <= no_proxy_list.size()) {
-		auto comma = no_proxy_list.find(',', pos);
-		string entry = TrimSpaces(no_proxy_list.substr(pos, comma == string::npos ? string::npos : comma - pos));
-		if (!entry.empty()) {
-			if (entry == "*") {
-				return true;
-			}
-			if (entry == target_host) {
-				return true;
-			}
-			if (entry[0] == '.' && target_host.size() > entry.size() &&
-			    target_host.compare(target_host.size() - entry.size(), entry.size(), entry) == 0) {
-				return true;
-			}
-		}
-		if (comma == string::npos) {
-			break;
-		}
-		pos = comma + 1;
-	}
-	return false;
-}
-
-bool DecideParseProxy(const string &proxy_url, string &host_out, int &port_out) {
-	string rest;
-	if (proxy_url.rfind("http://", 0) == 0) {
-		rest = proxy_url.substr(7);
-	} else if (proxy_url.rfind("https://", 0) == 0) {
-		rest = proxy_url.substr(8);
-	} else {
-		return false;
-	}
-	auto slash = rest.find('/');
-	rest = rest.substr(0, slash);
-	if (rest.empty() || rest.find(' ') != string::npos) {
-		return false;
-	}
-	auto colon = rest.rfind(':');
-	if (colon != string::npos) {
-		host_out = rest.substr(0, colon);
-		try {
-			port_out = std::stoi(rest.substr(colon + 1));
-		} catch (...) {
-			return false;
-		}
-		if (host_out.empty() || port_out <= 0 || port_out > 65535) {
-			return false;
-		}
-	} else {
-		host_out = rest;
-		port_out = 80;
-	}
-	return true;
-}
-
-static const char *ProxyEnv(const char *upper, const char *lower) {
-	const char *v = std::getenv(upper);
-	if (v && *v) {
-		return v;
-	}
-	v = std::getenv(lower);
-	return (v && *v) ? v : nullptr;
-}
-
-template <typename ClientT>
-static void ApplyProxyEnv(ClientT &cli, bool ssl, const string &target_host) {
-	const char *no_proxy = ProxyEnv("NO_PROXY", "no_proxy");
-	if (DecideProxyBypass(no_proxy ? no_proxy : "", target_host)) {
-		return;
-	}
-	const char *proxy = ssl ? ProxyEnv("HTTPS_PROXY", "https_proxy") : ProxyEnv("HTTP_PROXY", "http_proxy");
-	if (!proxy) {
-		proxy = ProxyEnv("ALL_PROXY", "all_proxy");
-	}
-	if (!proxy) {
-		return;
-	}
-	string host;
-	int port = 0;
-	if (DecideParseProxy(proxy, host, port)) {
-		cli.set_proxy(host, port);
-	}
-}
-
 //--- Config ------------------------------------------------------------------
 
 // A path may carry {model} (the wire model) and {account_id} (Cloudflare: the model's account_id option, else
@@ -1317,6 +1205,20 @@ DecideResolvedKey DecideResolveTargetKey(ClientContext &context, const DecideRem
 	return DecideResolveServiceKey(context, target.provider, host, target.key_env);
 }
 
+//! The path is sent as it is written; what cannot be in a request line is encoded.
+static string EncodePath(const string &path) {
+	static const char digits[] = "0123456789ABCDEF";
+	string out;
+	for (unsigned char c : path) {
+		if (c <= 0x20 || c >= 0x7f || c == '#') {
+			out += {'%', digits[c >> 4], digits[c & 15]};
+		} else {
+			out += (char)c;
+		}
+	}
+	return out;
+}
+
 DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemoteTarget &target,
                                        const string &function) {
 	auto profile = DecideFindRemoteProfile(target.provider);
@@ -1366,6 +1268,7 @@ DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemot
 	// The URL path may carry the Cloudflare account id: the model's option, else the matching secret's
 	// ACCOUNT_ID, else CLOUDFLARE_ACCOUNT_ID. Checked before the key, so a missing id is reported first.
 	ExpandPathTemplate(target, cfg, function, resolved.account_id);
+	cfg.path = EncodePath(cfg.path);
 	if (cfg.api_key.empty() && !profile->requires_key) {
 		// Keyless server (e.g. a local strands-decider): no Authorization header.
 		cfg.send_auth = false;
@@ -1375,7 +1278,7 @@ DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemot
 	}
 	Value timeout_v;
 	if (context.TryGetCurrentSetting("anofox_decide_timeout_ms", timeout_v) && !timeout_v.IsNull()) {
-		cfg.timeout_ms = (int)BigIntValue::Get(timeout_v.DefaultCastAs(LogicalType::BIGINT));
+		cfg.timeout_ms = (int)std::min<int64_t>(BigIntValue::Get(timeout_v.DefaultCastAs(LogicalType::BIGINT)), 24 * 60 * 60 * 1000);
 	}
 	Value retries_v;
 	if (context.TryGetCurrentSetting("anofox_decide_max_retries", retries_v) && !retries_v.IsNull()) {
@@ -1992,7 +1895,7 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		info.user_error = false;
 		what = who + " timed out (HTTP " + std::to_string(status) + ")" + AttemptsPhrase(attempts, elapsed_s) + srv;
 		fix = "retry later, or give slow models more time: SET anofox_decide_timeout_ms = " +
-		      std::to_string(std::max(60000, cfg.timeout_ms * 2)) + ";";
+		      std::to_string(std::max<int64_t>(60000, int64_t(cfg.timeout_ms) * 2)) + ";";
 	} else if (status >= 500) {
 		info.user_error = false;
 		what = who + " had a server error (HTTP " + std::to_string(status) + ")" + AttemptsPhrase(attempts, elapsed_s) +
@@ -2035,14 +1938,17 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 		what = who + " did not answer within " + std::to_string(cfg.timeout_ms) + " ms" +
 		       AttemptsPhrase(attempts, elapsed_s);
 		fix = "give a slow model more time: SET anofox_decide_timeout_ms = " +
-		      std::to_string(std::max(60000, cfg.timeout_ms * 2)) +
-		      "; or fail fast with SET anofox_decide_max_retries = 0;";
+		      std::to_string(std::max<int64_t>(60000, int64_t(cfg.timeout_ms) * 2)) +
+		      (attempts > 1 ? "; or fail fast with SET anofox_decide_max_retries = 0;" : ";");
+	} else if (kind == "too_large") {
+		what = who + " sent too much (" + response.transport_error + ")";
+		fix = "check the endpoint and path in SELECT * FROM decide_models()";
 	} else if (kind == "tls") {
 		what = "the secure connection to " + HostPort(cfg) + " failed (" + response.transport_error + ")";
 		fix = "check the system CA certificates and any proxy that intercepts HTTPS; plain http:// is only allowed "
 		      "for servers on this machine";
 	} else if (kind == "proxy") {
-		what = "connecting to " + HostPort(cfg) + " through the proxy failed";
+		what = "connecting to " + HostPort(cfg) + " through the proxy failed (" + response.transport_error + ")" + AttemptsPhrase(attempts, elapsed_s);
 		fix = "check HTTPS_PROXY / HTTP_PROXY / NO_PROXY (localhost is never proxied)";
 	} else {
 		what = who + " could not be reached (" + response.transport_error + ")" + AttemptsPhrase(attempts, elapsed_s);
@@ -2050,667 +1956,6 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 	}
 	info.message = DecideMsg(cfg.function, what, fix);
 	return info;
-}
-
-//--- In-flight limiter --------------------------------------------------------
-
-DecideInflightGate::DecideInflightGate(int limit_p) : limit(std::max(1, limit_p)) {
-}
-
-void DecideInflightGate::Acquire() {
-	std::unique_lock<std::mutex> guard(lock);
-	cv.wait(guard, [&]() { return inflight < limit; });
-	inflight++;
-}
-
-void DecideInflightGate::Release() {
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		inflight--;
-	}
-	cv.notify_one();
-}
-
-void DecideInflightGate::Throttle() {
-	std::lock_guard<std::mutex> guard(lock);
-	const auto now = std::chrono::steady_clock::now();
-	if (throttled && now - last_throttle < std::chrono::seconds(1)) {
-		return;
-	}
-	throttled = true;
-	last_throttle = now;
-	limit = std::max(1, limit / 2);
-}
-
-int DecideInflightGate::Limit() {
-	std::lock_guard<std::mutex> guard(lock);
-	return limit;
-}
-
-void DecideInflightGate::Cap(int cap) {
-	std::lock_guard<std::mutex> guard(lock);
-	limit = std::max(1, std::min(limit, cap));
-}
-
-std::shared_ptr<DecideInflightGate> DecideSharedGate(const string &host, int port, const string &api_key, int limit) {
-	static std::mutex registry_lock;
-	static std::unordered_map<string, std::weak_ptr<DecideInflightGate>> registry;
-	// The key is hashed so that the registry never holds it in clear text.
-	const string id = host + ":" + std::to_string(port) + "#" + std::to_string(std::hash<string> {}(api_key));
-	std::lock_guard<std::mutex> guard(registry_lock);
-	for (auto it = registry.begin(); it != registry.end();) { // drop gates nobody holds any more
-		it = it->second.expired() ? registry.erase(it) : std::next(it);
-	}
-	if (auto gate = registry[id].lock()) {
-		gate->Cap(limit);
-		return gate;
-	}
-	auto gate = std::make_shared<DecideInflightGate>(limit);
-	registry[id] = gate;
-	return gate;
-}
-
-//--- Transport ---------------------------------------------------------------
-
-// Connections kept open between the requests of one worker (HTTP keep-alive): a chunk of rows pays the
-// TCP and TLS handshake once per worker instead of once per row. Not thread safe: one per worker.
-struct DecideConnections {
-	std::map<string, std::unique_ptr<duckdb_httplib_openssl::Client>> clients;
-};
-
-static DecideHttpResponse DecideTransportFailure(duckdb_httplib_openssl::Error error) {
-	DecideHttpResponse out;
-	out.transport_error = duckdb_httplib_openssl::to_string(error);
-	switch (error) {
-	case duckdb_httplib_openssl::Error::Connection:
-		out.error_kind = "connection";
-		break;
-	case duckdb_httplib_openssl::Error::ConnectionTimeout:
-		out.error_kind = "timeout";
-		break;
-	case duckdb_httplib_openssl::Error::Read:
-	case duckdb_httplib_openssl::Error::Write:
-		out.error_kind = "read";
-		break;
-	case duckdb_httplib_openssl::Error::SSLConnection:
-	case duckdb_httplib_openssl::Error::SSLLoadingCerts:
-	case duckdb_httplib_openssl::Error::SSLServerVerification:
-	case duckdb_httplib_openssl::Error::SSLServerHostnameVerification:
-		out.error_kind = "tls";
-		break;
-	case duckdb_httplib_openssl::Error::ProxyConnection:
-		out.error_kind = "proxy";
-		break;
-	default:
-		out.error_kind = "other";
-		break;
-	}
-	return out;
-}
-
-static DecideHttpPost DecideMakeHttplibTransport() {
-	auto connections = std::make_shared<DecideConnections>();
-	return [connections](const string &host, int port, bool ssl, const string &path, const DecideHeaderList &headers,
-	                     const string &body, int timeout_ms) -> DecideHttpResponse {
-		try {
-			duckdb_httplib_openssl::Headers h;
-			for (auto &kv : headers) {
-				h.emplace(kv.first, kv.second);
-			}
-			const int secs = std::max(1, timeout_ms / 1000);
-			const long usecs = (long)(timeout_ms % 1000) * 1000;
-			const string key = string(ssl ? "https://" : "http://") + host + ":" + std::to_string(port) + "/" +
-			                   std::to_string(timeout_ms);
-			// A reused connection may have been closed by the server while it sat idle; a failure on one
-			// is retried once on a fresh connection and never reaches the caller's retry accounting.
-			for (int fresh = 0; fresh < 2; fresh++) {
-				auto it = connections->clients.find(key);
-				const bool reused = it != connections->clients.end();
-				if (!reused) {
-					std::unique_ptr<duckdb_httplib_openssl::Client> cli;
-					if (ssl) {
-						cli = make_uniq<duckdb_httplib_openssl::Client>("https://" + host + ":" + std::to_string(port));
-					} else {
-						cli = make_uniq<duckdb_httplib_openssl::Client>(host, port);
-					}
-					ApplyProxyEnv(*cli, ssl, host);
-					if (!cli->is_valid()) {
-						DecideHttpResponse bad;
-						bad.transport_error = ssl ? "invalid HTTPS endpoint" : "invalid HTTP endpoint";
-						bad.error_kind = "invalid_endpoint";
-						return bad;
-					}
-					cli->set_keep_alive(true);
-					// Never follow a redirect: httplib strips Authorization on a cross-host hop, but not
-					// x-goog-api-key. A 3xx comes back as an HTTP error instead.
-					cli->set_follow_location(false);
-					cli->set_connection_timeout(secs, usecs);
-					cli->set_read_timeout(secs, usecs);
-					cli->set_write_timeout(secs, usecs);
-					it = connections->clients.emplace(key, std::move(cli)).first;
-				}
-				auto res = it->second->Post(path.c_str(), h, body, "application/json");
-				if (res) {
-					DecideHttpResponse out;
-					out.transport_ok = true;
-					out.status = res->status;
-					out.body = res->body;
-					out.retry_after = res->get_header_value("Retry-After", "");
-					if (res->get_header_value("Connection", "") == "close") {
-						connections->clients.erase(key);
-					}
-					return out;
-				}
-				connections->clients.erase(key);
-				const auto error = res.error();
-				const bool stale = reused && (error == duckdb_httplib_openssl::Error::Read ||
-				                              error == duckdb_httplib_openssl::Error::Write ||
-				                              error == duckdb_httplib_openssl::Error::Connection);
-				if (!stale || fresh == 1) {
-					return DecideTransportFailure(error);
-				}
-			}
-			return DecideTransportFailure(duckdb_httplib_openssl::Error::Unknown);
-		} catch (const std::exception &e) {
-			DecideHttpResponse bad;
-			bad.transport_error = e.what();
-			bad.error_kind = "other";
-			return bad;
-		}
-	};
-}
-
-
-//--- Streaming GET (decide_download) -------------------------------------------
-// One GET of a large file through the same bundled httplib + OpenSSL and proxy handling as the
-// providers. Redirects are not followed here (the caller follows them, so it can enforce its own
-// limits); the body is handed to `on_data` as it arrives.
-
-static bool DecideSplitUrl(const string &url, bool &ssl, string &host, int &port, string &path) {
-	string rest;
-	if (url.compare(0, 8, "https://") == 0) {
-		ssl = true;
-		port = 443;
-		rest = url.substr(8);
-	} else if (url.compare(0, 7, "http://") == 0) {
-		ssl = false;
-		port = 80;
-		rest = url.substr(7);
-	} else {
-		return false;
-	}
-	auto slash = rest.find('/');
-	string authority = slash == string::npos ? rest : rest.substr(0, slash);
-	path = slash == string::npos ? "/" : rest.substr(slash);
-	auto colon = authority.rfind(':');
-	if (colon != string::npos && authority.find(']') == string::npos) {
-		host = authority.substr(0, colon);
-		try {
-			port = std::stoi(authority.substr(colon + 1));
-		} catch (...) {
-			return false;
-		}
-	} else {
-		host = authority;
-	}
-	return !host.empty() && port > 0 && port <= 65535;
-}
-
-// --- Raw GET for URLs that carry a query string ---------------------------------------------------------------
-// Hugging Face redirects to a signed CDN URL whose query string must reach the server byte for byte and in the
-// original order (the signature policy is matched against it). httplib re-parses every query into a sorted map
-// and re-encodes it, which the CDN answers with HTTP 403, so these hops use a small client over OpenSSL BIOs:
-// same CA roots (system store on Windows, /etc/ssl/cert.pem on macOS, OpenSSL's defaults elsewhere), same
-// proxy environment (CONNECT for https), hostname verification on.
-
-namespace {
-
-struct BioDeleter {
-	void operator()(BIO *b) const {
-		if (b) {
-			BIO_free_all(b);
-		}
-	}
-};
-using BioPtr = std::unique_ptr<BIO, BioDeleter>;
-
-struct SslCtxDeleter {
-	void operator()(SSL_CTX *c) const {
-		if (c) {
-			SSL_CTX_free(c);
-		}
-	}
-};
-
-bool RawWait(BIO *bio, int timeout_ms, bool for_write) {
-	int fd = -1;
-	if (BIO_get_fd(bio, &fd) < 0 || fd < 0) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		return true;
-	}
-	fd_set set;
-	FD_ZERO(&set);
-	FD_SET(fd, &set);
-	struct timeval tv;
-	tv.tv_sec = timeout_ms / 1000;
-	tv.tv_usec = (timeout_ms % 1000) * 1000;
-	int r = select(fd + 1, for_write ? nullptr : &set, for_write ? &set : nullptr, nullptr, &tv);
-	return r > 0;
-}
-
-// Reads some bytes; returns >0 bytes, 0 on orderly close, -1 on error or timeout.
-int RawRead(BIO *bio, char *buf, int len, int timeout_ms) {
-	while (true) {
-		int n = BIO_read(bio, buf, len);
-		if (n > 0) {
-			return n;
-		}
-		if (!BIO_should_retry(bio)) {
-			return n == 0 ? 0 : -1;
-		}
-		if (!RawWait(bio, timeout_ms, BIO_should_write(bio))) {
-			return -1;
-		}
-	}
-}
-
-bool RawWriteAll(BIO *bio, const string &data, int timeout_ms) {
-	size_t done = 0;
-	while (done < data.size()) {
-		int n = BIO_write(bio, data.data() + done, (int)(data.size() - done));
-		if (n > 0) {
-			done += (size_t)n;
-			continue;
-		}
-		if (!BIO_should_retry(bio) || !RawWait(bio, timeout_ms, true)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-string LowerCopy(string s) {
-	for (auto &c : s) {
-		c = (char)std::tolower((unsigned char)c);
-	}
-	return s;
-}
-
-// Connects (through the proxy environment when set); returns null with `error` set on failure.
-BioPtr RawConnect(bool ssl, const string &host, int port, int timeout_ms, DecideGetResult &result) {
-	const char *no_proxy = ProxyEnv("NO_PROXY", "no_proxy");
-	const bool bypass = DecideProxyBypass(no_proxy ? no_proxy : "", host);
-	const char *proxy = bypass ? nullptr : (ssl ? ProxyEnv("HTTPS_PROXY", "https_proxy") : ProxyEnv("HTTP_PROXY", "http_proxy"));
-	if (!bypass && !proxy) {
-		proxy = ProxyEnv("ALL_PROXY", "all_proxy");
-	}
-	string proxy_host;
-	int proxy_port = 0;
-	const bool use_proxy = proxy && DecideParseProxy(proxy, proxy_host, proxy_port);
-	const string connect_to = use_proxy ? proxy_host + ":" + std::to_string(proxy_port) : host + ":" + std::to_string(port);
-
-	BioPtr conn(BIO_new_connect(connect_to.c_str()));
-	if (!conn) {
-		result.error = "cannot create a connection";
-		result.error_kind = "other";
-		return nullptr;
-	}
-	BIO_set_nbio(conn.get(), 1);
-	if (BIO_do_connect_retry(conn.get(), std::max(1, timeout_ms / 1000), 100) <= 0) {
-		result.error = use_proxy ? "cannot connect to the proxy " + connect_to : "cannot connect to " + connect_to;
-		result.error_kind = use_proxy ? "proxy" : "connection";
-		return nullptr;
-	}
-	if (use_proxy && ssl) {
-		const string connect_req = "CONNECT " + host + ":" + std::to_string(port) + " HTTP/1.1\r\nHost: " + host + ":" +
-		                           std::to_string(port) + "\r\n\r\n";
-		if (!RawWriteAll(conn.get(), connect_req, timeout_ms)) {
-			result.error = "the proxy closed the connection";
-			result.error_kind = "proxy";
-			return nullptr;
-		}
-		string head;
-		char c;
-		while (head.size() < 8192 && (head.size() < 4 || head.compare(head.size() - 4, 4, "\r\n\r\n") != 0)) {
-			if (RawRead(conn.get(), &c, 1, timeout_ms) <= 0) {
-				result.error = "the proxy did not answer the CONNECT request";
-				result.error_kind = "proxy";
-				return nullptr;
-			}
-			head.push_back(c);
-		}
-		if (head.compare(0, 9, "HTTP/1.1 ") != 0 && head.compare(0, 9, "HTTP/1.0 ") != 0) {
-			result.error = "the proxy sent an invalid answer to CONNECT";
-			result.error_kind = "proxy";
-			return nullptr;
-		}
-		if (head.compare(9, 1, "2") != 0) {
-			result.error = "the proxy refused the CONNECT request (" + head.substr(9, 3) + ")";
-			result.error_kind = "proxy";
-			return nullptr;
-		}
-	}
-	if (!ssl) {
-		return conn;
-	}
-	std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx(SSL_CTX_new(TLS_client_method()));
-	if (!ctx) {
-		result.error = "cannot create a TLS context";
-		result.error_kind = "tls";
-		return nullptr;
-	}
-	SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
-	SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-	SSL_CTX_set_default_verify_paths(ctx.get());
-#ifdef _WIN32
-	duckdb_compat::LoadSystemCerts(ctx.get());
-#endif
-#ifdef __APPLE__
-	SSL_CTX_load_verify_locations(ctx.get(), "/etc/ssl/cert.pem", nullptr);
-#endif
-	BIO *ssl_bio = BIO_new_ssl(ctx.get(), 1);
-	if (!ssl_bio) {
-		result.error = "cannot create a TLS connection";
-		result.error_kind = "tls";
-		return nullptr;
-	}
-	SSL *ssl_handle = nullptr;
-	BIO_get_ssl(ssl_bio, &ssl_handle);
-	SSL_set_tlsext_host_name(ssl_handle, host.c_str());
-	SSL_set1_host(ssl_handle, host.c_str());
-	BIO_push(ssl_bio, conn.release());
-	BioPtr out(ssl_bio);
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	while (BIO_do_handshake(out.get()) <= 0) {
-		if (!BIO_should_retry(out.get()) || std::chrono::steady_clock::now() > deadline) {
-			const long verify = SSL_get_verify_result(ssl_handle);
-			result.error = verify != X509_V_OK ? string("certificate verification failed: ") +
-			                                         X509_verify_cert_error_string(verify)
-			                                   : "TLS handshake failed";
-			result.error_kind = "tls";
-			return nullptr;
-		}
-		RawWait(out.get(), 100, BIO_should_write(out.get()));
-	}
-	return out;
-}
-
-} // namespace
-
-static DecideGetResult DecideRawGet(const string &url, int64_t range_from, int timeout_ms, const DecideGetHeaders &on_headers,
-                                    const DecideGetData &on_data, const string &bearer_token) {
-	DecideGetResult result;
-	bool ssl = false;
-	string host, path;
-	int port = 0;
-	if (!DecideSplitUrl(url, ssl, host, port, path)) {
-		result.error = "'" + url + "' is not an http:// or https:// URL";
-		result.error_kind = "invalid_endpoint";
-		return result;
-	}
-	if (DecideHasControlChar(bearer_token)) {
-		result.error = "the access token contains a control character such as a line break";
-		result.error_kind = "other";
-		return result;
-	}
-	try {
-		auto bio = RawConnect(ssl, host, port, timeout_ms, result);
-		if (!bio) {
-			return result;
-		}
-		// Plain http through a proxy needs the absolute URI; everything else sends the origin-form target.
-		const char *no_proxy = ProxyEnv("NO_PROXY", "no_proxy");
-		const char *http_proxy = ProxyEnv("HTTP_PROXY", "http_proxy");
-		const bool absolute = !ssl && http_proxy && !DecideProxyBypass(no_proxy ? no_proxy : "", host);
-		string request = "GET " + (absolute ? "http://" + host + ":" + std::to_string(port) + path : path) +
-		                 " HTTP/1.1\r\nHost: " + host + ((ssl && port != 443) || (!ssl && port != 80) ? ":" + std::to_string(port) : "") +
-		                 "\r\nUser-Agent: anofox-decide\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
-		if (range_from > 0) {
-			request += "Range: bytes=" + std::to_string(range_from) + "-\r\n";
-		}
-		if (!bearer_token.empty()) {
-			request += "Authorization: Bearer " + bearer_token + "\r\n";
-		}
-		request += "\r\n";
-		if (!RawWriteAll(bio.get(), request, timeout_ms)) {
-			result.error = "the server closed the connection while the request was sent";
-			result.error_kind = "read";
-			return result;
-		}
-		// Headers.
-		string head;
-		char buf[16384];
-		string pending; // body bytes that arrived with the headers
-		while (true) {
-			int n = RawRead(bio.get(), buf, sizeof(buf), timeout_ms);
-			if (n <= 0) {
-				result.error = n == 0 ? "the server closed the connection before it answered" : "timed out waiting for the server";
-				result.error_kind = n == 0 ? "read" : "timeout";
-				return result;
-			}
-			head.append(buf, (size_t)n);
-			auto end = head.find("\r\n\r\n");
-			if (end != string::npos) {
-				pending = head.substr(end + 4);
-				head.resize(end);
-				break;
-			}
-			if (head.size() > 65536) {
-				result.error = "the response headers are too large";
-				result.error_kind = "other";
-				return result;
-			}
-		}
-		if (head.compare(0, 5, "HTTP/") != 0 || head.size() < 12) {
-			result.error = "the server did not answer with HTTP";
-			result.error_kind = "other";
-			return result;
-		}
-		result.status = std::atoi(head.substr(9, 3).c_str());
-		bool chunked = false;
-		int64_t content_length = -1;
-		size_t line_start = head.find("\r\n");
-		while (line_start != string::npos) {
-			size_t next = head.find("\r\n", line_start + 2);
-			string line = head.substr(line_start + 2, next == string::npos ? string::npos : next - line_start - 2);
-			line_start = next;
-			auto colon = line.find(':');
-			if (colon == string::npos) {
-				continue;
-			}
-			const string name = LowerCopy(line.substr(0, colon));
-			string value = line.substr(colon + 1);
-			while (!value.empty() && value.front() == ' ') {
-				value.erase(value.begin());
-			}
-			if (name == "location") {
-				result.location = value;
-			} else if (name == "content-range") {
-				result.content_range = value;
-			} else if (name == "content-length") {
-				content_length = std::atoll(value.c_str());
-			} else if (name == "transfer-encoding" && LowerCopy(value).find("chunked") != string::npos) {
-				chunked = true;
-			}
-		}
-		if (result.status != 200 && result.status != 206) {
-			result.transport_ok = true;
-			return result;
-		}
-		if (!on_headers(result.status, result.content_range)) {
-			result.error = "the answer was refused by the caller";
-			result.error_kind = "refused";
-			return result;
-		}
-		// Body.
-		int64_t received = 0;
-		auto deliver = [&](const char *data, size_t n) {
-			received += (int64_t)n;
-			return on_data(data, n);
-		};
-		bool ok = true;
-		if (!chunked) {
-			if (!pending.empty()) {
-				ok = deliver(pending.data(), pending.size());
-			}
-			while (ok && (content_length < 0 || received < content_length)) {
-				int n = RawRead(bio.get(), buf, sizeof(buf), timeout_ms);
-				if (n < 0) {
-					result.error = "the connection stalled while the file was transferred";
-					result.error_kind = "timeout";
-					return result;
-				}
-				if (n == 0) {
-					break;
-				}
-				ok = deliver(buf, (size_t)n);
-			}
-			if (!ok) {
-				result.error = "the caller stopped the transfer";
-				result.error_kind = "other";
-				return result;
-			}
-			if (content_length >= 0 && received < content_length) {
-				result.error = "the connection closed after " + std::to_string(received) + " of " +
-				               std::to_string(content_length) + " bytes";
-				result.error_kind = "read";
-				return result;
-			}
-		} else {
-			string data = pending;
-			auto fill = [&]() {
-				int n = RawRead(bio.get(), buf, sizeof(buf), timeout_ms);
-				if (n <= 0) {
-					return false;
-				}
-				data.append(buf, (size_t)n);
-				return true;
-			};
-			while (true) {
-				size_t eol;
-				while ((eol = data.find("\r\n")) == string::npos) {
-					if (!fill()) {
-						result.error = "the connection closed inside a chunked body";
-						result.error_kind = "read";
-						return result;
-					}
-				}
-				const long size = std::strtol(data.substr(0, eol).c_str(), nullptr, 16);
-				data.erase(0, eol + 2);
-				if (size <= 0) {
-					break;
-				}
-				size_t left = (size_t)size;
-				while (left > 0) {
-					if (data.empty() && !fill()) {
-						result.error = "the connection closed inside a chunk";
-						result.error_kind = "read";
-						return result;
-					}
-					const size_t take = std::min(left, data.size());
-					if (!deliver(data.data(), take)) {
-						result.error = "the caller stopped the transfer";
-						result.error_kind = "other";
-						return result;
-					}
-					data.erase(0, take);
-					left -= take;
-				}
-				while (data.size() < 2) {
-					if (!fill()) {
-						break;
-					}
-				}
-				data.erase(0, std::min<size_t>(2, data.size()));
-			}
-		}
-		result.transport_ok = true;
-	} catch (const std::exception &e) {
-		result.error = e.what();
-		result.error_kind = "other";
-	}
-	return result;
-}
-
-DecideGetResult DecideHttpGet(const string &url, int64_t range_from, int timeout_ms, const DecideGetHeaders &on_headers,
-                              const DecideGetData &on_data, const string &bearer_token) {
-	if (url.find('?') != string::npos) {
-		// see the note above DecideRawGet
-		return DecideRawGet(url, range_from, timeout_ms, on_headers, on_data, bearer_token);
-	}
-	DecideGetResult result;
-	bool ssl = false;
-	string host, path;
-	int port = 0;
-	if (!DecideSplitUrl(url, ssl, host, port, path)) {
-		result.error = "'" + url + "' is not an http:// or https:// URL";
-		result.error_kind = "invalid_endpoint";
-		return result;
-	}
-	try {
-		std::unique_ptr<duckdb_httplib_openssl::Client> cli;
-		if (ssl) {
-			cli = make_uniq<duckdb_httplib_openssl::Client>("https://" + host + ":" + std::to_string(port));
-		} else {
-			cli = make_uniq<duckdb_httplib_openssl::Client>(host, port);
-		}
-		ApplyProxyEnv(*cli, ssl, host);
-		if (!cli->is_valid()) {
-			result.error = ssl ? "invalid HTTPS endpoint" : "invalid HTTP endpoint";
-			result.error_kind = "invalid_endpoint";
-			return result;
-		}
-		if (DecideHasControlChar(bearer_token)) {
-			result.error = "the access token contains a control character such as a line break";
-			result.error_kind = "other";
-			return result;
-		}
-		cli->set_follow_location(false); // the caller follows redirects and decides per hop who sees the token
-		const int secs = std::max(1, timeout_ms / 1000);
-		cli->set_connection_timeout(secs, 0);
-		cli->set_read_timeout(secs, 0);
-		cli->set_write_timeout(secs, 0);
-		duckdb_httplib_openssl::Headers headers;
-		headers.emplace("User-Agent", "anofox-decide");
-		if (!bearer_token.empty()) {
-			headers.emplace("Authorization", "Bearer " + bearer_token);
-		}
-		if (range_from > 0) {
-			headers.emplace("Range", "bytes=" + std::to_string(range_from) + "-");
-		}
-		bool refused_by_caller = false;
-		auto res = cli->Get(
-		    path.c_str(), headers,
-		    [&](const duckdb_httplib_openssl::Response &r) {
-			    result.status = r.status;
-			    result.location = r.get_header_value("Location", "");
-			    result.content_range = r.get_header_value("Content-Range", "");
-			    if (r.status != 200 && r.status != 206) {
-				    return false; // errors and redirects carry no body we want
-			    }
-			    if (!on_headers(r.status, result.content_range)) {
-				    refused_by_caller = true;
-				    return false;
-			    }
-			    return true;
-		    },
-		    [&](const char *data, size_t n) { return on_data(data, n); });
-		if (res) {
-			result.transport_ok = true;
-			return result;
-		}
-		if (result.status > 0 && !refused_by_caller && result.status != 200 && result.status != 206) {
-			result.transport_ok = true; // an HTTP answer we chose not to read
-			return result;
-		}
-		auto failure = DecideTransportFailure(res.error());
-		result.error = failure.transport_error;
-		result.error_kind = refused_by_caller ? "refused" : failure.error_kind;
-	} catch (const std::exception &e) {
-		result.error = e.what();
-		result.error_kind = "other";
-	}
-	return result;
 }
 
 //--- Evaluate ----------------------------------------------------------------
@@ -2822,9 +2067,21 @@ static void PopulateRemoteUsageStats(const string &response_body, const string &
 	}
 }
 
-vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
-                                                       const vector<DecideQuestion> &questions,
-                                                       const DecideHttpPost &transport, DecideEvalStats *stats_out) {
+http::Origin DecideOriginOf(const DecideRemoteConfig &cfg) {
+	const bool bare_ipv6 = cfg.host.find(':') != string::npos && cfg.host[0] != '[';
+	const string host = bare_ipv6 ? "[" + cfg.host + "]" : cfg.host;
+	try {
+		return http::ParseUrl(string(cfg.ssl ? "https://" : "http://") + host + ":" + std::to_string(cfg.port)).origin;
+	} catch (const std::invalid_argument &) {
+		DecideHttpResponse bad;
+		bad.error_kind = "invalid_endpoint";
+		throw InvalidInputException(DecideFormatTransportError(cfg, bad, 0, 0).message);
+	}
+}
+
+vector<DecideAnswer> DecideRemoteEvaluateOver(const DecideRemoteConfig &cfg, const string &state, const vector<DecideQuestion> &questions,
+                                              const DecideLine &line, const DecideTurns &turns, const DecideQueryScope &query,
+                                              DecideEvalStats *stats_out) {
 	if (!cfg.allow_remote) {
 		throw InvalidInputException(GateMessage(cfg.function, cfg.registered_id.empty() ? cfg.model : cfg.registered_id,
 		                                        cfg.display, string(cfg.ssl ? "https://" : "http://") + HostPort(cfg)));
@@ -2848,18 +2105,16 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 	} else {
 		body = DecideBuildRequestJson(state, cfg.model, questions, cfg.criteria_names);
 	}
-	// NOTE: no Content-Type here — httplib's Post(path, headers, body,
-	// content_type) sets it, and a duplicate header makes some servers
-	// ignore the body content type (observed as HTTP 422).
-	const DecideHeaderList headers = DecideAuthHeaders(cfg);
-	const int max_attempts = 1 + std::max(0, cfg.max_retries);
+	DecidePostRequest request;
+	request.origin = DecideOriginOf(cfg);
+	request.path = cfg.path;
+	request.headers = DecideAuthHeaders(cfg);
+	request.api_key = cfg.send_auth ? cfg.api_key : "";
+	request.max_retries = cfg.max_retries;
+	request.body = std::move(body);
 	const auto started = std::chrono::steady_clock::now();
-	auto elapsed = [&]() {
-		return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-	};
-	DecideHttpResponse last;
-	last.transport_error = "no attempt made";
-	int attempts_run = 0;
+	auto last = DecidePost(request, line, turns, query);
+	const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 	auto finalize_stats = [&](const string &resp_body, const vector<DecideAnswer> &ans) {
 		if (!stats_out) {
 			return;
@@ -2869,84 +2124,48 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		stats_out->device = "remote";
 		stats_out->batches = 1;
 		stats_out->questions_total = static_cast<int64_t>(questions.size());
-		stats_out->http_requests = attempts_run;
-		stats_out->http_retries = std::max(0, attempts_run - 1);
-		stats_out->inference_ms = elapsed() * 1000.0;
-		PopulateRemoteUsageStats(resp_body, body, ans, *stats_out);
+		stats_out->http_requests = last.requests;
+		stats_out->http_retries = std::max(0, last.requests - 1);
+		stats_out->http_unanswered = last.unanswered;
+		stats_out->inference_ms = elapsed * 1000.0;
+		PopulateRemoteUsageStats(resp_body, request.body, ans, *stats_out);
 	};
-	for (int attempt = 0; attempt < max_attempts; attempt++) {
-		if (cfg.gate) {
-			cfg.gate->Acquire();
+	if (last.error_kind == "stopped") {
+		if (last.requests > 0) {
+			finalize_stats("", {});
 		}
+		query.ThrowStopped();
+	}
+	// Only a connect timeout is reported as "timeout" (a slow answer is "read"). On this machine a
+	// connect can only time out when nothing is listening: Windows does not refuse a closed
+	// loopback port at once but lets the SYN time out, so report both the same way.
+	if (last.error_kind == "timeout" && DecideHostIsLoopback(cfg.host)) {
+		last.error_kind = "connection";
+	}
+	// Nothing derived from a response (answer names, quoted text, server messages) may carry the key: it is
+	// removed from the body before the body is parsed, quoted or truncated anywhere.
+	if (last.transport_ok && !cfg.api_key.empty()) {
+		ReplaceAll(last.body, cfg.api_key, "<redacted>");
+		http::Redactor other_forms; // percent-encoded, escaped for JSON, base64
+		other_forms.Add(cfg.api_key);
+		last.body = other_forms.Redact(std::move(last.body));
+	}
+	if (last.transport_ok && last.status == 200) {
+		const string &id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
 		try {
-			last = transport(cfg.host, cfg.port, cfg.ssl, cfg.path, headers, body, cfg.timeout_ms);
-		} catch (...) {
-			if (cfg.gate) {
-				cfg.gate->Release();
-			}
-			throw;
-		}
-		if (cfg.gate) {
-			cfg.gate->Release();
-			if (last.transport_ok && (last.status == 429 || last.status == 529)) {
-				cfg.gate->Throttle();
-			}
-		}
-		attempts_run++;
-		// Only a connect timeout is reported as "timeout" (a slow answer is "read"). On this machine a
-		// connect can only time out when nothing is listening: Windows does not refuse a closed
-		// loopback port at once but lets the SYN time out, so report both the same way.
-		if (!last.transport_ok && last.error_kind == "timeout" && DecideHostIsLoopback(cfg.host)) {
-			last.error_kind = "connection";
-		}
-		// Nothing derived from a response (answer names, quoted text, server messages) may carry the key: it is
-		// removed from the body before the body is parsed, quoted or truncated anywhere.
-		if (last.transport_ok && !cfg.api_key.empty()) {
-			ReplaceAll(last.body, cfg.api_key, "<redacted>");
-		}
-		if (last.transport_ok && last.status == 200) {
-			const string &id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
-			vector<DecideAnswer> parsed;
-			if (cfg.wire == DecideWire::OPENAI_DECISIONS) {
-				parsed = DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			} else if (cfg.wire == DecideWire::GEMINI_DECISIONS) {
-				parsed = DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			} else {
-				parsed = DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			}
+			auto parsed = cfg.wire == DecideWire::OPENAI_DECISIONS   ? DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id)
+			              : cfg.wire == DecideWire::GEMINI_DECISIONS ? DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id)
+			                                                         : DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
 			finalize_stats(last.body, parsed);
 			return parsed;
+		} catch (...) {
+			finalize_stats(last.body, {}); // it was paid all the same
+			throw;
 		}
-		bool retryable =
-		    !last.transport_ok || DecideStatusRetryable(last.status) || last.status < 0 || last.status >= 500;
-		// 4xx other than retryable statuses are final (bad key, bad request).
-		if (last.transport_ok && last.status >= 400 && last.status < 500 && !DecideStatusRetryable(last.status)) {
-			retryable = false;
-		}
-		// A refused connection to a server on this machine will not fix itself in a second, and a
-		// malformed endpoint never will: do not make the user wait for retries.
-		if (!last.transport_ok && (last.error_kind == "invalid_endpoint" ||
-		                           (last.error_kind == "connection" && DecideHostIsLoopback(cfg.host)))) {
-			retryable = false;
-		}
-		if (!retryable || attempt + 1 == max_attempts) {
-			break;
-		}
-		long wait_ms = std::min<long>(200L << attempt, 5000L);
-		if (!last.retry_after.empty()) {
-			try {
-				long ra = std::stol(last.retry_after) * 1000L;
-				if (ra >= 0) {
-					wait_ms = std::min(ra, 30000L);
-				}
-			} catch (...) {
-			}
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
 	}
 	if (!last.transport_ok) {
 		finalize_stats("", {});
-		auto info = DecideFormatTransportError(cfg, last, attempts_run, elapsed());
+		auto info = DecideFormatTransportError(cfg, last, last.requests, elapsed);
 		if (info.user_error) {
 			throw InvalidInputException(info.message);
 		}
@@ -2968,16 +2187,18 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		return refused;
 	}
 	finalize_stats("", {});
-	auto info = DecideFormatHttpError(cfg, last.status, last.body, attempts_run, elapsed());
+	auto info = DecideFormatHttpError(cfg, last.status, last.body, last.requests, elapsed);
 	if (info.user_error) {
 		throw InvalidInputException(info.message);
 	}
 	throw IOException(info.message);
 }
 
-vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state,
-                                                  const vector<DecideQuestion> &questions) {
-	return DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport());
+vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state, const vector<DecideQuestion> &questions,
+                                                  const DecideQueryScope &query, DecideEvalStats *stats) {
+	const auto origin = DecideOriginOf(cfg);
+	const DecideTurns turns(origin, cfg.api_key, cfg.max_concurrency);
+	return DecideRemoteEvaluateOver(cfg, state, questions, DecideOpenLine(origin, cfg.timeout_ms, cfg.function), turns, query, stats);
 }
 
 DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemoteTarget &target,
@@ -3008,13 +2229,18 @@ DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemot
 	return cfg;
 }
 
+DecideQueryScope DecideModelQuery(ClientContext &context, const string &function, const string &model) {
+	return DecideQueryScope(context, function, "calling model '" + model + "' is",
+	                        "open the database without enable_external_access = false (it cannot be switched on again), or use a local model");
+}
+
 vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &state,
                                           const vector<DecideQuestion> &questions,
                                           const DecideRemoteTarget &target, const string &function) {
 	auto cfg = DecideRemotePrepare(context, target, function);
 	DecideEvalStats stats;
 	try {
-		auto out = DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport(), &stats);
+		auto out = DecideRemoteEvaluateOverHttp(cfg, state, questions, DecideModelQuery(context, function, cfg.registered_id), &stats);
 		DecideRecordEvalStats(context, stats);
 		return out;
 	} catch (...) {
@@ -3025,7 +2251,7 @@ vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &
 	}
 }
 
-void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
+void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs, const DecideQueryScope &query) {
 	if (jobs.empty()) {
 		return;
 	}
@@ -3033,22 +2259,17 @@ void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
 	for (auto &job : jobs) {
 		limit = std::min(limit, std::max(1, job.cfg.max_concurrency));
 	}
-	// One gate per endpoint and key, shared with every other chunk and query sending to it right now.
-	for (auto &job : jobs) {
-		job.cfg.gate = DecideSharedGate(job.cfg.host, job.cfg.port, job.cfg.api_key, limit);
-	}
 	std::atomic<size_t> next {0};
 	std::atomic<bool> failed {false};
 	auto worker = [&]() {
-		auto transport = DecideMakeHttplibTransport(); // this worker's connections
 		while (!failed.load()) {
 			const size_t i = next.fetch_add(1);
 			if (i >= jobs.size()) {
 				break;
 			}
 			try {
-				jobs[i].answers = DecideRemoteEvaluateWithTransport(jobs[i].cfg, *jobs[i].state, *jobs[i].questions,
-				                                                    transport, &jobs[i].stats);
+				jobs[i].cfg.max_concurrency = limit;
+				jobs[i].answers = DecideRemoteEvaluateOverHttp(jobs[i].cfg, *jobs[i].state, *jobs[i].questions, query, &jobs[i].stats);
 			} catch (...) {
 				jobs[i].error = std::current_exception();
 				failed.store(true);

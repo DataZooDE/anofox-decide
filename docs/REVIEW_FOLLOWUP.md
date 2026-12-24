@@ -205,7 +205,7 @@ Before: every row was a blocking request on one thread, each with a fresh TCP+TL
 de-duplication. Now `DecideEvaluateBatch` (decide_provider.cpp) evaluates a chunk of rows: identical
 (model, text, questions) requests are sent once, remote requests run with at most `anofox_decide_max_concurrency`
 in flight (default 0 = automatic: 8 hosted providers, 1 for the keyless local strands server), each worker keeps its
-connections alive (a stale reused connection is retried once invisibly), a 429 halves the window (`DecideInflightGate`)
+connections alive (a stale reused connection is retried once invisibly), a 429 halves the window (now `DecideTurns`, see the [design](design/datazoo-http-move.md))
 and the error of the first failing row in input order is raised while later rows are not started.
 `ClientContext` work (gate check, key and endpoint resolution) happens on the calling thread
 (`DecideRemotePrepare`); worker threads only run the context-free transport.

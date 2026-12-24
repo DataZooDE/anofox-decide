@@ -57,7 +57,7 @@ QueryResult &Res(unique_ptr<RESULT> &&r) {
 #define REQUIRE_NO_FAIL(x)                                                                                             \
 	do {                                                                                                               \
 		auto &nf_result = Res(x);                                                                                           \
-		INFO(nf_result.GetError());                                                                                         \
+		INFO((nf_result.HasError() ? nf_result.GetError() : ""));                                                                                         \
 		REQUIRE(!nf_result.HasError());                                                                                     \
 	} while (0)
 
@@ -732,7 +732,7 @@ struct MirrorDownloadCase {
 
 	void SetMirror(const string &base) {
 		auto result = con.Query("SET anofox_decide_mirror_base_url = '" + base + "'");
-		INFO(result->GetError());
+		INFO((result->HasError() ? result->GetError() : ""));
 		// Nonfatal so source-selection assertions still run when configuration itself is broken.
 		CHECK_FALSE(result->HasError());
 	}

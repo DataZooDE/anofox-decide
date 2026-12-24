@@ -882,6 +882,7 @@ void ScoreNextChunk(ClientContext &context, const DecideCheckBindData &bind, Dec
 				breq.entry = gstate.entry;
 				breq.state = full_state;
 				breq.local_only = bind.local_only;
+				breq.ids_are_numbers = true;
 				requests.push_back(std::move(breq));
 			} else {
 				req_idx = it->second;

@@ -74,6 +74,14 @@ string ProcessSuffix() {
 	return suffix;
 }
 
+constexpr uint64_t kMostPluginBytes = uint64_t(8) << 30;
+
+//! The query that fetches a plugin; throws if enable_external_access is off.
+DecideQueryScope PluginQuery(ClientContext &context, const string &function) {
+	return DecideQueryScope(context, function, "fetching a GPU plugin is",
+	                        "SET enable_external_access = true; (or install the plugin into anofox_decide_ep_path yourself)");
+}
+
 string Scheme(const string &url) {
 	auto scheme_end = url.find("://");
 	return scheme_end == string::npos ? string() : StringUtil::Lower(url.substr(0, scheme_end));
@@ -104,7 +112,7 @@ bool RedirectAllowed(const string &start, const string &from, const string &to) 
 //! bytes). Redirects are followed (a release asset is a 302 to a signed CDN URL, sent byte for byte). `not_found` is the message
 //! for a 404. The partial file has a name private to this process and is removed on every failure.
 void FetchFileImpl(const string &url0, const string &dest, const fs::path &part, int timeout_ms, const string &function,
-                   const string &what, const string &not_found, const string &not_found_fix) {
+                   const string &what, const string &not_found, const string &not_found_fix, const DecideQueryScope &query) {
 	std::error_code ec;
 	const string retry = "CALL " + function + "(...); again";
 	string url = url0;
@@ -113,7 +121,12 @@ void FetchFileImpl(const string &url0, const string &dest, const fs::path &part,
 		std::ofstream out;
 		bool writing = false;
 		bool write_failed = false;
-		auto on_headers = [&](int status, const string &) {
+		DecideFetchRequest request;
+		request.function = function;
+		request.url = url;
+		request.max_bytes = kMostPluginBytes;
+		request.timeout_ms = timeout_ms;
+		request.on_headers = [&](int status, const string &) {
 			writing = false;
 			if (status == 200) {
 				out.open(part, std::ios::binary | std::ios::trunc);
@@ -122,7 +135,7 @@ void FetchFileImpl(const string &url0, const string &dest, const fs::path &part,
 			}
 			return true; // a redirect or an error: no body to keep
 		};
-		auto on_data = [&](const char *data, size_t n) {
+		request.on_data = [&](const char *data, size_t n) {
 			if (!writing) {
 				return true;
 			}
@@ -133,7 +146,7 @@ void FetchFileImpl(const string &url0, const string &dest, const fs::path &part,
 			}
 			return true;
 		};
-		auto res = DecideHttpGet(url, 0, timeout_ms, on_headers, on_data);
+		const auto res = DecideFetch(request, query);
 		out.close();
 		if (write_failed) {
 			Fail(function, "cannot write to '" + part.string() + "' (disk full or not writable)",
@@ -145,7 +158,7 @@ void FetchFileImpl(const string &url0, const string &dest, const fs::path &part,
 				fix = "the TLS certificate of " + HostOf(url) +
 				      " could not be verified: check the system CA certificates and the proxy settings; " + retry;
 			}
-			Fail(function, "could not download " + what + " from " + HostOf(url) + " (" + res.error + ")", fix);
+			Fail(function, "could not download " + what + " from " + HostOf(url) + " (" + res.transport_error + ")", fix);
 		}
 		if (res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308) {
 			if (++redirects > 6 || res.location.empty()) {
@@ -182,10 +195,10 @@ void FetchFileImpl(const string &url0, const string &dest, const fs::path &part,
 
 //! FetchFileImpl, minus the leftovers: a failed fetch removes its partial file, so a failure leaves no junk next to the plugins.
 void FetchFile(const string &url0, const string &dest, int timeout_ms, const string &function, const string &what,
-               const string &not_found, const string &not_found_fix) {
+               const string &not_found, const string &not_found_fix, const DecideQueryScope &query) {
 	const fs::path part = dest + ".part." + ProcessSuffix();
 	try {
-		FetchFileImpl(url0, dest, part, timeout_ms, function, what, not_found, not_found_fix);
+		FetchFileImpl(url0, dest, part, timeout_ms, function, what, not_found, not_found_fix, query);
 	} catch (...) {
 		std::error_code ec;
 		fs::remove(part, ec);
@@ -234,7 +247,7 @@ namespace {
 //! The body of DecideVerifyPluginDigest. `candidate` holds the bytes being vouched for (the quarantined download,
 //! or the installed plugin itself); the sidecar and the name it must list belong to `plugin_path`.
 void VerifyAgainstSidecar(const DecideRuntimeArtifact &artifact, const string &candidate, const string &plugin_path,
-                          int timeout_ms) {
+                          int timeout_ms, const DecideQueryScope &query) {
 	const string function = "decide_download_runtime";
 	if (artifact.sidecar_url.empty()) {
 		return;
@@ -254,7 +267,9 @@ void VerifyAgainstSidecar(const DecideRuntimeArtifact &artifact, const string &c
 				          "the release " + string(DECIDE_PLUGIN_RELEASE_TAG) + " has no checksum file '" +
 				              DecidePluginSha256AssetName(artifact.backend) + "' for the '" + artifact.backend + "' plugin",
 				          "this release was published without GPU plugins: update the extension (FORCE INSTALL "
-				          "anofox_decide FROM community;) or SET anofox_decide_device = 'cpu';");
+				          "anofox_decide FROM community;) or SET anofox_decide_device = 'cpu';", query);
+			} catch (const InterruptException &) {
+				throw;
 			} catch (const std::exception &e) {
 				fs::remove(sidecar_path, ec);
 				throw IOException(DecideMsg(function,
@@ -301,14 +316,16 @@ void VerifyAgainstSidecar(const DecideRuntimeArtifact &artifact, const string &c
 
 } // namespace
 
-void DecideVerifyPluginDigest(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms) {
-	DecideVerifyPluginDigestOf(artifact, plugin_path, plugin_path, timeout_ms);
+void DecideVerifyPluginDigest(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms,
+                                const DecideQueryScope &query) {
+	DecideVerifyPluginDigestOf(artifact, plugin_path, plugin_path, timeout_ms, query);
 }
 
 void DecideVerifyPluginDigestOf(const DecideRuntimeArtifact &artifact, const string &candidate,
-                                const string &plugin_path, int timeout_ms) {
+                                const string &plugin_path, int timeout_ms,
+                                const DecideQueryScope &query) {
 	try {
-		VerifyAgainstSidecar(artifact, candidate, plugin_path, timeout_ms);
+		VerifyAgainstSidecar(artifact, candidate, plugin_path, timeout_ms, query);
 	} catch (...) {
 		// Whatever went wrong (a mismatch, a sidecar that cannot be fetched, a file that cannot be read), no
 		// unverified plugin may stay where something will dlopen it.
@@ -323,7 +340,8 @@ namespace {
 
 //! Replaces an installed plugin that is intact (it matches its own saved checksum) but is not the pinned release's. True when it did. Nothing
 //! changes when the release cannot be reached, and a failed update leaves the installed plugin and its checksum as they were.
-bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms) {
+bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plugin_path, int timeout_ms,
+                                const DecideQueryScope &query) {
 	const string function = "decide_download_runtime";
 	const auto sidecar_path = plugin_path + ".sha256";
 	std::error_code ec;
@@ -339,7 +357,9 @@ bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plug
 		}
 	} checksum {sidecar_path + ".new." + ProcessSuffix()}, download {plugin_path + ".verify." + ProcessSuffix()}, old {plugin_path + ".old." + ProcessSuffix()};
 	try {
-		FetchFile(artifact.sidecar_url, checksum.path, timeout_ms, function, "the checksum of the '" + artifact.backend + "' plugin", "no checksum", "");
+		FetchFile(artifact.sidecar_url, checksum.path, timeout_ms, function, "the checksum of the '" + artifact.backend + "' plugin", "no checksum", "", query);
+	} catch (const InterruptException &) {
+		throw;
 	} catch (const std::exception &) {
 		return false; // the caller checks the installed plugin against its saved checksum
 	}
@@ -349,7 +369,7 @@ bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plug
 		return false; // current, or not intact: the caller verifies it
 	}
 	FetchFile(artifact.plugin_url, download.path, timeout_ms, function, "the '" + artifact.backend + "' plugin",
-	          "the release " + string(DECIDE_PLUGIN_RELEASE_TAG) + " has no '" + artifact.plugin_name + "' asset", "update the extension");
+	          "the release " + string(DECIDE_PLUGIN_RELEASE_TAG) + " has no '" + artifact.plugin_name + "' asset", "update the extension", query);
 	const auto actual = DecideSha256FileHex(download.path);
 	if (actual != wanted) {
 		Fail(function,
@@ -380,6 +400,7 @@ bool UpdateOlderPlugin(const DecideRuntimeArtifact &artifact, const string &plug
 vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const DecideRuntimeArtifact &artifact,
                                                const string &plugin_dir, int timeout_ms) {
 	const string function = "decide_download_runtime";
+	const auto query = PluginQuery(context, function);
 	std::error_code ec;
 	const bool dir_existed = fs::exists(plugin_dir, ec);
 	fs::create_directories(plugin_dir, ec);
@@ -416,9 +437,9 @@ vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const Dec
 	// "already present" decision is existence-only, so without this one corrupt file would be trusted for as
 	// long as it sat there. (A plugin dropped in by hand is replaced or refused here as well: it is checked
 	// against the release's sidecar like any other.)
-	const bool updated = plugin_present && UpdateOlderPlugin(artifact, plugin_path, timeout_ms);
+	const bool updated = plugin_present && UpdateOlderPlugin(artifact, plugin_path, timeout_ms, query);
 	if (plugin_present) {
-		DecideVerifyPluginDigest(artifact, plugin_path, timeout_ms);
+		DecideVerifyPluginDigest(artifact, plugin_path, timeout_ms, query);
 	} else {
 		// Quarantine: the download lands under a name nothing loads, and moves into place only after its digest
 		// matched. Every failure on the way deletes it.
@@ -428,8 +449,8 @@ vector<DecideRuntimeFile> DecideInstallRuntime(ClientContext &context, const Dec
 			          "the '" + artifact.backend + "' plugin",
 			          "the release " + string(DECIDE_PLUGIN_RELEASE_TAG) + " has no '" + artifact.plugin_name +
 			              "' asset: this release was published without GPU plugins",
-			          "update the extension (FORCE INSTALL anofox_decide FROM community;) or SET anofox_decide_device = 'cpu';");
-			DecideVerifyPluginDigestOf(artifact, quarantine, plugin_path, timeout_ms);
+			          "update the extension (FORCE INSTALL anofox_decide FROM community;) or SET anofox_decide_device = 'cpu';", query);
+			DecideVerifyPluginDigestOf(artifact, quarantine, plugin_path, timeout_ms, query);
 		} catch (...) {
 			fs::remove(quarantine, ec);
 			fs::remove(plugin_path, ec);
@@ -473,14 +494,6 @@ int TimeoutMs(ClientContext &context) {
 	return timeout_ms;
 }
 
-void RequireExternalAccess(ClientContext &context, const char *function) {
-	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
-		throw PermissionException(DecideMsg(function, "fetching a GPU plugin is not allowed because enable_external_access is off",
-		                                    "SET enable_external_access = true; (or install the plugin into "
-		                                    "anofox_decide_ep_path yourself)"));
-	}
-}
-
 struct RuntimeData : public TableFunctionData {
 	string backend;
 };
@@ -515,7 +528,7 @@ unique_ptr<GlobalTableFunctionState> RuntimeInit(ClientContext &context, TableFu
 	if (!DecideResolveRuntimeArtifact(data.backend, DecideHostPluginOs(), DecideHostPluginArch(), artifact, error)) {
 		throw InvalidInputException(error);
 	}
-	RequireExternalAccess(context, "decide_download_runtime");
+	PluginQuery(context, "decide_download_runtime");
 	const auto plugin_dir = DecidePluginDir(context);
 	if (plugin_dir.empty()) {
 		DecideCacheDir(context, "decide_download_runtime"); // throws with its Fix: (no HOME)
@@ -606,7 +619,7 @@ unique_ptr<GlobalTableFunctionState> AccelerateInit(ClientContext &context, Tabl
 		add("device", "cpu", "anofox_decide_device stays 'auto', which resolves to the CPU here.");
 		return std::move(state);
 	}
-	RequireExternalAccess(context, "decide_accelerate");
+	PluginQuery(context, "decide_accelerate");
 	add("hardware", "found", device_name + " -> '" + backend + "' backend");
 
 	const auto plugin_dir = DecidePluginDir(context);

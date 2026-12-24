@@ -66,7 +66,7 @@ LOAD anofox_decide;   -- in every new session
    requests per text. For several questions about the same text in **one** request, use `decide_answers`
    (or `decide_many`). Identical rows are sent once only **within one chunk** (2048 rows), and nothing is
    cached across queries: when texts repeat, score `SELECT DISTINCT text` and join the answers back (see
-   the recipe at the end). Store paid answers in a table instead of re-running the query. `EXPLAIN` sends nothing.
+   the recipe at the end). Store paid answers in a table instead of re-running the query. `EXPLAIN` sends nothing, except for `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map`, which ask the model while planning.
 10. **Enforce strictly local inference with `local_only := true`.** Every scoring function accepts
    `local_only := true` (default `false`), which atomically rejects any remote/hosted registry entry before
    provider setup or network activity — even when `anofox_decide_allow_remote = true`. Every query also pins
@@ -229,8 +229,8 @@ FROM (SELECT refund, decide_probability(text, 'A refund is requested.', model :=
 
 ```sql
 SET anofox_decide_max_concurrency = 4;   -- requests in flight (0 = automatic: 8 hosted, 1 for strands)
-SET anofox_decide_timeout_ms = 60000;    -- per request
-SET anofox_decide_max_retries = 5;       -- after a 429, a 5xx or a connection failure
+SET anofox_decide_timeout_ms = 60000;    -- per wait, not per request
+SET anofox_decide_max_retries = 5;       -- after a 429, a 5xx or without a connection
 ```
 
 The limit holds per endpoint and key for the whole process: parallel DuckDB threads, chunks and concurrent

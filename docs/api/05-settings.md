@@ -9,8 +9,8 @@ example.
 | `anofox_decide_model` | *(unset)* | Model id used when a call names none. Unset: name one per call or set it |
 | `anofox_decide_allow_remote` | `false` | Opt-in for hosted and server models; the text you score goes to their endpoint ([Providers](02-providers.md)) |
 | `anofox_decide_max_concurrency` | `0` | Remote requests in flight at once per endpoint and key, shared by every thread and query of the process, 0 to 64. `0` = automatic: 8 hosted, 1 for the local strands server ([Scoring many rows](01-functions.md#scoring-many-rows)) |
-| `anofox_decide_timeout_ms` | `30000` | Per-request timeout for remote calls |
-| `anofox_decide_max_retries` | `3` | Retries after a `429`, a `5xx` or a connection failure, 0 to 10 |
+| `anofox_decide_timeout_ms` | `30000` | How long a remote call waits, for the connection and then for each part of the answer, up to one day. Not a limit for the whole request. A timeout is not retried, because the provider may already have billed the request |
+| `anofox_decide_max_retries` | `3` | Retries after a `429`, `500`, `502`, `503`, `504`, `529`, or when no connection came about, 0 to 10. A request whose answer was lost on the way is sent at most once more |
 | `anofox_decide_max_questions` | `100` | Most questions in one `decide_many` / `decide_table` call, up to 1000 |
 | `anofox_decide_cache_dir` | *(unset: `~/.cache/anofox-decide`)* | Where `decide_download` keeps the local models' weights |
 | `anofox_decide_mirror_base_url` | `https://huggingface.co/datazoo/anofox-decide-models/resolve/5a864c8837692ae6662a5afaad8bb67408897845` | Repository root for Julia-1 and both Laya models; replace the placeholder with the uploaded commit before release. Accepts `file:///absolute/staging/root`; empty means upstream only. [Fallback and cache behavior](03-local-models.md#mirror-downloads) |
@@ -31,6 +31,12 @@ example.
 DuckDB's own `threads` setting also sets the local models' CPU threads: they run on `min(threads, physical cores)` (a second
 thread per core adds no arithmetic and slows every step), so `SET threads = 1` makes them slower; the default needs no change.
 
+## DuckDB's own settings
+
+| Setting | Effect |
+|---|---|
+| `enable_external_access = false` | no request leaves the process: remote models, servers on this machine (`strands`, or an endpoint on `localhost`), `decide_download` and `decide_accelerate` give an error. Local models that are already downloaded work |
+
 ## Environment variables
 
 | Variable | Used for |
@@ -38,7 +44,7 @@ thread per core adds no arithmetic and slows every step), so `SET threads = 1` m
 | `TYPESAFE_API_KEY`, `LIQUID_API_KEY`, `CLOUDFLARE_API_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | the hosted providers' keys, on their default hosts only; a stored secret wins over them ([API keys](02-providers.md#api-keys-and-secrets)) |
 | `HF_TOKEN` | a Hugging Face access token for `decide_download` from gated repositories, sent to `huggingface.co` only ([Gated repositories](03-local-models.md#gated-repositories)) |
 | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account in the Workers AI URL, unless a model sets `account_id` or the secret has `ACCOUNT_ID` |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | a proxy for remote models (`HTTPS_PROXY` for `https://` endpoints, `HTTP_PROXY` for `http://`, `ALL_PROXY` as the fallback) and for `decide_download`; `NO_PROXY` lists hosts to reach directly. The lowercase forms are also read; `localhost`, `127.0.0.1` and `::1` are never proxied |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | a proxy for remote models (`HTTPS_PROXY` for `https://` endpoints, `HTTP_PROXY` for `http://`, `ALL_PROXY` as the fallback) and for `decide_download`; `NO_PROXY` lists hosts to reach directly. The lowercase forms are also read. An address without a scheme is taken as `http://`; a login can be part of it (`http://user:password@host:port`). A SOCKS proxy is an error, not ignored. `localhost`, `127.*` and `::1` are never proxied |
 | `DATAZOO_DISABLE_TELEMETRY=1` | turns telemetry off, like `SET anofox_telemetry_enabled = false` |
 | `DATAZOO_NO_BANNER=1` | silences the feedback banner, like `SET datazoo_banner = false` |
 

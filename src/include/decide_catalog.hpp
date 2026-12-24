@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "decide_http.hpp"
+
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/vector.hpp"
 
@@ -97,7 +99,7 @@ struct DecideDownloadRow {
 //! (over https, or http on loopback) and dropped for the rest of a redirect chain once it leaves that origin;
 //! `token_source` names where it came from, for messages. Mirror credentials are supplied separately and
 //! scoped to mirror_base_url; neither credential follows a cross-origin redirect. Empty mirror_base_url
-//! disables the mirror. Catalog repo/revision/file hashes always retain the upstream identity.
+//! disables the mirror. A `query` of its own is for tests. Catalog repo/revision/file hashes always retain the upstream identity.
 struct DecideDownloadAuth {
 	string token;
 	string token_source;
@@ -105,7 +107,8 @@ struct DecideDownloadAuth {
 vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, const string &cache_dir, int timeout_ms,
                                               const DecideDownloadAuth &auth = DecideDownloadAuth(),
                                               const string &mirror_base_url = DecideDefaultMirrorBaseURL(),
-                                              const DecideDownloadAuth &mirror_auth = DecideDownloadAuth());
+                                              const DecideDownloadAuth &mirror_auth = DecideDownloadAuth(),
+                                              const DecideQueryScope &query = DecideQueryScope());
 
 } // namespace anofox
 } // namespace duckdb

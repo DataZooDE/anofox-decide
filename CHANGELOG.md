@@ -6,6 +6,27 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Breaking: `enable_external_access = false` blocks every remote model**, a server on this machine included. Until now it only stopped downloads.
+- **A timeout is no longer retried**, because the provider may have billed the request: the error comes after one timeout instead of four. A request whose answer was lost on the way is sent at most once more.
+- `anofox_decide_max_concurrency` holds for all queries of the process that use the same endpoint and key, `decide_table` and `decide_sql` included. The smallest value holds. After a `429`, all of them slow down.
+- A proxy without `http://` in its address is used, and a SOCKS proxy is an error. Both were ignored, and the request went out directly.
+- Requests go through the HTTP library that the DataZoo extensions share.
+
+### Added
+- `decide_stats()` has the column `http_unanswered`: requests that went out and got no answer. The provider may have billed them.
+
+### Fixed
+- Ctrl-C ends model calls and `decide_download`. The rest of the chunk, up to 2048 rows, was still sent and billed.
+- A `Retry-After` with a date is honoured. While a pause lasts, no other query sends to the same endpoint with the same key.
+- The user and password of a proxy no longer appear in errors.
+- `http://127.0.0.2` and `http://[::1]` went through `HTTP_PROXY`. All addresses of this machine are now reached directly.
+- An answer that cannot be read is counted in `decide_stats()`.
+- `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different.
+- `decide_download` of one model no longer waits for the download of another.
+- Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
+- A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
+
 ## [2026.12.22] - 2026-12-20
 
 ### Added

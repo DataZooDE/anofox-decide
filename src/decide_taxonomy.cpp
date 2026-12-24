@@ -618,6 +618,7 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				DecideBatchRequest req;
 				req.entry = gstate.pinned_model;
 				req.local_only = bind.local_only;
+				req.ids_are_numbers = true;
 				req.state = texts[start_idx + t.row_idx];
 				DecideQuestion q;
 				q.id = "d" + std::to_string(depth) + "_t" + std::to_string(ti);

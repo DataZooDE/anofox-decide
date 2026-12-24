@@ -17,3 +17,6 @@
 [submodule "vendor/anofox-ggml-adapter"]
 	path = vendor/anofox-ggml-adapter
 	url = https://github.com/DataZooDE/anofox-ggml-adapter.git
+[submodule "datazoo-http"]
+	path = datazoo-http
+	url = https://github.com/DataZooDE/datazoo-http.git

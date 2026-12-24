@@ -28,6 +28,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
+#include <thread>
 
 namespace duckdb {
 namespace anofox {
@@ -184,7 +186,41 @@ vector<DecideCatalogEntry> BuiltinCatalog() {
 std::mutex test_lock;
 vector<DecideCatalogEntry> test_entries;
 
-std::mutex download_lock; // one download at a time per process
+//! One download at a time into a directory of this process. Waits for its turn until the query is stopped.
+class DownloadTurn {
+public:
+	DownloadTurn(const string &dir_p, const DecideQueryScope &query) : dir(dir_p) {
+		while (true) {
+			{
+				std::lock_guard<std::mutex> guard(Lock());
+				if (Busy().insert(dir).second) {
+					return;
+				}
+			}
+			if (query.canceller.Stopped()) {
+				query.ThrowStopped();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+	}
+	~DownloadTurn() {
+		std::lock_guard<std::mutex> guard(Lock());
+		Busy().erase(dir);
+	}
+	DownloadTurn(const DownloadTurn &) = delete;
+	DownloadTurn &operator=(const DownloadTurn &) = delete;
+
+private:
+	static std::mutex &Lock() {
+		static std::mutex lock;
+		return lock;
+	}
+	static std::set<string> &Busy() {
+		static std::set<string> busy;
+		return busy;
+	}
+	const string dir;
+};
 
 } // namespace
 
@@ -404,7 +440,7 @@ bool TokenMayGo(const string &url, const string &base_url) {
 
 void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file, const string &dir, int timeout_ms,
                   const DecideDownloadAuth &auth, const string &mirror_base_url, const DecideDownloadAuth &mirror_auth,
-                  DecideDownloadRow &row) {
+                  const DecideQueryScope &query, DecideDownloadRow &row) {
 	const fs::path final_path = fs::path(dir) / file.local_name;
 	const fs::path part_path = fs::path(dir) / (file.local_name + ".part");
 	row.model = entry.id;
@@ -478,7 +514,13 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 		std::ofstream out;
 		idx_t offset = have;
 		bool write_failed = false;
-		auto on_headers = [&](int status, const string &content_range) {
+		DecideFetchRequest request;
+		request.function = "decide_download";
+		request.url = url;
+		request.range_from = have;
+		request.max_bytes = file.size;
+		request.timeout_ms = timeout_ms;
+		request.on_headers = [&](int status, const string &content_range) {
 			if (status == 206) {
 				const string want = "bytes " + std::to_string(offset) + "-";
 				if (offset == 0 || content_range.compare(0, want.size(), want) != 0) {
@@ -491,7 +533,7 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 			}
 			return (bool)out;
 		};
-		auto on_data = [&](const char *data, size_t n) {
+		request.on_data = [&](const char *data, size_t n) {
 			out.write(data, (std::streamsize)n);
 			if (!out) {
 				write_failed = true;
@@ -502,8 +544,8 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 		};
 		send_token = send_token && TokenMayGo(url, token_origin);
 		const bool token_sent = send_token;
-		auto res =
-		    DecideHttpGet(url, (int64_t)have, timeout_ms, on_headers, on_data, send_token ? source_auth->token : "");
+		request.bearer_token = send_token ? source_auth->token : "";
+		const auto res = DecideFetch(request, query);
 		out.close();
 		if (write_failed) {
 			Fail("cannot write to '" + part_path.string() + "' (disk full or not writable)",
@@ -511,7 +553,7 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 		}
 		if (!res.transport_ok) {
 			if (using_mirror && (res.error_kind == "connection" || res.error_kind == "timeout" ||
-			                     res.error_kind == "read" || res.error_kind == "proxy")) {
+			                     res.error_kind == "read" || res.error_kind == "too_large" || res.error_kind == "proxy")) {
 				if (offset >= file.size) {
 					break; // A complete response must pass integrity verification, never fall back on a hash failure.
 				}
@@ -529,7 +571,7 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 				have = 0;
 				continue;
 			}
-			string why = res.error;
+			string why = res.transport_error;
 			string fix = "check the network connection (behind a proxy, set HTTPS_PROXY); " + retry;
 			if (res.error_kind == "tls") {
 				fix = "the TLS certificate of " + HostOf(url) +
@@ -624,9 +666,9 @@ void DownloadFile(const DecideCatalogEntry &entry, const DecideCatalogFile &file
 
 vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, const string &cache_dir, int timeout_ms,
                                               const DecideDownloadAuth &auth, const string &mirror_base_url,
-                                              const DecideDownloadAuth &mirror_auth) {
-	std::lock_guard<std::mutex> guard(download_lock);
+                                              const DecideDownloadAuth &mirror_auth, const DecideQueryScope &query) {
 	const string dir = DecideCatalogModelDir(cache_dir, entry);
+	const DownloadTurn turn(dir, query);
 	std::error_code ec;
 	fs::create_directories(dir, ec);
 	if (ec) {
@@ -636,7 +678,7 @@ vector<DecideDownloadRow> DecideDownloadEntry(const DecideCatalogEntry &entry, c
 	vector<DecideDownloadRow> rows;
 	for (auto &f : entry.files) {
 		DecideDownloadRow row;
-		DownloadFile(entry, f, dir, timeout_ms, auth, mirror_base_url, mirror_auth, row);
+		DownloadFile(entry, f, dir, timeout_ms, auth, mirror_base_url, mirror_auth, query, row);
 		rows.push_back(std::move(row));
 	}
 	return rows;
@@ -680,12 +722,8 @@ unique_ptr<GlobalTableFunctionState> DecideDownloadInit(ClientContext &context, 
 		                           (close.empty() ? string("") : ". Did you mean '" + close + "'?"),
 		    "use one of " + DecideJoinQuoted(ids) + ", e.g. CALL decide_download('laya-multilingual');"));
 	}
-	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
-		throw PermissionException(DecideMsg("decide_download",
-		                                    "downloading is not allowed because enable_external_access is off",
-		                                    "SET enable_external_access = true; (or put the files in the cache directory "
-		                                    "yourself, see the README)"));
-	}
+	const DecideQueryScope query(context, "decide_download", "downloading is",
+	                             "SET enable_external_access = true; (or put the files in the cache directory yourself, see the README)");
 	Value timeout_v;
 	int timeout_ms = 60000;
 	if (context.TryGetCurrentSetting("anofox_decide_timeout_ms", timeout_v) && !timeout_v.IsNull()) {
@@ -716,7 +754,7 @@ unique_ptr<GlobalTableFunctionState> DecideDownloadInit(ClientContext &context, 
 	auto state = make_uniq<DecideDownloadState>();
 	state->rows = DecideDownloadEntry(
 	    entry, DecideCacheDir(context, "decide_download"), timeout_ms, resolve_auth(entry.base_url), mirror_base_url,
-	    DecideCatalogMirrored(entry.id) ? resolve_auth(mirror_base_url) : DecideDownloadAuth());
+	    DecideCatalogMirrored(entry.id) ? resolve_auth(mirror_base_url) : DecideDownloadAuth(), query);
 	return std::move(state);
 }
 
