@@ -420,7 +420,8 @@ Sends **anonymous** usage telemetry (extension load and per-function call counts
 answers, model ids, endpoints, keys, or SQL) to PostHog EU through the shared
 [`posthog-telemetry`](https://github.com/DataZooDE/posthog-telemetry) library, matching the other anofox
 extensions. CI environments are auto-detected and telemetry is disabled there. Opt out any time with
-`export DATAZOO_DISABLE_TELEMETRY=1` or `SET anofox_telemetry_enabled = false;`. Details in [TELEMETRY.md](TELEMETRY.md).
+`export DATAZOO_DISABLE_TELEMETRY=1` or `SET anofox_telemetry_enabled = false;`. Nothing is sent while
+`enable_external_access` is `false`. Details in [TELEMETRY.md](TELEMETRY.md).
 
 ## Feedback & Citation
 
