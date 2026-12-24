@@ -340,6 +340,21 @@ TEST_CASE("which answers are worth another request", "[anofox_decide][wire]") {
 	}
 }
 
+TEST_CASE("the statistics count what was sent", "[anofox_decide][wire]") {
+	RawServer server([&](int n, const string &) { return n < 2 ? Http(429, "Retry-After: 0\r\n", "") : Http(200, "", kGood); });
+	auto cfg = Cfg(server.port);
+	cfg.max_retries = 5;
+	vector<DecideRemoteJob> jobs(1);
+	jobs[0].cfg = cfg;
+	const string text = "I want my money back.";
+	const vector<DecideQuestion> questions = {Refund()};
+	jobs[0].state = &text;
+	jobs[0].questions = &questions;
+	DecideRemoteRunJobs(jobs);
+	CHECK(jobs[0].stats.http_requests == 3);
+	CHECK(jobs[0].stats.http_retries == 2);
+}
+
 TEST_CASE("the pause that a service asks for is kept", "[anofox_decide][wire]") {
 	RawServer server([&](int n, const string &) { return n == 0 ? Http(429, "Retry-After: 1\r\n", "") : Http(200, "", kGood); });
 	auto cfg = Cfg(server.port);
@@ -447,6 +462,24 @@ TEST_CASE("a download that is cut off goes on where it stopped", "[anofox_decide
 	CHECK(HeaderValues(server.Requests().back(), "range") == vector<string> {"bytes=3000-"});
 	CHECK(d->Content("model.bin") == d->body);
 	CHECK(!fs::exists(d->File("model.bin.part")));
+}
+
+TEST_CASE("a mirror that breaks off is replaced by the original source, from the start", "[anofox_decide][wire][catalog]") {
+	std::unique_ptr<Download> d;
+	RawServer mirror([&](int, const string &) { return "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n" + string(3000, '?'); });
+	RawServer upstream([&](int, const string &) { return Http(200, "", d->body); });
+	d.reset(new Download(upstream.Base()));
+	d->entry.id = "julia-1"; // one that has a mirror
+	fs::create_directories(DecideCatalogModelDir(d->cache.string(), d->entry));
+	DecideDownloadAuth token;
+	token.token = "upstream_token";
+	DecideDownloadEntry(d->entry, d->cache.string(), 2000, token, mirror.Base());
+	REQUIRE(mirror.Requests().size() == 1);
+	CHECK(HeaderValues(mirror.Requests()[0], "authorization").empty());
+	REQUIRE(upstream.Requests().size() == 1);
+	CHECK(HeaderValues(upstream.Requests()[0], "range").empty());
+	CHECK(HeaderValues(upstream.Requests()[0], "authorization") == vector<string> {"Bearer upstream_token"});
+	CHECK(d->Content("model.bin") == d->body);
 }
 
 TEST_CASE("a partial file is not continued with anything but its rest", "[anofox_decide][wire][catalog]") {
