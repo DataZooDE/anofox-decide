@@ -6,6 +6,8 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.24] - 2026-12-24
+
 ### Changed
 - **Breaking: `enable_external_access = false` blocks every remote model**, a server on this machine included. Until now it only stopped downloads.
 - **A timeout is no longer retried**, because the provider may have billed the request: the error comes after one timeout instead of four. A request whose answer was lost on the way is sent at most once more.
@@ -35,6 +37,7 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `decide_download` of one model no longer waits for the download of another.
 - Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
 - A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
+- On macOS, the loadable extension read a local model's weights although `enable_external_access = false` or `allowed_directories` forbade it (#98).
 - On DuckDB 1.5.6, texts such as rules, labels, names and `block_on` keys lost their non-ASCII characters at the end (`café` became `caf`).
 - `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
 - Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
