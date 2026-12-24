@@ -1064,6 +1064,7 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			breq.state = is_local_nli ? BuildPairText(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json)
 			                          : BuildPairJson(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json);
 			breq.local_only = bind.local_only;
+			breq.ids_are_numbers = true;
 
 			DecideQuestion dq;
 			dq.id = "p" + std::to_string(offset + i);

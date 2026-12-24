@@ -190,6 +190,8 @@ struct DecideBatchRequest {
 	string state;
 	vector<DecideQuestion> questions;
 	bool local_only = false;
+	//! The ids of the questions only number the rows. Requests that differ in nothing else are the same then.
+	bool ids_are_numbers = false;
 };
 // Evaluates the requests of one chunk of rows and returns one answer list per request, in input order.
 // Identical requests (same model, text and questions) are sent once and shared. Remote requests run

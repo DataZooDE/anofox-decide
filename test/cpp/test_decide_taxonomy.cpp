@@ -652,3 +652,25 @@ TEST_CASE("decide_classify_tree guardrails: max_rows, TEMP table, SQL injection,
 		REQUIRE(duckdb_compat::ResultValue(*stats, 1, 0).GetValue<int64_t>() >= 1);
 	}
 }
+
+TEST_CASE("decide_classify_tree asks once about identical texts", "[anofox_decide][decide_taxonomy][concurrency][dedup]") {
+	MockTaxonomyServer svr([](const std::string &state, const std::string &, const std::vector<std::string> &opts) {
+		std::vector<std::pair<std::string, double>> dist;
+		for (size_t i = 0; i < opts.size(); i++) {
+			dist.emplace_back(opts[i], i == (state.find("other") == std::string::npos ? 0 : 1) ? 0.9 : 0.1);
+		}
+		return std::make_pair(false, dist);
+	});
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	Connection con(db);
+	RegisterMockModel(con, "same", svr.Port());
+	con.Query("CREATE TABLE tickets AS SELECT i AS id, CASE WHEN i = 3 THEN 'other' ELSE 'same text' END AS text FROM range(10) t(i)");
+	con.Query("CREATE TABLE tax AS SELECT * FROM (VALUES ('x', NULL, 'Billing'), ('y', NULL, 'Technical')) t(node_id, parent_id, label)");
+	auto rows = con.Query("SELECT count(*), count(DISTINCT leaf_id) FROM decide_classify_tree('tickets', 'text', 'tax', id_col := 'node_id', "
+	                      "parent_col := 'parent_id', label_col := 'label', row_id_col := 'id', beam_width := 1, model := 'same')");
+	REQUIRE((rows->HasError() ? rows->GetError() : "") == "");
+	CHECK(duckdb_compat::ResultValue(*rows, 0, 0).GetValue<int64_t>() == 10);
+	CHECK(duckdb_compat::ResultValue(*rows, 1, 0).GetValue<int64_t>() == 2);
+	CHECK(svr.Hits() == 2); // was 10
+}

@@ -429,3 +429,17 @@ TEST_CASE("decide_join one_to_one with unbalanced no_match pairs does not drop t
 	CHECK(duckdb_compat::ResultValue(*res, 2, 1).ToString() == "no_match");
 	CHECK(duckdb_compat::ResultValue(*res, 3, 1).GetValue<double>() == Approx(0.05));
 }
+
+TEST_CASE("decide_join asks once about identical pairs", "[anofox_decide][decide_join][concurrency][dedup]") {
+	MockJoinServer server([](const std::string &state, bool &) { return state.find("Globex") != std::string::npos ? 0.1 : 0.9; });
+	JoinTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true");
+	tdb.Query("CREATE SECRET same (TYPE anofox_decide, SERVICE 'openai', API_KEY 'k', SCOPE '127.0.0.1')");
+	tdb.Query("SELECT decide_register_model('same', 'openai', MAP {'endpoint': 'http://127.0.0.1:" + std::to_string(server.Port()) + "'})");
+	tdb.Query("CREATE TABLE a AS SELECT i AS id, 'Acme Corp' AS name FROM range(5) t(i)");
+	tdb.Query("CREATE TABLE b AS SELECT * FROM (VALUES (1, 'Acme Corporation'), (2, 'Globex Corporation')) t(id, name)");
+	auto rows = tdb.Query("SELECT * FROM decide_join('a', 'b', 'Same company', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], "
+	                      "right_cols := ['name'], top_k := 2, model := 'same') WHERE match_status = 'match' AND right_id = '1'");
+	CHECK(rows->RowCount() == 5);
+	CHECK(server.Hits() == 2); // was 10
+}

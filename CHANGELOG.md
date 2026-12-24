@@ -22,6 +22,7 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - The user and password of a proxy no longer appear in errors.
 - `http://127.0.0.2` and `http://[::1]` went through `HTTP_PROXY`. All addresses of this machine are now reached directly.
 - An answer that cannot be read is counted in `decide_stats()`.
+- `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different.
 - `decide_download` of one model no longer waits for the download of another.
 - Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
 - A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.

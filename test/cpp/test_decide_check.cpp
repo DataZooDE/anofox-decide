@@ -439,3 +439,16 @@ TEST_CASE("decide_check refusal classifies as review with NULL probability and e
 	CHECK(duckdb_compat::ResultValue(*sum, 5, 0).ToString() == "R2");
 	CHECK(duckdb_compat::ResultValue(*sum, 6, 0).GetValue<double>() == Approx(0.90));
 }
+
+TEST_CASE("decide_check asks once about identical rows", "[anofox_decide][decide_check][concurrency][dedup]") {
+	MockCheckServer server({0.9}, 2);
+	CheckTestDB tdb;
+	tdb.Query("SET anofox_decide_allow_remote = true");
+	tdb.Query("CREATE SECRET same (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1')");
+	tdb.Query("SELECT decide_register_model('same', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" + std::to_string(server.Port()) + "'})");
+	tdb.Query("CREATE TABLE posts AS SELECT i AS id, CASE WHEN i = 7 THEN 'other' ELSE 'same text' END AS body FROM range(20) t(i)");
+	auto rows = tdb.Query("SELECT * FROM decide_check('posts', [{'name': 'a', 'rule': 'polite', 'min_p': 0.5, 'column': 'body'}, "
+	                      "{'name': 'b', 'rule': 'short', 'min_p': 0.5, 'column': 'body'}], id_col := 'id', model := 'same') WHERE verdict = 'pass'");
+	CHECK(rows->RowCount() == 40);
+	CHECK(server.Hits() == 2); // was 20
+}
