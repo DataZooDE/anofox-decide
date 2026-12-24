@@ -331,9 +331,10 @@ shared_ptr<DecideLocalSession> DecideLocalSession::Open(ClientContext &context, 
 	// The cache file is read through DuckDB's access rules first (allowed_directories / enable_external_access).
 	try {
 		FileSystem::GetFileSystem(context).OpenFile(entry.weights_path, FileOpenFlags::FILE_FLAGS_READ)->Close();
-	} catch (const PermissionException &) {
-		throw;
-	} catch (const std::exception &) {
+	} catch (const std::exception &e) {
+		if (DecideIsAccessRefused(e)) {
+			throw;
+		}
 		// not openable: DecideLoadWeights reports it with the right fix
 	}
 	if (device.backend != "cpu") {

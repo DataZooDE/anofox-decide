@@ -88,13 +88,14 @@ static unique_ptr<FileHandle> DecideOpenLocalFile(ClientContext &context, const 
 	try {
 		auto &fs = FileSystem::GetFileSystem(context);
 		return fs.OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
-	} catch (const PermissionException &e) {
-		throw PermissionException(DecideMsg(
-		    function, RolePhrase(role) + " '" + path + "' is blocked by DuckDB's file access settings (" +
-		                  DecideCleanExceptionMessage(e) + ")",
-		    "allow the folder before locking access down: SET allowed_directories = ['<folder>']; then "
-		    "SET enable_external_access = false; or register the model first."));
 	} catch (const std::exception &e) {
+		if (DecideIsAccessRefused(e)) {
+			throw PermissionException(DecideMsg(
+			    function, RolePhrase(role) + " '" + path + "' is blocked by DuckDB's file access settings (" +
+			                  DecideCleanExceptionMessage(e) + ")",
+			    "allow the folder before locking access down: SET allowed_directories = ['<folder>']; then "
+			    "SET enable_external_access = false; or register the model first."));
+		}
 		string reason = DecideCleanExceptionMessage(e);
 		// Ask the filesystem instead of matching the OS error text, which differs per platform
 		// ("No such file or directory" on POSIX, "The system cannot find the path specified" on Windows).

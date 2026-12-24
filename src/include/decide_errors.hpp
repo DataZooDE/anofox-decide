@@ -28,5 +28,9 @@ string DecideJoinQuoted(const vector<string> &items);
 // ({"exception_type":...,"exception_message":...}) that e.what() carries for some errors.
 string DecideCleanExceptionMessage(const std::exception &e);
 
+//! Whether DuckDB refused access. `catch (const PermissionException &)` misses it in the loadable extension on macOS when DuckDB
+//! itself threw it: DuckDB and the extension each have their own type information there, and it is compared by address.
+bool DecideIsAccessRefused(const std::exception &e);
+
 } // namespace anofox
 } // namespace duckdb
