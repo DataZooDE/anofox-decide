@@ -3,6 +3,7 @@
 #ifndef _WIN32
 #include "raw_server.hpp"
 
+#include "anofox_decide_extension.hpp"
 #include "decide_catalog.hpp"
 #include "decide_errors.hpp"
 #include "decide_remote.hpp"
@@ -333,6 +334,121 @@ TEST_CASE("a partial file is not continued with anything but its rest", "[anofox
 	CHECK(HeaderValues(requests[0], "range") == vector<string> {"bytes=1000-"});
 	CHECK(HeaderValues(requests[1], "range").empty());
 	CHECK(d->Content("model.bin") == d->body);
+}
+
+namespace {
+//! A database that knows only the models of `downloads`.
+struct DownloadSession {
+	DuckDB db {nullptr};
+	Connection con {db};
+	explicit DownloadSession(const vector<Download *> &downloads) {
+		db.LoadStaticExtension<AnofoxDecideExtension>();
+		vector<DecideCatalogEntry> entries;
+		for (auto *d : downloads) {
+			entries.push_back(d->entry);
+		}
+		DecideCatalogSetTestEntries(entries);
+		REQUIRE(!con.Query("SET anofox_decide_cache_dir = '" + downloads[0]->cache.string() + "'")->HasError());
+		REQUIRE(!con.Query("SET anofox_decide_mirror_base_url = ''")->HasError());
+	}
+	~DownloadSession() {
+		DecideCatalogSetTestEntries({});
+	}
+	string Error(const string &sql) {
+		auto result = con.Query(sql);
+		return result->HasError() ? result->GetErrorObject().RawMessage() : string();
+	}
+};
+
+//! No answer until `over`.
+string Hang(std::atomic<bool> &over) {
+	for (int i = 0; i < 500 && !over; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	return "";
+}
+} // namespace
+
+TEST_CASE("a download ends with Ctrl-C, also one that waits for its turn", "[anofox_decide][wire][catalog][interrupt]") {
+	std::atomic<bool> over {false};
+	RawServer server([&](int, const string &) { return Hang(over); });
+	Download d(server.Base());
+	DownloadSession first({&d});
+	Connection second(first.db);
+	const string sql = "CALL decide_download('wire-test')";
+	string error, waiting_error;
+	std::thread query([&] { error = first.Error(sql); });
+	while (server.Requests().empty()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	std::thread waiting([&] {
+		auto result = second.Query(sql);
+		waiting_error = result->HasError() ? result->GetErrorObject().RawMessage() : string();
+	});
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	const auto start = std::chrono::steady_clock::now();
+	second.Interrupt();
+	waiting.join();
+	CHECK(Seconds(start) < 1);
+	first.con.Interrupt();
+	query.join();
+	CHECK(Seconds(start) < 2);
+	over = true;
+	CHECK_THAT(error, Contains("Interrupted"));
+	CHECK_THAT(waiting_error, Contains("Interrupted"));
+	CHECK(server.Requests().size() == 1);
+}
+
+TEST_CASE("one download does not hold up another model", "[anofox_decide][wire][catalog]") {
+	std::atomic<bool> over {false};
+	RawServer slow([&](int, const string &) { return Hang(over); });
+	std::unique_ptr<Download> d;
+	RawServer fast([&](int, const string &) { return Http(200, "", d->body); });
+	Download hanging(slow.Base());
+	d.reset(new Download(fast.Base()));
+	d->entry.id = "another-model";
+	DownloadSession session({&hanging, d.get()});
+	Connection other(session.db);
+	std::thread query([&] { session.Error("CALL decide_download('wire-test')"); });
+	while (slow.Requests().empty()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	const auto start = std::chrono::steady_clock::now();
+	std::thread release([&] { // so that the test ends if it fails
+		while (Seconds(start) < 3 && !over) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		over = true;
+	});
+	auto result = other.Query("CALL decide_download('another-model')");
+	CHECK(!result->HasError());
+	CHECK(Seconds(start) < 2);
+	over = true;
+	release.join();
+	query.join();
+}
+
+TEST_CASE("the login of a proxy is not in the error of a download", "[anofox_decide][wire][proxy][catalog]") {
+	Download d("https://files.invalid");
+	int port;
+	{
+		RawServer gone([](int, const string &) { return string(); });
+		port = gone.port;
+	}
+	Environment env({{"HTTPS_PROXY", "http://user:hidden_password@127.0.0.1:" + std::to_string(port)}});
+	const auto message = d.Run();
+	CHECK_THAT(message, Contains("could not download model.bin"));
+	CHECK_THAT(message, !Contains("hidden_password"));
+}
+
+TEST_CASE("a download through ALL_PROXY asks for the whole address, too", "[anofox_decide][wire][proxy]") {
+	Download d("http://files.invalid");
+	const string signed_target = "http://cdn.invalid/f?b=1&a=2";
+	RawServer proxy([&](int n, const string &) { return n == 0 ? Http(302, "Location: " + signed_target + "\r\n", "") : Http(200, "", d.body); });
+	Environment env({{"ALL_PROXY", proxy.Base()}});
+	CHECK(d.Run() == "downloaded");
+	REQUIRE(proxy.Requests().size() == 2);
+	CHECK(StringUtil::Replace(FirstLine(proxy.Requests()[1]), ".invalid:80/", ".invalid/") == "GET " + signed_target + " HTTP/1.1");
 }
 
 TEST_CASE("a download is the file as it is, whatever the server could compress", "[anofox_decide][wire][catalog]") {

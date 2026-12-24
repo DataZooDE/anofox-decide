@@ -116,32 +116,6 @@ TEST_CASE("remote response parser reads noul and choice answers", "[anofox_decid
 	}
 }
 
-TEST_CASE("proxy env parsing honors bypass lists", "[anofox_decide][remote]") {
-	SECTION("proxy URL parsing") {
-		string host;
-		int port = 0;
-		REQUIRE(DecideParseProxy("http://127.0.0.1:37517", host, port));
-		REQUIRE(host == "127.0.0.1");
-		REQUIRE(port == 37517);
-		REQUIRE(DecideParseProxy("http://proxy.internal/", host, port));
-		REQUIRE(host == "proxy.internal");
-		REQUIRE(port == 80);
-		REQUIRE_FALSE(DecideParseProxy("", host, port));
-		REQUIRE_FALSE(DecideParseProxy("not a url", host, port));
-		REQUIRE_FALSE(DecideParseProxy("socks5h://127.0.0.1:34509", host, port));
-	}
-	SECTION("bypass matching") {
-		REQUIRE(DecideProxyBypass("", "127.0.0.1"));   // loopback never proxied
-		REQUIRE(DecideProxyBypass("", "localhost"));   // loopback never proxied
-		REQUIRE_FALSE(DecideProxyBypass("", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass("api.typesafe.ai", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass(".example.com", "api.example.com"));
-		REQUIRE(DecideProxyBypass("other.com, api.typesafe.ai", "api.typesafe.ai"));
-		REQUIRE_FALSE(DecideProxyBypass("other.com", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass("*", "anything.example"));
-	}
-}
-
 TEST_CASE("remote retry policy distinguishes transient from fatal", "[anofox_decide][remote]") {
 	REQUIRE(DecideStatusRetryable(429));
 	REQUIRE(DecideStatusRetryable(529));
@@ -292,6 +266,39 @@ DecideRemoteTarget Target(const char *provider, const char *endpoint = "") {
 }
 
 } // namespace
+
+TEST_CASE("the proxy comes from the environment", "[anofox_decide][remote]") {
+	const auto read = [](const string &url) {
+		http::TransportConfig config;
+		DecideReadProxy(http::ParseUrl(url).origin, config, "decide");
+		return config;
+	};
+	EnvGuard nothing({{"HTTPS_PROXY", nullptr}, {"https_proxy", nullptr}, {"HTTP_PROXY", nullptr}, {"http_proxy", nullptr},
+	                  {"ALL_PROXY", nullptr},   {"all_proxy", nullptr},   {"NO_PROXY", nullptr},   {"no_proxy", nullptr}});
+	SECTION("address, port and login") {
+		EnvGuard g({{"HTTPS_PROXY", "http://proxy.internal/"}, {"http_proxy", "us%40er:p%3Aw@127.0.0.1:37517"}});
+		auto config = read("https://api.typesafe.ai");
+		REQUIRE(config.proxy_host == "proxy.internal");
+		REQUIRE(config.proxy_port == 80);
+		REQUIRE(config.proxy_user.empty());
+		config = read("http://files.example");
+		REQUIRE(config.proxy_host == "127.0.0.1");
+		REQUIRE(config.proxy_port == 37517);
+		REQUIRE(config.proxy_user == "us@er");
+		REQUIRE(config.proxy_password == "p:w");
+	}
+	SECTION("none for this machine, even one that cannot be used") {
+		EnvGuard g({{"ALL_PROXY", "socks5h://127.0.0.1:34509"}, {"NO_PROXY", nullptr}});
+		for (auto url : {"http://localhost:1", "http://127.0.0.1:1", "http://127.9.9.9:1", "http://[::1]:1"}) {
+			REQUIRE(read(url).proxy_host.empty());
+		}
+		REQUIRE_THROWS_WITH(read("https://api.typesafe.ai"), Contains("ALL_PROXY names a proxy that cannot be used"));
+	}
+	SECTION("NO_PROXY goes to the transport") {
+		EnvGuard g({{"ALL_PROXY", "http://p:1"}, {"NO_PROXY", " other.com, .example.com ,,10.0.0.0/8"}});
+		REQUIRE(read("https://api.typesafe.ai").no_proxy == std::vector<std::string> {"other.com", ".example.com", "10.0.0.0/8"});
+	}
+}
 
 TEST_CASE("remote provider profiles are the single source of truth", "[anofox_decide][remote]") {
 	auto liquid = DecideFindRemoteProfile("liquid");
