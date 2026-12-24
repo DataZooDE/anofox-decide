@@ -910,7 +910,9 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			ApplyCalibration(entry, answers[k]);
 		}
 	}
-	DecideRemoteRunJobs(jobs);
+	if (!jobs.empty()) {
+		DecideRemoteRunJobs(jobs, DecideModelQuery(context, function, requests[firsts[job_unique[0]]].entry.id));
+	}
 	for (idx_t j = 0; j < jobs.size(); j++) {
 		if (jobs[j].stats.batches > 0 || jobs[j].stats.http_requests > 0) {
 			const auto &entry = requests[firsts[job_unique[j]]].entry;

@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "fake_transport.hpp"
 
 #include <initializer_list>
 #include "anofox_decide_extension.hpp"
@@ -168,13 +169,13 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 
 	SECTION("429 then success") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
 			if (calls == 1) {
-				return DecideHttpResponse {true, 429, "{}", ""};
+				return FakeReply {true, 429, "{}", ""};
 			}
-			return DecideHttpResponse {true, 200,
+			return FakeReply {true, 200,
 			                           R"({"model":"jev-1.13.0","answers":{"refund":{"type":"noul","noul":0.7}}})",
 			                           ""};
 		};
@@ -184,10 +185,10 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	}
 	SECTION("persistent 500 exhausts retries then throws") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
-			return DecideHttpResponse {true, 500, "boom", ""};
+			return FakeReply {true, 500, "boom", ""};
 		};
 		REQUIRE_THROWS(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport));
 		REQUIRE(calls == 3); // initial + max_retries
@@ -195,7 +196,7 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	SECTION("401 fails fast without retry and never leaks the key") {
 		int calls = 0;
 		string seen_auth;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
 		                               const string &, int) {
 			calls++;
 			for (auto &h : headers) {
@@ -203,7 +204,7 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 					seen_auth = h.second;
 				}
 			}
-			return DecideHttpResponse {true, 401, R"({"detail":"bad key"})", ""};
+			return FakeReply {true, 401, R"({"detail":"bad key"})", ""};
 		};
 		try {
 			DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport);
@@ -218,10 +219,10 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	}
 	SECTION("transport errors are retried then reported") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
-			return DecideHttpResponse {false, -1, "", "connection refused"};
+			return FakeReply {false, -1, "", "connection refused"};
 		};
 		REQUIRE_THROWS_WITH(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport),
 		                    Contains("connection refused"));
@@ -410,7 +411,7 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 	cfg.allow_remote = true;
 
 	string seen_host, seen_path, seen_auth, seen_body;
-	DecideHttpPost transport = [&](const string &host, int, bool, const string &path, const DecideHeaderList &headers,
+	FakePost transport = [&](const string &host, int, bool, const string &path, const DecideHeaderList &headers,
 	                               const string &body, int) {
 		seen_host = host;
 		seen_path = path;
@@ -420,7 +421,7 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 			}
 		}
 		seen_body = body;
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_ok = true;
 		r.status = 200;
 		// Response captured from the live D1 API (model d1).
@@ -436,9 +437,9 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 	REQUIRE(answers[0].probability == Approx(0.9983));
 
 	SECTION("errors name the provider, not TypeSafe") {
-		DecideHttpPost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
 		                                 const string &, int) {
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = 401;
 			r.body = R"({"error":{"message":"Invalid API key provided.","type":"authentication_error"}})";
@@ -517,7 +518,7 @@ TEST_CASE("strands profile: loopback default, no key needed, no Authorization he
 		cfg.allow_remote = true;
 		string seen_body;
 		bool saw_auth = false;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
 		                               const string &body, int) {
 			seen_body = body;
 			for (auto &h : headers) {
@@ -525,7 +526,7 @@ TEST_CASE("strands profile: loopback default, no key needed, no Authorization he
 					saw_auth = true;
 				}
 			}
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = 200;
 			r.body = R"({"model":"strands-decider-2B-hobson-v19","answers":{"dept":{"type":"choice","choice":"billing","probabilities":{"billing":0.845,"defect":0.091,"other":0.064},"confidence":0.768}},"usage":{"input_tokens":86,"output_tokens":1},"latency_ms":140.03})";
@@ -753,7 +754,7 @@ TEST_CASE("a connect timeout on loopback is reported as nothing listening and no
 	int calls = 0;
 	auto transport = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &, int) {
 		calls++;
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_error = "Connection timed out";
 		r.error_kind = "timeout";
 		return r;

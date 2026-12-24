@@ -189,6 +189,33 @@ TEST_CASE("the limit holds for the endpoint, across concurrent queries and datab
 	REQUIRE(server.peak >= 3);
 }
 
+TEST_CASE("the smallest limit holds for everybody, for decide_table too", "[anofox_decide][concurrency]") {
+	ConcurrencyServer server(30);
+	Session wide(server, "systemone"), narrow(server, "systemone");
+	wide.Run("SET anofox_decide_max_concurrency = 8");
+	narrow.Run("SET anofox_decide_max_concurrency = 1");
+	string wide_error, narrow_error;
+	std::thread scalars([&]() {
+		auto r = wide.con.Query("SELECT count(decide_probability(text, 'A refund is requested.', model := 'm')) FROM " + Tickets(64, 64));
+		wide_error = r->HasError() ? r->GetError() : "";
+	});
+	while (server.hits == 0) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	server.peak = 0;
+	std::thread lateral([&]() {
+		auto r = narrow.con.Query("SELECT count(*) FROM " + Tickets(12, 12) + " t, LATERAL (SELECT * FROM decide_table(t.text, "
+		                          "'[{\"id\":\"a\",\"kind\":\"binary\",\"instruction\":\"x\"}]', 'm')) dt");
+		narrow_error = r->HasError() ? r->GetError() : "";
+	});
+	lateral.join();
+	scalars.join();
+	CHECK(wide_error.empty());
+	CHECK(narrow_error.empty());
+	CHECK(server.hits == 64 + 12);
+	CHECK(server.peak <= 8); // before, decide_table came on top
+}
+
 TEST_CASE("the default is automatic: 8 for hosted providers, 1 for the local strands server",
           "[anofox_decide][concurrency]") {
 	{

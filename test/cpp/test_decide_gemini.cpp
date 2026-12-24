@@ -4,6 +4,7 @@
 // back), a safety block as a whole-request HTTP 400, and a bad key as HTTP 400 too. Keys, secrets, the gate,
 // retries and limits are the shared remote path. The fixtures were recorded live on 12 Nov 2026.
 #include "catch.hpp"
+#include "fake_transport.hpp"
 
 #include <initializer_list>
 #include "anofox_decide_extension.hpp"
@@ -92,7 +93,7 @@ vector<DecideQuestion> ThreeKinds() {
 	        Q("Ärger", "score", {"calm", "annoyed", "angry"})};
 }
 
-DecideHttpPost Reply(int status, string body, std::atomic<int> *calls = nullptr, DecideHeaderList *seen = nullptr,
+FakePost Reply(int status, string body, std::atomic<int> *calls = nullptr, DecideHeaderList *seen = nullptr,
                      string *seen_body = nullptr) {
 	return [=](const string &, int, bool, const string &, const DecideHeaderList &headers, const string &request,
 	           int) {
@@ -105,7 +106,7 @@ DecideHttpPost Reply(int status, string body, std::atomic<int> *calls = nullptr,
 		if (seen_body) {
 			*seen_body = request;
 		}
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_ok = true;
 		r.status = status;
 		r.body = body;
@@ -335,9 +336,9 @@ TEST_CASE("gemini requests: x-goog-api-key, refusals on a safety block, Gemini e
 	}
 	SECTION("a 429 is retried") {
 		std::atomic<int> calls {0};
-		DecideHttpPost limited = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &,
+		FakePost limited = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &,
 		                             int) {
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = calls++ == 0 ? 429 : 200;
 			r.retry_after = "0";

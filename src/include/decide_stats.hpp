@@ -34,6 +34,7 @@ struct DecideEvalStats {
 	int64_t questions_deduped = 0;
 	int64_t http_requests = 0;
 	int64_t http_retries = 0;
+	int64_t http_unanswered = 0; // of http_requests: sent, but no answer came; the provider may have billed them
 	int64_t refusals = 0;
 	double inference_ms = 0.0;
 	int64_t input_tokens = 0;

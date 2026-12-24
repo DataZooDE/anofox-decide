@@ -62,6 +62,7 @@ set(EXTENSION_SOURCES
         src/decide_scalars.cpp
         src/decide_table.cpp
         src/decide_remote.cpp
+        src/decide_http.cpp
         src/decide_tokenizer.cpp
         src/decide_local_nli.cpp
         src/decide_local_ggml.cpp

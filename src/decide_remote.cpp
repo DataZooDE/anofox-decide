@@ -12,6 +12,8 @@
 #include "decide_errors.hpp"
 #include "decide_remote.hpp"
 
+#include "datazoo/http/redactor.hpp"
+
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/secret/secret.hpp"
@@ -1324,6 +1326,20 @@ DecideResolvedKey DecideResolveTargetKey(ClientContext &context, const DecideRem
 	return DecideResolveServiceKey(context, target.provider, host, target.key_env);
 }
 
+//! The path is sent as it is written; what cannot be in a request line is encoded.
+static string EncodePath(const string &path) {
+	static const char digits[] = "0123456789ABCDEF";
+	string out;
+	for (unsigned char c : path) {
+		if (c <= 0x20 || c >= 0x7f || c == '#') {
+			out += {'%', digits[c >> 4], digits[c & 15]};
+		} else {
+			out += (char)c;
+		}
+	}
+	return out;
+}
+
 DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemoteTarget &target,
                                        const string &function) {
 	auto profile = DecideFindRemoteProfile(target.provider);
@@ -1373,6 +1389,7 @@ DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemot
 	// The URL path may carry the Cloudflare account id: the model's option, else the matching secret's
 	// ACCOUNT_ID, else CLOUDFLARE_ACCOUNT_ID. Checked before the key, so a missing id is reported first.
 	ExpandPathTemplate(target, cfg, function, resolved.account_id);
+	cfg.path = EncodePath(cfg.path);
 	if (cfg.api_key.empty() && !profile->requires_key) {
 		// Keyless server (e.g. a local strands-decider): no Authorization header.
 		cfg.send_auth = false;
@@ -1382,7 +1399,7 @@ DecideRemoteConfig DecideResolveConfig(ClientContext &context, const DecideRemot
 	}
 	Value timeout_v;
 	if (context.TryGetCurrentSetting("anofox_decide_timeout_ms", timeout_v) && !timeout_v.IsNull()) {
-		cfg.timeout_ms = (int)BigIntValue::Get(timeout_v.DefaultCastAs(LogicalType::BIGINT));
+		cfg.timeout_ms = (int)std::min<int64_t>(BigIntValue::Get(timeout_v.DefaultCastAs(LogicalType::BIGINT)), 24 * 60 * 60 * 1000);
 	}
 	Value retries_v;
 	if (context.TryGetCurrentSetting("anofox_decide_max_retries", retries_v) && !retries_v.IsNull()) {
@@ -1999,7 +2016,7 @@ DecideErrorInfo DecideFormatHttpError(const DecideRemoteConfig &cfg, int status,
 		info.user_error = false;
 		what = who + " timed out (HTTP " + std::to_string(status) + ")" + AttemptsPhrase(attempts, elapsed_s) + srv;
 		fix = "retry later, or give slow models more time: SET anofox_decide_timeout_ms = " +
-		      std::to_string(std::max(60000, cfg.timeout_ms * 2)) + ";";
+		      std::to_string(std::max<int64_t>(60000, int64_t(cfg.timeout_ms) * 2)) + ";";
 	} else if (status >= 500) {
 		info.user_error = false;
 		what = who + " had a server error (HTTP " + std::to_string(status) + ")" + AttemptsPhrase(attempts, elapsed_s) +
@@ -2042,14 +2059,17 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 		what = who + " did not answer within " + std::to_string(cfg.timeout_ms) + " ms" +
 		       AttemptsPhrase(attempts, elapsed_s);
 		fix = "give a slow model more time: SET anofox_decide_timeout_ms = " +
-		      std::to_string(std::max(60000, cfg.timeout_ms * 2)) +
-		      "; or fail fast with SET anofox_decide_max_retries = 0;";
+		      std::to_string(std::max<int64_t>(60000, int64_t(cfg.timeout_ms) * 2)) +
+		      (attempts > 1 ? "; or fail fast with SET anofox_decide_max_retries = 0;" : ";");
+	} else if (kind == "too_large") {
+		what = who + " sent too much (" + response.transport_error + ")";
+		fix = "check the endpoint and path in SELECT * FROM decide_models()";
 	} else if (kind == "tls") {
 		what = "the secure connection to " + HostPort(cfg) + " failed (" + response.transport_error + ")";
 		fix = "check the system CA certificates and any proxy that intercepts HTTPS; plain http:// is only allowed "
 		      "for servers on this machine";
 	} else if (kind == "proxy") {
-		what = "connecting to " + HostPort(cfg) + " through the proxy failed";
+		what = "connecting to " + HostPort(cfg) + " through the proxy failed (" + response.transport_error + ")" + AttemptsPhrase(attempts, elapsed_s);
 		fix = "check HTTPS_PROXY / HTTP_PROXY / NO_PROXY (localhost is never proxied)";
 	} else {
 		what = who + " could not be reached (" + response.transport_error + ")" + AttemptsPhrase(attempts, elapsed_s);
@@ -2057,64 +2077,6 @@ DecideErrorInfo DecideFormatTransportError(const DecideRemoteConfig &cfg, const 
 	}
 	info.message = DecideMsg(cfg.function, what, fix);
 	return info;
-}
-
-//--- In-flight limiter --------------------------------------------------------
-
-DecideInflightGate::DecideInflightGate(int limit_p) : limit(std::max(1, limit_p)) {
-}
-
-void DecideInflightGate::Acquire() {
-	std::unique_lock<std::mutex> guard(lock);
-	cv.wait(guard, [&]() { return inflight < limit; });
-	inflight++;
-}
-
-void DecideInflightGate::Release() {
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		inflight--;
-	}
-	cv.notify_one();
-}
-
-void DecideInflightGate::Throttle() {
-	std::lock_guard<std::mutex> guard(lock);
-	const auto now = std::chrono::steady_clock::now();
-	if (throttled && now - last_throttle < std::chrono::seconds(1)) {
-		return;
-	}
-	throttled = true;
-	last_throttle = now;
-	limit = std::max(1, limit / 2);
-}
-
-int DecideInflightGate::Limit() {
-	std::lock_guard<std::mutex> guard(lock);
-	return limit;
-}
-
-void DecideInflightGate::Cap(int cap) {
-	std::lock_guard<std::mutex> guard(lock);
-	limit = std::max(1, std::min(limit, cap));
-}
-
-std::shared_ptr<DecideInflightGate> DecideSharedGate(const string &host, int port, const string &api_key, int limit) {
-	static std::mutex registry_lock;
-	static std::unordered_map<string, std::weak_ptr<DecideInflightGate>> registry;
-	// The key is hashed so that the registry never holds it in clear text.
-	const string id = host + ":" + std::to_string(port) + "#" + std::to_string(std::hash<string> {}(api_key));
-	std::lock_guard<std::mutex> guard(registry_lock);
-	for (auto it = registry.begin(); it != registry.end();) { // drop gates nobody holds any more
-		it = it->second.expired() ? registry.erase(it) : std::next(it);
-	}
-	if (auto gate = registry[id].lock()) {
-		gate->Cap(limit);
-		return gate;
-	}
-	auto gate = std::make_shared<DecideInflightGate>(limit);
-	registry[id] = gate;
-	return gate;
 }
 
 //--- SIGPIPE -----------------------------------------------------------------
@@ -2192,12 +2154,6 @@ using ClientPtr = std::unique_ptr<duckdb_httplib_openssl::Client, CloseConnectio
 
 //--- Transport ---------------------------------------------------------------
 
-// Connections kept open between the requests of one worker (HTTP keep-alive): a chunk of rows pays the
-// TCP and TLS handshake once per worker instead of once per row. Not thread safe: one per worker.
-struct DecideConnections {
-	std::map<string, ClientPtr> clients;
-};
-
 static DecideHttpResponse DecideTransportFailure(duckdb_httplib_openssl::Error error) {
 	DecideHttpResponse out;
 	out.transport_error = duckdb_httplib_openssl::to_string(error);
@@ -2227,77 +2183,6 @@ static DecideHttpResponse DecideTransportFailure(duckdb_httplib_openssl::Error e
 	}
 	return out;
 }
-
-static DecideHttpPost DecideMakeHttplibTransport() {
-	auto connections = std::make_shared<DecideConnections>();
-	return [connections](const string &host, int port, bool ssl, const string &path, const DecideHeaderList &headers,
-	                     const string &body, int timeout_ms) -> DecideHttpResponse {
-		HoldSigpipe hold;
-		try {
-			duckdb_httplib_openssl::Headers h;
-			for (auto &kv : headers) {
-				h.emplace(kv.first, kv.second);
-			}
-			const int secs = std::max(1, timeout_ms / 1000);
-			const long usecs = (long)(timeout_ms % 1000) * 1000;
-			const string key = string(ssl ? "https://" : "http://") + host + ":" + std::to_string(port) + "/" +
-			                   std::to_string(timeout_ms);
-			// A reused connection may have been closed by the server while it sat idle; a failure on one
-			// is retried once on a fresh connection and never reaches the caller's retry accounting.
-			for (int fresh = 0; fresh < 2; fresh++) {
-				auto it = connections->clients.find(key);
-				const bool reused = it != connections->clients.end();
-				if (!reused) {
-					ClientPtr cli(ssl ? new duckdb_httplib_openssl::Client("https://" + host + ":" + std::to_string(port))
-					                  : new duckdb_httplib_openssl::Client(host, port));
-					NoSigpipe(*cli);
-					ApplyProxyEnv(*cli, ssl, host);
-					if (!cli->is_valid()) {
-						DecideHttpResponse bad;
-						bad.transport_error = ssl ? "invalid HTTPS endpoint" : "invalid HTTP endpoint";
-						bad.error_kind = "invalid_endpoint";
-						return bad;
-					}
-					cli->set_keep_alive(true);
-					// Never follow a redirect: httplib strips Authorization on a cross-host hop, but not
-					// x-goog-api-key. A 3xx comes back as an HTTP error instead.
-					cli->set_follow_location(false);
-					cli->set_connection_timeout(secs, usecs);
-					cli->set_read_timeout(secs, usecs);
-					cli->set_write_timeout(secs, usecs);
-					it = connections->clients.emplace(key, std::move(cli)).first;
-				}
-				auto res = it->second->Post(path.c_str(), h, body, "application/json");
-				if (res) {
-					DecideHttpResponse out;
-					out.transport_ok = true;
-					out.status = res->status;
-					out.body = res->body;
-					out.retry_after = res->get_header_value("Retry-After", "");
-					if (res->get_header_value("Connection", "") == "close") {
-						connections->clients.erase(key);
-					}
-					return out;
-				}
-				connections->clients.erase(key);
-				const auto error = res.error();
-				const bool stale = reused && (error == duckdb_httplib_openssl::Error::Read ||
-				                              error == duckdb_httplib_openssl::Error::Write ||
-				                              error == duckdb_httplib_openssl::Error::Connection);
-				if (!stale || fresh == 1) {
-					return DecideTransportFailure(error);
-				}
-			}
-			return DecideTransportFailure(duckdb_httplib_openssl::Error::Unknown);
-		} catch (const std::exception &e) {
-			DecideHttpResponse bad;
-			bad.transport_error = e.what();
-			bad.error_kind = "other";
-			return bad;
-		}
-	};
-}
-
 
 //--- Streaming GET (decide_download) -------------------------------------------
 // One GET of a large file through the same bundled httplib + OpenSSL and proxy handling as the
@@ -2906,9 +2791,21 @@ static void PopulateRemoteUsageStats(const string &response_body, const string &
 	}
 }
 
-vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig &cfg, const string &state,
-                                                       const vector<DecideQuestion> &questions,
-                                                       const DecideHttpPost &transport, DecideEvalStats *stats_out) {
+http::Origin DecideOriginOf(const DecideRemoteConfig &cfg) {
+	const bool bare_ipv6 = cfg.host.find(':') != string::npos && cfg.host[0] != '[';
+	const string host = bare_ipv6 ? "[" + cfg.host + "]" : cfg.host;
+	try {
+		return http::ParseUrl(string(cfg.ssl ? "https://" : "http://") + host + ":" + std::to_string(cfg.port)).origin;
+	} catch (const std::invalid_argument &) {
+		DecideHttpResponse bad;
+		bad.error_kind = "invalid_endpoint";
+		throw InvalidInputException(DecideFormatTransportError(cfg, bad, 0, 0).message);
+	}
+}
+
+vector<DecideAnswer> DecideRemoteEvaluateOver(const DecideRemoteConfig &cfg, const string &state, const vector<DecideQuestion> &questions,
+                                              const DecideLine &line, const DecideTurns &turns, const DecideQueryScope &query,
+                                              DecideEvalStats *stats_out) {
 	if (!cfg.allow_remote) {
 		throw InvalidInputException(GateMessage(cfg.function, cfg.registered_id.empty() ? cfg.model : cfg.registered_id,
 		                                        cfg.display, string(cfg.ssl ? "https://" : "http://") + HostPort(cfg)));
@@ -2932,18 +2829,16 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 	} else {
 		body = DecideBuildRequestJson(state, cfg.model, questions, cfg.criteria_names);
 	}
-	// NOTE: no Content-Type here — httplib's Post(path, headers, body,
-	// content_type) sets it, and a duplicate header makes some servers
-	// ignore the body content type (observed as HTTP 422).
-	const DecideHeaderList headers = DecideAuthHeaders(cfg);
-	const int max_attempts = 1 + std::max(0, cfg.max_retries);
+	DecidePostRequest request;
+	request.origin = DecideOriginOf(cfg);
+	request.path = cfg.path;
+	request.headers = DecideAuthHeaders(cfg);
+	request.api_key = cfg.send_auth ? cfg.api_key : "";
+	request.max_retries = cfg.max_retries;
+	request.body = std::move(body);
 	const auto started = std::chrono::steady_clock::now();
-	auto elapsed = [&]() {
-		return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-	};
-	DecideHttpResponse last;
-	last.transport_error = "no attempt made";
-	int attempts_run = 0;
+	auto last = DecidePost(request, line, turns, query);
+	const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 	auto finalize_stats = [&](const string &resp_body, const vector<DecideAnswer> &ans) {
 		if (!stats_out) {
 			return;
@@ -2953,84 +2848,48 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		stats_out->device = "remote";
 		stats_out->batches = 1;
 		stats_out->questions_total = static_cast<int64_t>(questions.size());
-		stats_out->http_requests = attempts_run;
-		stats_out->http_retries = std::max(0, attempts_run - 1);
-		stats_out->inference_ms = elapsed() * 1000.0;
-		PopulateRemoteUsageStats(resp_body, body, ans, *stats_out);
+		stats_out->http_requests = last.requests;
+		stats_out->http_retries = std::max(0, last.requests - 1);
+		stats_out->http_unanswered = last.unanswered;
+		stats_out->inference_ms = elapsed * 1000.0;
+		PopulateRemoteUsageStats(resp_body, request.body, ans, *stats_out);
 	};
-	for (int attempt = 0; attempt < max_attempts; attempt++) {
-		if (cfg.gate) {
-			cfg.gate->Acquire();
+	if (last.error_kind == "stopped") {
+		if (last.requests > 0) {
+			finalize_stats("", {});
 		}
+		query.ThrowStopped();
+	}
+	// Only a connect timeout is reported as "timeout" (a slow answer is "read"). On this machine a
+	// connect can only time out when nothing is listening: Windows does not refuse a closed
+	// loopback port at once but lets the SYN time out, so report both the same way.
+	if (last.error_kind == "timeout" && DecideHostIsLoopback(cfg.host)) {
+		last.error_kind = "connection";
+	}
+	// Nothing derived from a response (answer names, quoted text, server messages) may carry the key: it is
+	// removed from the body before the body is parsed, quoted or truncated anywhere.
+	if (last.transport_ok && !cfg.api_key.empty()) {
+		ReplaceAll(last.body, cfg.api_key, "<redacted>");
+		http::Redactor other_forms; // percent-encoded, escaped for JSON, base64
+		other_forms.Add(cfg.api_key);
+		last.body = other_forms.Redact(std::move(last.body));
+	}
+	if (last.transport_ok && last.status == 200) {
+		const string &id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
 		try {
-			last = transport(cfg.host, cfg.port, cfg.ssl, cfg.path, headers, body, cfg.timeout_ms);
-		} catch (...) {
-			if (cfg.gate) {
-				cfg.gate->Release();
-			}
-			throw;
-		}
-		if (cfg.gate) {
-			cfg.gate->Release();
-			if (last.transport_ok && (last.status == 429 || last.status == 529)) {
-				cfg.gate->Throttle();
-			}
-		}
-		attempts_run++;
-		// Only a connect timeout is reported as "timeout" (a slow answer is "read"). On this machine a
-		// connect can only time out when nothing is listening: Windows does not refuse a closed
-		// loopback port at once but lets the SYN time out, so report both the same way.
-		if (!last.transport_ok && last.error_kind == "timeout" && DecideHostIsLoopback(cfg.host)) {
-			last.error_kind = "connection";
-		}
-		// Nothing derived from a response (answer names, quoted text, server messages) may carry the key: it is
-		// removed from the body before the body is parsed, quoted or truncated anywhere.
-		if (last.transport_ok && !cfg.api_key.empty()) {
-			ReplaceAll(last.body, cfg.api_key, "<redacted>");
-		}
-		if (last.transport_ok && last.status == 200) {
-			const string &id = cfg.registered_id.empty() ? cfg.model : cfg.registered_id;
-			vector<DecideAnswer> parsed;
-			if (cfg.wire == DecideWire::OPENAI_DECISIONS) {
-				parsed = DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			} else if (cfg.wire == DecideWire::GEMINI_DECISIONS) {
-				parsed = DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			} else {
-				parsed = DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
-			}
+			auto parsed = cfg.wire == DecideWire::OPENAI_DECISIONS   ? DecideParseOpenAIResponseJson(last.body, questions, cfg.function, Who(cfg), id)
+			              : cfg.wire == DecideWire::GEMINI_DECISIONS ? DecideParseGeminiResponseJson(last.body, questions, cfg.function, Who(cfg), id)
+			                                                         : DecideParseResponseJson(last.body, questions, cfg.function, Who(cfg), id);
 			finalize_stats(last.body, parsed);
 			return parsed;
+		} catch (...) {
+			finalize_stats(last.body, {}); // it was paid all the same
+			throw;
 		}
-		bool retryable =
-		    !last.transport_ok || DecideStatusRetryable(last.status) || last.status < 0 || last.status >= 500;
-		// 4xx other than retryable statuses are final (bad key, bad request).
-		if (last.transport_ok && last.status >= 400 && last.status < 500 && !DecideStatusRetryable(last.status)) {
-			retryable = false;
-		}
-		// A refused connection to a server on this machine will not fix itself in a second, and a
-		// malformed endpoint never will: do not make the user wait for retries.
-		if (!last.transport_ok && (last.error_kind == "invalid_endpoint" ||
-		                           (last.error_kind == "connection" && DecideHostIsLoopback(cfg.host)))) {
-			retryable = false;
-		}
-		if (!retryable || attempt + 1 == max_attempts) {
-			break;
-		}
-		long wait_ms = std::min<long>(200L << attempt, 5000L);
-		if (!last.retry_after.empty()) {
-			try {
-				long ra = std::stol(last.retry_after) * 1000L;
-				if (ra >= 0) {
-					wait_ms = std::min(ra, 30000L);
-				}
-			} catch (...) {
-			}
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
 	}
 	if (!last.transport_ok) {
 		finalize_stats("", {});
-		auto info = DecideFormatTransportError(cfg, last, attempts_run, elapsed());
+		auto info = DecideFormatTransportError(cfg, last, last.requests, elapsed);
 		if (info.user_error) {
 			throw InvalidInputException(info.message);
 		}
@@ -3052,16 +2911,18 @@ vector<DecideAnswer> DecideRemoteEvaluateWithTransport(const DecideRemoteConfig 
 		return refused;
 	}
 	finalize_stats("", {});
-	auto info = DecideFormatHttpError(cfg, last.status, last.body, attempts_run, elapsed());
+	auto info = DecideFormatHttpError(cfg, last.status, last.body, last.requests, elapsed);
 	if (info.user_error) {
 		throw InvalidInputException(info.message);
 	}
 	throw IOException(info.message);
 }
 
-vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state,
-                                                  const vector<DecideQuestion> &questions) {
-	return DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport());
+vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg, const string &state, const vector<DecideQuestion> &questions,
+                                                  const DecideQueryScope &query, DecideEvalStats *stats) {
+	const auto origin = DecideOriginOf(cfg);
+	const DecideTurns turns(origin, cfg.api_key, cfg.max_concurrency);
+	return DecideRemoteEvaluateOver(cfg, state, questions, DecideOpenLine(origin, cfg.timeout_ms, cfg.function), turns, query, stats);
 }
 
 DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemoteTarget &target,
@@ -3092,13 +2953,18 @@ DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemot
 	return cfg;
 }
 
+DecideQueryScope DecideModelQuery(ClientContext &context, const string &function, const string &model) {
+	return DecideQueryScope(context, function, "calling model '" + model + "' is",
+	                        "open the database without enable_external_access = false (it cannot be switched on again), or use a local model");
+}
+
 vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &state,
                                           const vector<DecideQuestion> &questions,
                                           const DecideRemoteTarget &target, const string &function) {
 	auto cfg = DecideRemotePrepare(context, target, function);
 	DecideEvalStats stats;
 	try {
-		auto out = DecideRemoteEvaluateWithTransport(cfg, state, questions, DecideMakeHttplibTransport(), &stats);
+		auto out = DecideRemoteEvaluateOverHttp(cfg, state, questions, DecideModelQuery(context, function, cfg.registered_id), &stats);
 		DecideRecordEvalStats(context, stats);
 		return out;
 	} catch (...) {
@@ -3109,7 +2975,7 @@ vector<DecideAnswer> DecideRemoteEvaluate(ClientContext &context, const string &
 	}
 }
 
-void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
+void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs, const DecideQueryScope &query) {
 	if (jobs.empty()) {
 		return;
 	}
@@ -3117,22 +2983,17 @@ void DecideRemoteRunJobs(vector<DecideRemoteJob> &jobs) {
 	for (auto &job : jobs) {
 		limit = std::min(limit, std::max(1, job.cfg.max_concurrency));
 	}
-	// One gate per endpoint and key, shared with every other chunk and query sending to it right now.
-	for (auto &job : jobs) {
-		job.cfg.gate = DecideSharedGate(job.cfg.host, job.cfg.port, job.cfg.api_key, limit);
-	}
 	std::atomic<size_t> next {0};
 	std::atomic<bool> failed {false};
 	auto worker = [&]() {
-		auto transport = DecideMakeHttplibTransport(); // this worker's connections
 		while (!failed.load()) {
 			const size_t i = next.fetch_add(1);
 			if (i >= jobs.size()) {
 				break;
 			}
 			try {
-				jobs[i].answers = DecideRemoteEvaluateWithTransport(jobs[i].cfg, *jobs[i].state, *jobs[i].questions,
-				                                                    transport, &jobs[i].stats);
+				jobs[i].cfg.max_concurrency = limit;
+				jobs[i].answers = DecideRemoteEvaluateOverHttp(jobs[i].cfg, *jobs[i].state, *jobs[i].questions, query, &jobs[i].stats);
 			} catch (...) {
 				jobs[i].error = std::current_exception();
 				failed.store(true);
