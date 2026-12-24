@@ -150,6 +150,19 @@ ORDER BY left_id;
 2	20	review
 3	NULL	no_match
 
+# ... also when only the end of the key differs
+query II
+SELECT left_id, right_id
+FROM decide_join('SELECT * FROM (VALUES (1, ''a'', ''x''), (2, ''a'', ''xé''), (3, ''a'', ''x東 '')) t(id, name, k)',
+                 'SELECT * FROM (VALUES (1, ''a'', ''x''), (2, ''a'', ''xé''), (3, ''a'', ''x東'')) t(id, name, k)', 'Same',
+                 left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], right_cols := ['name'],
+                 block_on := ['k'], review_threshold := 0.45, model := 'stub')
+ORDER BY ALL;
+----
+1	1
+2	2
+3	3
+
 # 8. one_to_one + include_unmatched: the left row that lost gets no right row
 query IIII
 SELECT count(*), count(right_id), count(right_row), count(*) FILTER (WHERE match_status = 'no_match')

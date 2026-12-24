@@ -4,6 +4,7 @@
 #include "decide_errors.hpp"
 #include "decide_interrupt.hpp"
 #include "decide_sql_engine.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -641,7 +642,7 @@ string DecideSourceScanSql(const string &source_sql, optional_idx limit) {
 bool ParseDecideRelationParts(const string &raw, vector<string> &parts_out) {
 	parts_out.clear();
 	string s = raw;
-	StringUtil::Trim(s);
+	DecideTrim(s);
 	auto skip_space = [&](size_t &i) {
 		while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
 			i++;
@@ -721,7 +722,7 @@ void DecideRejectTempReferences(ClientContext &context, SelectStatement &stmt, c
 DecideResolvedSource ResolveDecideSource(ClientContext &context, const string &raw_source, const string &fn_name,
                                          const string &role, bool allow_file_paths) {
 	string raw = raw_source;
-	StringUtil::Trim(raw);
+	DecideTrim(raw);
 	const string fix = allow_file_paths ? "pass an existing file path (.csv/.parquet/.json/.jsonl), table/view name, or "
 	                                      "a single SELECT query"
 	                                    : "pass an existing table/view name or a single SELECT query";

@@ -172,12 +172,12 @@ SELECT status FROM decide_sql('count orders in the north',
 ----
 ok
 
-# --- "since X" without a reference date keeps the known bound (DuckDB 1.5.6 prints the type as "DATE")
+# --- "since X" without a reference date keeps the known bound (DuckDB 1.5.6 prints the cast as ::DATE)
 
 foreach clause BETWEEN_?from:DATE_AND_?to:DATE >=_?from:DATE
 
 query II
-SELECT status, replace(sql, '"DATE"', 'DATE') LIKE '%d >= CAST(''2025-01-01'' AS DATE)%' FROM decide_sql('total amount since Jan 2025',
+SELECT status, replace(sql, 'CAST(''2025-01-01'' AS DATE)', '''2025-01-01''::DATE') LIKE '%d >= ''2025-01-01''::DATE%' FROM decide_sql('total amount since Jan 2025',
     template := replace('SELECT sum(a.amount) FROM a WHERE? a.d_${clause}', '_', ' '),
     model := 'stub', verify := false);
 ----
@@ -334,7 +334,7 @@ SELECT status, sql LIKE '%anofox_decide%' FROM decide_compile_sql(
 ok	false
 
 query TT
-SELECT status, split_part(sql, ' WHERE ', 2) FROM decide_compile_sql(
+SELECT status, replace(split_part(sql, ' WHERE ', 2), '"DATE"', 'DATE') FROM decide_compile_sql(
     $$SELECT id FROM tk WHERE DECIDE 'total amount since Jan 2025'$$, model := 'stub', min_confidence := 0.5);
 ----
 ok	(tk.d >= CAST('2025-01-01' AS DATE))

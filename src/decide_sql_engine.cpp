@@ -6,6 +6,7 @@
 #include "decide_remote.hpp"
 #include "decide_source.hpp"
 #include "decide_sql_literals.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -75,7 +76,7 @@ vector<string> SplitCommaOptions(const string &csv) {
 	string cur;
 	for (char c : csv) {
 		if (c == ',') {
-			StringUtil::Trim(cur);
+			DecideTrim(cur);
 			if (!cur.empty()) {
 				out.push_back(cur);
 			}
@@ -84,7 +85,7 @@ vector<string> SplitCommaOptions(const string &csv) {
 			cur.push_back(c);
 		}
 	}
-	StringUtil::Trim(cur);
+	DecideTrim(cur);
 	if (!cur.empty()) {
 		out.push_back(cur);
 	}
@@ -1229,7 +1230,7 @@ LiteralMatchKind MatchPromptLiteralValue(const string &prompt, const string &raw
 			if (prefix.find("!=") != string::npos || prefix.find("<>") != string::npos) {
 				// Only count != / <> if immediately preceding
 				string trimmed = prefix;
-				StringUtil::Trim(trimmed);
+				DecideTrim(trimmed);
 				if (StringUtil::EndsWith(trimmed, "!=") || StringUtil::EndsWith(trimmed, "<>")) {
 					neg = true;
 				}
@@ -1492,7 +1493,7 @@ string SanitizeForNliPrompt(const string &raw, size_t max_len = 40) {
 			break;
 		}
 	}
-	StringUtil::Trim(out);
+	DecideTrim(out);
 	return out;
 }
 
@@ -1576,7 +1577,7 @@ string HumanizeClauseSql(const string &clause_sql, const vector<SlotMeta> &metas
 		out = StringUtil::Replace(out, "t" + std::to_string(i) + ".", "");
 	}
 	out = StringUtil::Replace(out, "\"", "");
-	StringUtil::Trim(out);
+	DecideTrim(out);
 	if (out.size() >= 2 && out.front() == '(' && out.back() == ')') {
 		out = out.substr(1, out.size() - 2);
 	}
@@ -2146,7 +2147,7 @@ PartLexicalSignal ScorePartLexicalMatch(const string &prompt, const PromptClause
 		// Exact/whole-token sample value match (e.g. 'Electronics', 'UPS', 'Germany')
 		for (const auto &sv : col.sample_values) {
 			string lo_sv = StringUtil::Lower(sv);
-			StringUtil::Trim(lo_sv);
+			DecideTrim(lo_sv);
 			if (lo_sv.size() < 3) {
 				continue;
 			}

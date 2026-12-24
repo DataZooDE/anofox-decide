@@ -11,6 +11,7 @@
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
@@ -41,7 +42,7 @@ constexpr idx_t PROFILE_ROW_LIMIT = 200;
 constexpr size_t MAX_TITLE_BYTES = 160;
 
 string TrimCopy(string s) {
-	StringUtil::Trim(s);
+	DecideTrim(s);
 	return s;
 }
 
@@ -80,15 +81,15 @@ string CleanSingleLine(const string &s, size_t max_bytes) {
 			prev_space = false;
 		}
 	}
-	StringUtil::Trim(out);
+	DecideTrim(out);
 	return TruncateUtf8(out, max_bytes);
 }
 
 string StripTrailingSemicolon(string sql) {
-	StringUtil::Trim(sql);
+	DecideTrim(sql);
 	while (!sql.empty() && sql.back() == ';') {
 		sql.pop_back();
-		StringUtil::Trim(sql);
+		DecideTrim(sql);
 	}
 	return sql;
 }

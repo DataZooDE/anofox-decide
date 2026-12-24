@@ -10,6 +10,7 @@
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -84,7 +85,7 @@ struct DecideMapGlobalState : public GlobalTableFunctionState {
 };
 
 string TrimCopy(string s) {
-	StringUtil::Trim(s);
+	DecideTrim(s);
 	return s;
 }
 
@@ -114,7 +115,7 @@ string SanitizeSampleValue(const string &s) {
 			cleaned.push_back(static_cast<char>(c));
 		}
 	}
-	StringUtil::Trim(cleaned);
+	DecideTrim(cleaned);
 	return TruncateUtf8(cleaned, MAX_SAMPLE_VALUE_BYTES);
 }
 

@@ -35,6 +35,7 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `decide_download` of one model no longer waits for the download of another.
 - Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
 - A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
+- On DuckDB 1.5.6, texts such as rules, labels, names and `block_on` keys lost their non-ASCII characters at the end (`café` became `caf`).
 - `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
 - Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
 - `decide_classify_tree` no longer adds the same child twice when a label is repeated under one parent.

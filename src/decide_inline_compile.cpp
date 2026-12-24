@@ -10,6 +10,7 @@
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_literals.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -106,7 +107,7 @@ string SanitizeLiteralForQuestion(const string &val) {
 			out += ch;
 		}
 	}
-	StringUtil::Trim(out);
+	DecideTrim(out);
 	return out;
 }
 
@@ -1507,7 +1508,7 @@ DecideSqlResult CompileInlineDecideSql(ClientContext &context, const DecideSqlOp
 	DecideScopedStats scoped_stats;
 
 	string sql = options.prompt;
-	StringUtil::Trim(sql);
+	DecideTrim(sql);
 	if (sql.empty()) {
 		result.status = "bind_error";
 		result.bind_error = "SQL query cannot be empty";
