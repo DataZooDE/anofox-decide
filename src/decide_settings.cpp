@@ -191,13 +191,14 @@ void RegisterDecideSettings(ExtensionLoader &loader) {
 	                              ") may be called, which sends the text you score to their endpoints",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateAllowRemote);
 	config.AddExtensionOption("anofox_decide_timeout_ms",
-	                          "Per-request timeout for remote model calls, in milliseconds (default 30000)",
+	                          "How long a remote model call waits for the connection and for each part of the answer, in milliseconds "
+	                          "(default 30000, at most one day)",
 	                          LogicalType::BIGINT, Value::BIGINT(30000), ValidateTimeout);
 	config.AddExtensionOption("anofox_decide_max_questions",
 	                          "Maximum questions per decide_many / decide_table call (default 100, at most 1000)",
 	                          LogicalType::BIGINT, Value::BIGINT(100), ValidateMaxQuestions);
 	config.AddExtensionOption("anofox_decide_max_concurrency",
-	                          "How many remote requests one query sends at the same time (0 to 64, default 0 = "
+	                          "How many remote requests to one endpoint with one key are under way at the same time (0 to 64, default 0 = "
 	                          "automatic: 8 for hosted providers, 1 for the local strands server). 1 sends them one "
 	                          "after another. Lower it if the service rate limits you",
 	                          LogicalType::BIGINT, Value::BIGINT(0), ValidateMaxConcurrency);
@@ -216,8 +217,8 @@ void RegisterDecideSettings(ExtensionLoader &loader) {
 	                          "use CREATE SECRET (TYPE anofox_decide, SERVICE 'typesafe', API_KEY '...') instead",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("anofox_decide_max_retries",
-	                          "Retries after a rate limit (429), server error (5xx) or connection failure for remote "
-	                          "calls (default 3, at most 10)",
+	                          "Retries after a rate limit (429), a server error (5xx) or when no connection came about, for remote "
+	                          "calls (default 3, at most 10). A timeout is not retried, as it may have been billed",
 	                          LogicalType::BIGINT, Value::BIGINT(3), ValidateMaxRetries);
 	config.AddExtensionOption("anofox_decide_max_length",
 	                          "Maximum tokens a julia-1 or julia-2 local model reads per question (default 8192; julia-1.5 never reads more than 1024); longer text is "

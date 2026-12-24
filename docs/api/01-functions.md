@@ -466,15 +466,20 @@ slightly from call to call). The [triage example](../guides/01-getting-started.m
 
 ```sql
 SET anofox_decide_max_concurrency = 4;   -- requests in flight; 1 = one at a time (default: automatic, see Settings)
-SET anofox_decide_timeout_ms = 60000;    -- slow models: more time per request
-SET anofox_decide_max_retries = 5;       -- retries after a 429, a 5xx or a connection failure
+SET anofox_decide_timeout_ms = 60000;    -- slow models: wait longer for each part of an answer
+SET anofox_decide_max_retries = 5;       -- retries after a 429, a 5xx or when no connection came about
 ```
 
-Lower the limit if your provider rate limits you. The query already halves its window after a `429`,
-honours `Retry-After`, and stops starting new requests after the first error (the error of the first
+Lower the limit if your provider rate limits you. After a `429` the limit is halved and `Retry-After` is honoured, for every
+query of the process that uses the same endpoint and key. If they set different limits, the smallest holds for all. A query ends with
+Ctrl-C, sends nothing more and stops starting new requests after the first error (the error of the first
 failing row is the one reported). Two identical `(text, question)` pairs in one chunk cost one request;
 nothing is shared across chunks or queries, because a service need not answer the same question the same
-way twice. A call whose arguments are all constants costs one request per query, and `EXPLAIN` sends nothing.
+way twice. A call whose arguments are all constants costs one request per query, and `EXPLAIN` sends nothing (except for
+[`decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map`](06-troubleshooting.md), which ask the model while planning).
+
+**Requests that may be billed twice.** A timeout is not repeated. An answer that was lost on the way is asked for at most once more.
+The column `http_unanswered` of `decide_stats()` counts the requests that went out and got no answer: the provider may have billed them.
 The defaults and ranges of these settings: [Settings](05-settings.md). Local models run one after another (or in batches with
 [`anofox_decide_batch_tokens`](03-local-models.md#batching-rows)). See
 [`examples/03_scoring_many_rows.sql`](../../examples/03_scoring_many_rows.sql).
