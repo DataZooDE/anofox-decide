@@ -16,8 +16,14 @@ add_subdirectory(datazoo-banner)
 include_directories(src/include)
 # DuckDB 1.5 / 2.0 API differences (header-only). Include path only: a
 # target_link_libraries() to duckdb_compat breaks DuckDB's export() of the
-# extension targets.
+# extension targets. The target is for datazoo-http, which takes its include path from it.
+add_subdirectory(duckdb-compat)
 include_directories(duckdb-compat/include)
+# The HTTP client shared with the other DataZoo extensions, see docs/design/datazoo-http-move.md. It compiles httplib into a
+# namespace of its own; its client of before stays out.
+set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+set(DATAZOO_OAUTH2_OLD_CLIENT OFF CACHE BOOL "" FORCE)
+add_subdirectory(datazoo-http)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -56,6 +62,7 @@ set(EXTENSION_SOURCES
         src/decide_scalars.cpp
         src/decide_table.cpp
         src/decide_remote.cpp
+        src/decide_http.cpp
         src/decide_tokenizer.cpp
         src/decide_local_nli.cpp
         src/decide_local_ggml.cpp
@@ -103,6 +110,9 @@ foreach(_tgt ${EXTENSION_NAME} ${LOADABLE_EXTENSION_NAME})
         ${CMAKE_CURRENT_SOURCE_DIR}/posthog-telemetry/include)
     target_link_libraries(${_tgt}
         datazoo_banner
+        datazoo_http_duckdb
+        datazoo_http_transport
+        datazoo_oauth2
         OpenSSL::SSL
         OpenSSL::Crypto
         anofox_ggml)
@@ -139,6 +149,8 @@ set(DECIDE_CPP_TEST_SOURCES
     test/cpp/test_decide_remote.cpp
     test/cpp/test_decide_remote_http.cpp
     test/cpp/test_decide_concurrency.cpp
+    test/cpp/test_decide_wire.cpp
+    test/cpp/test_decide_http.cpp
     test/cpp/test_decide_docs.cpp
     test/cpp/test_decide_cloudflare.cpp
     test/cpp/test_decide_openai.cpp
@@ -200,11 +212,12 @@ if(NOT CLANG_TIDY AND NOT EMSCRIPTEN AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.
         ${CMAKE_SOURCE_DIR}/third_party/httplib
         ${OPENSSL_INCLUDE_DIR}
     )
-    target_link_libraries(anofox_decide_unittest_tests PRIVATE duckdb_static OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(anofox_decide_unittest_tests PRIVATE duckdb_static datazoo_http_transport datazoo_oauth2
+        OpenSSL::SSL OpenSSL::Crypto)
 
-    # Keep OpenSSL's platform-specific link dependencies and imported-target scope for the deferred hookup.
+    # Keep the link dependencies of datazoo-http and OpenSSL (platform-specific) and imported-target scope for the deferred hookup.
     add_library(anofox_decide_test_tls INTERFACE)
-    target_link_libraries(anofox_decide_test_tls INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(anofox_decide_test_tls INTERFACE datazoo_http_transport datazoo_oauth2 OpenSSL::SSL OpenSSL::Crypto)
 
     function(anofox_decide_register_cpp_tests)
         if(TARGET unittest)

@@ -91,13 +91,14 @@ static unique_ptr<FileHandle> DecideOpenLocalFile(ClientContext &context, const 
 	try {
 		auto &fs = FileSystem::GetFileSystem(context);
 		return fs.OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
-	} catch (const PermissionException &e) {
-		throw PermissionException(DecideMsg(
-		    function, RolePhrase(role) + " '" + path + "' is blocked by DuckDB's file access settings (" +
-		                  DecideCleanExceptionMessage(e) + ")",
-		    "allow the folder before locking access down: SET allowed_directories = ['<folder>']; then "
-		    "SET enable_external_access = false; or register the model first."));
 	} catch (const std::exception &e) {
+		if (DecideIsAccessRefused(e)) {
+			throw PermissionException(DecideMsg(
+			    function, RolePhrase(role) + " '" + path + "' is blocked by DuckDB's file access settings (" +
+			                  DecideCleanExceptionMessage(e) + ")",
+			    "allow the folder before locking access down: SET allowed_directories = ['<folder>']; then "
+			    "SET enable_external_access = false; or register the model first."));
+		}
 		string reason = DecideCleanExceptionMessage(e);
 		// Ask the filesystem instead of matching the OS error text, which differs per platform
 		// ("No such file or directory" on POSIX, "The system cannot find the path specified" on Windows).
@@ -949,11 +950,8 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			ApplyCalibration(entry, answers[k]);
 		}
 	}
-	std::exception_ptr interrupted; // raised once the requests that were sent are in the stats
-	try {
-		DecideRemoteRunJobs(jobs, [&context]() { return DecideInterrupted(context); });
-	} catch (const InterruptException &) {
-		interrupted = std::current_exception();
+	if (!jobs.empty()) {
+		DecideRemoteRunJobs(jobs, DecideModelQuery(context, function, requests[firsts[job_unique[0]]].entry.id));
 	}
 	for (idx_t j = 0; j < jobs.size(); j++) {
 		if (jobs[j].stats.batches > 0 || jobs[j].stats.http_requests > 0) {
@@ -963,17 +961,11 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 			jobs[j].stats.device = "remote";
 			DecideRecordEvalStats(context, jobs[j].stats);
 		}
-		if (interrupted) {
-			continue;
-		}
 		answers[job_unique[j]] = std::move(jobs[j].answers);
 		errors[job_unique[j]] = jobs[j].error;
 		if (!errors[job_unique[j]]) {
 			ApplyCalibration(requests[firsts[job_unique[j]]].entry, answers[job_unique[j]]);
 		}
-	}
-	if (interrupted) {
-		std::rethrow_exception(interrupted);
 	}
 	for (idx_t k = 0; k < u; k++) {
 		if (errors[k]) {

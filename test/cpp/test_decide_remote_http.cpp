@@ -101,34 +101,6 @@ double Seconds(std::chrono::steady_clock::time_point since) {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
 }
 
-// Answers with a chunked body produced by `next`, which is called until it returns false.
-class StreamingServer {
-public:
-	explicit StreamingServer(std::function<bool(duckdb_httplib_openssl::DataSink &)> next) {
-		svr.Post("/decisions/v1/systemone",
-		         [this, next](const duckdb_httplib_openssl::Request &, duckdb_httplib_openssl::Response &res) {
-			         hits++;
-			         res.set_chunked_content_provider(
-			             "application/json", [this, next](size_t, duckdb_httplib_openssl::DataSink &sink) {
-				             return !stopping && next(sink);
-			             });
-		         });
-		port = svr.bind_to_any_port("127.0.0.1");
-		thread = std::thread([this]() { svr.listen_after_bind(); });
-		svr.wait_until_ready();
-	}
-	~StreamingServer() {
-		stopping = true;
-		svr.stop();
-		thread.join();
-	}
-	duckdb_httplib_openssl::Server svr;
-	std::thread thread;
-	std::atomic<bool> stopping {false};
-	std::atomic<int> hits {0};
-	int port = 0;
-};
-
 } // namespace
 
 TEST_CASE("remote 401: names the service, the server's message and where the key came from", "[anofox_decide][remote][http]") {
@@ -204,29 +176,12 @@ TEST_CASE("remote 200 with an error body instead of answers shows the server's m
 TEST_CASE("remote timeout: says how long it waited and how to change it", "[anofox_decide][remote][http]") {
 	LoopbackServer server({200, "{}", "application/json", "", 2500});
 	auto cfg = Cfg(server.port);
-	cfg.max_retries = 0;
+	cfg.max_retries = 3;
 	cfg.timeout_ms = 1000;
 	auto msg = Run(cfg);
 	REQUIRE_THAT(msg, Contains("did not answer within 1000 ms"));
 	REQUIRE_THAT(msg, Contains("SET anofox_decide_timeout_ms = 60000;"));
-	REQUIRE_THAT(msg, Contains("SET anofox_decide_max_retries = 0;"));
-}
-
-TEST_CASE("remote timeout covers the whole request, not each read", "[anofox_decide][remote][http]") {
-	// One byte every 0.4 s: no single read waits for 1 s, so only a total timeout ends this.
-	StreamingServer server([](duckdb_httplib_openssl::DataSink &sink) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(400));
-		return sink.write(" ", 1);
-	});
-	auto cfg = Cfg(server.port);
-	cfg.max_retries = 0;
-	cfg.timeout_ms = 1000;
-	const auto start = std::chrono::steady_clock::now();
-	auto msg = Run(cfg);
-	const double took = Seconds(start);
-	REQUIRE_THAT(msg, Contains("did not answer within 1000 ms"));
-	REQUIRE(took >= 0.9);
-	REQUIRE(took < 2.0);
+	REQUIRE_THAT(msg, !Contains("max_retries")); // a time-out is not repeated: the request may have been billed
 	REQUIRE(server.hits == 1);
 }
 
@@ -262,43 +217,11 @@ TEST_CASE("remote timeout on a reused connection does not send the request twice
 		}
 		return duckdb_httplib_openssl::Server::HandlerResponse::Unhandled;
 	});
-	DecideRemoteRunJobs(jobs);
+	DecideRemoteRunJobs(jobs, DecideQueryScope());
 	REQUIRE(received == 2); // one per job
 	REQUIRE(!jobs[0].error);
 	REQUIRE(jobs[0].answers.size() == 1);
 	REQUIRE(jobs[1].error);
-}
-
-TEST_CASE("a response over 8 MB is cut off, and not requested again", "[anofox_decide][remote][http]") {
-	const string expected = "response exceeds maximum allowed size of 8 MB";
-	SECTION("with Content-Length") {
-		LoopbackServer server({200, string(DECIDE_MAX_RESPONSE_BYTES + 1, ' ')});
-		auto cfg = Cfg(server.port);
-		cfg.timeout_ms = 10000;
-		REQUIRE_THAT(Run(cfg), Contains(expected));
-		REQUIRE(server.hits == 1);
-	}
-	SECTION("endless chunked body") {
-		const string block(1024 * 1024, ' ');
-		std::atomic<int> sent {0};
-		StreamingServer server([&](duckdb_httplib_openssl::DataSink &sink) {
-			sent++;
-			return sink.write(block.data(), block.size());
-		});
-		auto cfg = Cfg(server.port);
-		cfg.timeout_ms = 10000;
-		REQUIRE_THAT(Run(cfg), Contains(expected));
-		REQUIRE(server.hits == 1);
-		REQUIRE(sent < 64); // the client hung up; the rest is what socket buffers held
-	}
-	SECTION("exactly 8 MB still parses") {
-		string body = R"({"model":"d1","answers":{"q":{"type":"noul","noul":0.9}}})";
-		body.resize(DECIDE_MAX_RESPONSE_BYTES, ' ');
-		LoopbackServer server({200, body});
-		auto cfg = Cfg(server.port);
-		cfg.timeout_ms = 10000;
-		REQUIRE(Run(cfg).empty());
-	}
 }
 
 TEST_CASE("remote connection refused on loopback: start the server, and do not retry", "[anofox_decide][remote][http]") {

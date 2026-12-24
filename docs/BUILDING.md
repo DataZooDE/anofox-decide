@@ -1,10 +1,10 @@
 # Building from source
 
-Clone with submodules (`git clone --recurse-submodules`; they include the shared `posthog-telemetry` and
-`datazoo-banner` libraries), then:
+Clone with submodules (`git clone --recurse-submodules`; they include the shared `posthog-telemetry`,
+`datazoo-banner` and `datazoo-http` libraries), then:
 
 ```bash
-# vcpkg is required: vcpkg.json depends on openssl. The in-process engine (ggml) is vendored and built with the extension.
+# vcpkg is required: vcpkg.json depends on openssl and zlib. The in-process engine (ggml) is vendored and built with the extension.
 git clone https://github.com/microsoft/vcpkg && ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 export VCPKG_TOOLCHAIN_PATH=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake
 
@@ -20,7 +20,7 @@ first line is the real cause (`Could not find toolchain file: .../vcpkg_installe
 compilers are installed. For this vcpkg route, use CMake (3.19 or newer to build the bundled C++ unit tests), a C++17
 toolchain, and vcpkg.
 
-Alternatively, a Linux development build can use installed system OpenSSL directly:
+Alternatively, a Linux development build can use installed system OpenSSL and zlib directly:
 
 ```bash
 cmake -S duckdb -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \

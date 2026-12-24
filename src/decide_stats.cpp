@@ -49,6 +49,7 @@ void DecideEvalStats::Merge(const DecideEvalStats &other) {
 	questions_deduped += other.questions_deduped;
 	http_requests += other.http_requests;
 	http_retries += other.http_retries;
+	http_unanswered += other.http_unanswered;
 	refusals += other.refusals;
 	inference_ms += other.inference_ms;
 	input_tokens += other.input_tokens;
@@ -196,6 +197,7 @@ string DecideStatsToJson(const DecideEvalStats &stats) {
 	yyjson_mut_obj_add_sint(doc, root, "dedup_hits", stats.questions_deduped);
 	yyjson_mut_obj_add_sint(doc, root, "http_requests", stats.http_requests);
 	yyjson_mut_obj_add_sint(doc, root, "http_retries", stats.http_retries);
+	yyjson_mut_obj_add_sint(doc, root, "http_unanswered", stats.http_unanswered);
 	yyjson_mut_obj_add_sint(doc, root, "refusals", stats.refusals);
 	yyjson_mut_obj_add_real(doc, root, "inference_ms", stats.inference_ms);
 	yyjson_mut_obj_add_sint(doc, root, "input_tokens", stats.input_tokens);
@@ -264,6 +266,8 @@ unique_ptr<FunctionData> DecideStatsBind(ClientContext &context, TableFunctionBi
 	return_types.emplace_back(LogicalType::BIGINT);
 	names.emplace_back("cost_usd");
 	return_types.emplace_back(LogicalType::DOUBLE);
+	names.emplace_back("http_unanswered"); // last: a column in between would move the others
+	return_types.emplace_back(LogicalType::BIGINT);
 	return make_uniq<DecideStatsBindData>();
 }
 
@@ -302,6 +306,7 @@ void DecideStatsScan(ClientContext &context, TableFunctionInput &data, DataChunk
 		output.SetValue(12, count, Value::BOOLEAN(s.input_tokens_estimated));
 		output.SetValue(13, count, Value::BIGINT(s.output_tokens));
 		output.SetValue(14, count, s.has_cost ? Value::DOUBLE(s.cost_usd) : Value(LogicalType::DOUBLE));
+		output.SetValue(15, count, Value::BIGINT(s.http_unanswered));
 		gstate.offset++;
 		count++;
 	}
@@ -317,7 +322,7 @@ void RegisterDecideStats(ExtensionLoader &loader) {
 	    loader, std::move(func), "decide_stats",
 	    DecideDocs("Return last-query and cumulative session evaluation telemetry (model, provider, device, batches, "
 	               "questions, dedup_hits, http_requests, http_retries, refusals, inference_ms, input_tokens, "
-	               "tokens_estimated, output_tokens, cost_usd) across all scalar and table-function decide calls.",
+	               "tokens_estimated, output_tokens, cost_usd, http_unanswered: requests that may have been billed although no answer came) across all scalar and table-function decide calls.",
 	               "diagnostics", {{{}, {}, "SELECT * FROM decide_stats();"}}));
 }
 

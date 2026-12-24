@@ -292,9 +292,9 @@ SELECT * FROM decide_plot_query('Monthly ticket volume by priority as a stacked 
 
 ## 8. Observability: `EXPLAIN`, `EXPLAIN ANALYZE`, and `decide_stats()`
 
-- Scan/audit functions (`decide_sql`, `decide_compile_sql`, `decide_check`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`) defer all inference to the scan phase, so `EXPLAIN` runs **0 model calls** (`Plan Calls: 0 (deferred to scan)`). (`bind_replace` execute forms such as `decide_query` / `decide_map` / `decide_plot_query` must resolve output schema at bind time.)
+- Scan/audit functions (`decide_sql`, `decide_compile_sql`, `decide_check`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`) defer all inference to the scan phase, so `EXPLAIN` runs **0 model calls** (`Plan Calls: 0 (deferred to scan)`). (`bind_replace` execute forms such as `decide_query` / `decide_map` / `decide_plot_query` ask the model at bind time to resolve their output schema: `EXPLAIN`, `DESCRIBE` and `PREPARE` of them are billed.)
 - `EXPLAIN ANALYZE` surfaces `Model`, `Device`, `Model Calls`, `Inference Time`, `HTTP Retries`, `Tokens`, and `Estimated Cost` in operator `extra_info` on DuckDB 2.0+ (`HasDecideGetMetricsSupport()`).
-- `SELECT * FROM decide_stats();` works identically on both DuckDB 1.5.6 and 2.0.1.
+- `SELECT * FROM decide_stats();` works identically on both DuckDB 1.5.6 and 2.0.1. `http_unanswered` counts requests that went out and got no answer; the provider may have billed them.
 
 ```sql
 -- 1. EXPLAIN runs 0 model calls (Plan Calls: 0 (deferred to scan))

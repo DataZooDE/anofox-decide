@@ -159,13 +159,13 @@ every remote host, and `decide_doctor()` warns about them.
 | `anofox_decide_model` | unset | default model id |
 | `anofox_decide_allow_remote` | `false` | opt-in for hosted and server models |
 | `anofox_decide_max_concurrency` | `0` (auto: 8 hosted, 1 strands) | remote requests in flight per endpoint and key, across all threads and queries of the process, 0 to 64 |
-| `anofox_decide_timeout_ms` | `30000` | per remote request |
-| `anofox_decide_max_retries` | `3` | after 429 / 5xx / connection failure, 0 to 10 |
+| `anofox_decide_timeout_ms` | `30000` | per wait (connection, each part of the answer); a timeout is not retried, as it may be billed |
+| `anofox_decide_max_retries` | `3` | after 429 / 5xx / no connection, 0 to 10; a lost answer at most once |
 | `anofox_decide_max_questions` | `100` | per `decide_table` / `decide_many` call, up to 1000 |
 | `anofox_decide_api_key`, `anofox_decide_endpoint` | unset / TypeSafe URL | legacy, `typesafe` only. Use a secret instead |
 
 Local-model and GPU settings, including `anofox_decide_mirror_base_url` for the pinned model mirror or a local staging directory: `anofox-decide-local`. Proxies: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`
-and `NO_PROXY` are read (loopback is never proxied). Telemetry: `SET anofox_telemetry_enabled = false` or
+and `NO_PROXY` are read (loopback is never proxied, SOCKS is an error). `enable_external_access = false` blocks all remote models, local servers included. Telemetry: `SET anofox_telemetry_enabled = false` or
 `DATAZOO_DISABLE_TELEMETRY=1`.
 
 ## Errors and fixes
@@ -187,6 +187,7 @@ Every error has the shape `<function>: <what went wrong>. Fix: <what to run>`. R
 | `HTTP 429` | `SET anofox_decide_max_concurrency = 2;` / `SET anofox_decide_max_retries = 8;` |
 | `nothing is listening on 127.0.0.1:<port>` | start the local server |
 | `did not answer within N ms` | `SET anofox_decide_timeout_ms = 60000;` |
+| `calling model ... enable_external_access is off` | open the database without that setting, or use a local model |
 | `accepts at most 64 questions` | split the questions (Clef) |
 | `endpoint ... contains a path` | `MAP {'endpoint': 'https://host', 'path': '/v1/...'}` |
 | `provider '<x>' takes no file paths` | remote providers take an options MAP, not paths |

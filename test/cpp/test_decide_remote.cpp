@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "fake_transport.hpp"
 
 #include <initializer_list>
 #include "anofox_decide_extension.hpp"
@@ -115,44 +116,31 @@ TEST_CASE("remote response parser reads noul and choice answers", "[anofox_decid
 	}
 }
 
-TEST_CASE("proxy env parsing honors bypass lists", "[anofox_decide][remote]") {
-	SECTION("proxy URL parsing") {
-		string host;
-		int port = 0;
-		REQUIRE(DecideParseProxy("http://127.0.0.1:37517", host, port));
-		REQUIRE(host == "127.0.0.1");
-		REQUIRE(port == 37517);
-		REQUIRE(DecideParseProxy("http://proxy.internal/", host, port));
-		REQUIRE(host == "proxy.internal");
-		REQUIRE(port == 80);
-		REQUIRE_FALSE(DecideParseProxy("", host, port));
-		REQUIRE_FALSE(DecideParseProxy("not a url", host, port));
-		REQUIRE_FALSE(DecideParseProxy("socks5h://127.0.0.1:34509", host, port));
-	}
-	SECTION("bypass matching") {
-		REQUIRE(DecideProxyBypass("", "127.0.0.1"));   // loopback never proxied
-		REQUIRE(DecideProxyBypass("", "localhost"));   // loopback never proxied
-		REQUIRE_FALSE(DecideProxyBypass("", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass("api.typesafe.ai", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass(".example.com", "api.example.com"));
-		REQUIRE(DecideProxyBypass("other.com, api.typesafe.ai", "api.typesafe.ai"));
-		REQUIRE_FALSE(DecideProxyBypass("other.com", "api.typesafe.ai"));
-		REQUIRE(DecideProxyBypass("*", "anything.example"));
-	}
-}
-
 TEST_CASE("remote retry policy distinguishes transient from fatal", "[anofox_decide][remote]") {
-	REQUIRE(DecideStatusRetryable(429));
-	REQUIRE(DecideStatusRetryable(529));
-	REQUIRE(DecideStatusRetryable(500));
-	REQUIRE(DecideStatusRetryable(502));
-	REQUIRE(DecideStatusRetryable(503));
-	REQUIRE(DecideStatusRetryable(504));
-	REQUIRE_FALSE(DecideStatusRetryable(200));
-	REQUIRE_FALSE(DecideStatusRetryable(400));
-	REQUIRE_FALSE(DecideStatusRetryable(401));
-	REQUIRE_FALSE(DecideStatusRetryable(403));
-	REQUIRE_FALSE(DecideStatusRetryable(422));
+	DecideRemoteConfig cfg;
+	cfg.host = "127.0.0.1";
+	cfg.port = 9;
+	cfg.ssl = false;
+	cfg.model = "m";
+	cfg.max_retries = 1;
+	cfg.allow_remote = true;
+	const auto asked = [&](int status) {
+		int calls = 0;
+		FakePost post = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &, int) {
+			calls++;
+			return FakeReply {true, status, "{}", "", "0"};
+		};
+		REQUIRE_THROWS(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, post));
+		return calls;
+	};
+	for (int status : {429, 500, 502, 503, 504, 529}) {
+		INFO(status);
+		REQUIRE(asked(status) == 2);
+	}
+	for (int status : {301, 400, 401, 403, 404, 422, 501}) {
+		INFO(status);
+		REQUIRE(asked(status) == 1);
+	}
 }
 
 TEST_CASE("remote evaluate retries transient failures over injected transport", "[anofox_decide][remote]") {
@@ -168,13 +156,13 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 
 	SECTION("429 then success") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
 			if (calls == 1) {
-				return DecideHttpResponse {true, 429, "{}", ""};
+				return FakeReply {true, 429, "{}", ""};
 			}
-			return DecideHttpResponse {true, 200,
+			return FakeReply {true, 200,
 			                           R"({"model":"jev-1.13.0","answers":{"refund":{"type":"noul","noul":0.7}}})",
 			                           ""};
 		};
@@ -184,10 +172,10 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	}
 	SECTION("persistent 500 exhausts retries then throws") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
-			return DecideHttpResponse {true, 500, "boom", ""};
+			return FakeReply {true, 500, "boom", ""};
 		};
 		REQUIRE_THROWS(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport));
 		REQUIRE(calls == 3); // initial + max_retries
@@ -195,7 +183,7 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	SECTION("401 fails fast without retry and never leaks the key") {
 		int calls = 0;
 		string seen_auth;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
 		                               const string &, int) {
 			calls++;
 			for (auto &h : headers) {
@@ -203,7 +191,7 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 					seen_auth = h.second;
 				}
 			}
-			return DecideHttpResponse {true, 401, R"({"detail":"bad key"})", ""};
+			return FakeReply {true, 401, R"({"detail":"bad key"})", ""};
 		};
 		try {
 			DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport);
@@ -218,10 +206,10 @@ TEST_CASE("remote evaluate retries transient failures over injected transport", 
 	}
 	SECTION("transport errors are retried then reported") {
 		int calls = 0;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &,
 		                               const string &, int) {
 			calls++;
-			return DecideHttpResponse {false, -1, "", "connection refused"};
+			return FakeReply {false, -1, "", "connection refused"};
 		};
 		REQUIRE_THROWS_WITH(DecideRemoteEvaluateWithTransport(cfg, "state", {NoulQ()}, transport),
 		                    Contains("connection refused"));
@@ -291,6 +279,39 @@ DecideRemoteTarget Target(const char *provider, const char *endpoint = "") {
 }
 
 } // namespace
+
+TEST_CASE("the proxy comes from the environment", "[anofox_decide][remote]") {
+	const auto read = [](const string &url) {
+		http::TransportConfig config;
+		DecideReadProxy(http::ParseUrl(url).origin, config, "decide");
+		return config;
+	};
+	EnvGuard nothing({{"HTTPS_PROXY", nullptr}, {"https_proxy", nullptr}, {"HTTP_PROXY", nullptr}, {"http_proxy", nullptr},
+	                  {"ALL_PROXY", nullptr},   {"all_proxy", nullptr},   {"NO_PROXY", nullptr},   {"no_proxy", nullptr}});
+	SECTION("address, port and login") {
+		EnvGuard g({{"HTTPS_PROXY", "http://proxy.internal/"}, {"http_proxy", "us%40er:p%3Aw@127.0.0.1:37517"}});
+		auto config = read("https://api.typesafe.ai");
+		REQUIRE(config.proxy_host == "proxy.internal");
+		REQUIRE(config.proxy_port == 80);
+		REQUIRE(config.proxy_user.empty());
+		config = read("http://files.example");
+		REQUIRE(config.proxy_host == "127.0.0.1");
+		REQUIRE(config.proxy_port == 37517);
+		REQUIRE(config.proxy_user == "us@er");
+		REQUIRE(config.proxy_password == "p:w");
+	}
+	SECTION("none for this machine, even one that cannot be used") {
+		EnvGuard g({{"ALL_PROXY", "socks5h://127.0.0.1:34509"}, {"NO_PROXY", nullptr}});
+		for (auto url : {"http://localhost:1", "http://127.0.0.1:1", "http://127.9.9.9:1", "http://[::1]:1"}) {
+			REQUIRE(read(url).proxy_host.empty());
+		}
+		REQUIRE_THROWS_WITH(read("https://api.typesafe.ai"), Contains("ALL_PROXY names a proxy that cannot be used"));
+	}
+	SECTION("NO_PROXY goes to the transport") {
+		EnvGuard g({{"ALL_PROXY", "http://p:1"}, {"NO_PROXY", " other.com, .example.com ,,10.0.0.0/8"}});
+		REQUIRE(read("https://api.typesafe.ai").no_proxy == std::vector<std::string> {"other.com", ".example.com", "10.0.0.0/8"});
+	}
+}
 
 TEST_CASE("remote provider profiles are the single source of truth", "[anofox_decide][remote]") {
 	auto liquid = DecideFindRemoteProfile("liquid");
@@ -410,7 +431,7 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 	cfg.allow_remote = true;
 
 	string seen_host, seen_path, seen_auth, seen_body;
-	DecideHttpPost transport = [&](const string &host, int, bool, const string &path, const DecideHeaderList &headers,
+	FakePost transport = [&](const string &host, int, bool, const string &path, const DecideHeaderList &headers,
 	                               const string &body, int) {
 		seen_host = host;
 		seen_path = path;
@@ -420,7 +441,7 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 			}
 		}
 		seen_body = body;
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_ok = true;
 		r.status = 200;
 		// Response captured from the live D1 API (model d1).
@@ -436,9 +457,9 @@ TEST_CASE("liquid requests hit the D1 path with a bearer key and the wire model"
 	REQUIRE(answers[0].probability == Approx(0.9983));
 
 	SECTION("errors name the provider, not TypeSafe") {
-		DecideHttpPost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
 		                                 const string &, int) {
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = 401;
 			r.body = R"({"error":{"message":"Invalid API key provided.","type":"authentication_error"}})";
@@ -517,7 +538,7 @@ TEST_CASE("strands profile: loopback default, no key needed, no Authorization he
 		cfg.allow_remote = true;
 		string seen_body;
 		bool saw_auth = false;
-		DecideHttpPost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
+		FakePost transport = [&](const string &, int, bool, const string &, const DecideHeaderList &headers,
 		                               const string &body, int) {
 			seen_body = body;
 			for (auto &h : headers) {
@@ -525,7 +546,7 @@ TEST_CASE("strands profile: loopback default, no key needed, no Authorization he
 					saw_auth = true;
 				}
 			}
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = 200;
 			r.body = R"({"model":"strands-decider-2B-hobson-v19","answers":{"dept":{"type":"choice","choice":"billing","probabilities":{"billing":0.845,"defect":0.091,"other":0.064},"confidence":0.768}},"usage":{"input_tokens":86,"output_tokens":1},"latency_ms":140.03})";
@@ -753,7 +774,7 @@ TEST_CASE("a connect timeout on loopback is reported as nothing listening and no
 	int calls = 0;
 	auto transport = [&](const string &, int, bool, const string &, const DecideHeaderList &, const string &, int) {
 		calls++;
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_error = "Connection timed out";
 		r.error_kind = "timeout";
 		return r;

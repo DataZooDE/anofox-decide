@@ -3,6 +3,7 @@
 // answer type), everything else (keys, gate, retries, limits) is the shared remote path. The answer bodies follow
 // the examples of the OpenAI Decisions guide.
 #include "catch.hpp"
+#include "fake_transport.hpp"
 
 #include <initializer_list>
 #include "anofox_decide_extension.hpp"
@@ -336,7 +337,7 @@ TEST_CASE("openai requests: /v1/decisions, bearer key, cache key, OpenAI-specifi
 
 	string seen_path, seen_auth, seen_body;
 	int calls = 0;
-	DecideHttpPost transport = [&](const string &, int, bool, const string &path, const DecideHeaderList &headers,
+	FakePost transport = [&](const string &, int, bool, const string &path, const DecideHeaderList &headers,
 	                               const string &body, int) {
 		calls++;
 		seen_path = path;
@@ -346,7 +347,7 @@ TEST_CASE("openai requests: /v1/decisions, bearer key, cache key, OpenAI-specifi
 			}
 		}
 		seen_body = body;
-		DecideHttpResponse r;
+		FakeReply r;
 		r.transport_ok = true;
 		r.status = 200;
 		r.body = Answers({PREDICATE});
@@ -394,9 +395,9 @@ TEST_CASE("openai requests: /v1/decisions, bearer key, cache key, OpenAI-specifi
 		REQUIRE(calls == 0);
 	}
 	SECTION("a wrong key names OPENAI_API_KEY") {
-		DecideHttpPost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
+		FakePost unauthorized = [](const string &, int, bool, const string &, const DecideHeaderList &,
 		                                 const string &, int) {
-			DecideHttpResponse r;
+			FakeReply r;
 			r.transport_ok = true;
 			r.status = 401;
 			r.body = R"({"error":{"message":"Incorrect API key provided: sk-test-****.","type":"invalid_request_error","code":"invalid_api_key"}})";
@@ -412,16 +413,16 @@ TEST_CASE("openai requests: /v1/decisions, bearer key, cache key, OpenAI-specifi
 	}
 	SECTION("nothing derived from a response carries the key, not even a prefix") {
 		auto reply = [](int status, string body) {
-			return DecideHttpPost([status, body](const string &, int, bool, const string &, const DecideHeaderList &,
+			return FakePost([status, body](const string &, int, bool, const string &, const DecideHeaderList &,
 			                                     const string &, int) {
-				DecideHttpResponse r;
+				FakeReply r;
 				r.transport_ok = true;
 				r.status = status;
 				r.body = body;
 				return r;
 			});
 		};
-		auto message = [&](const DecideHttpPost &t) {
+		auto message = [&](const FakePost &t) {
 			try {
 				DecideRemoteEvaluateWithTransport(cfg, "s", {Damage()}, t);
 			} catch (std::exception &e) {

@@ -35,9 +35,10 @@ output of `decide_doctor()` and the failing call (without your key).
 | `... is rate limiting requests (HTTP 429)` | too many calls; retried with the service's Retry-After | `SET anofox_decide_max_retries = 8;` or `SET anofox_decide_max_concurrency = 2;` |
 | `... had a server error (HTTP 5xx)` | the service failed; not caused by your query | retry later or use another model |
 | `... is not reachable: nothing is listening on 127.0.0.1:<port>` | a local server (strands-decider, Kev) is not running | start it; connection refused on loopback is not retried |
-| `... did not answer within N ms` | a slow model or server | `SET anofox_decide_timeout_ms = 60000;` (or `SET anofox_decide_max_retries = 0;` to fail fast) |
-| `... response exceeds maximum allowed size of 8 MB` | the endpoint sends something other than decisions; answers are a few KB | check the endpoint in `decide_models()` |
-| `model '<id>' is called over HTTP, which is not allowed because enable_external_access is off` | DuckDB's own setting forbids remote calls, also to servers on this machine | use a local model, or start DuckDB with external access |
+| `... did not answer within N ms` | a slow model or server | `SET anofox_decide_timeout_ms = 60000;`. A timeout is not retried: the provider may already have billed the request (`http_unanswered` in `decide_stats()` counts these) |
+| `calling model '<id>' is not allowed because enable_external_access is off` | DuckDB's own setting forbids requests, also to servers on this machine | open the database without `enable_external_access = false` (it cannot be switched on again), or use a local model |
+| `... sent too much (...)` | the endpoint sends something other than decisions; answers are a few KB, the limit is 100 MB | check the endpoint in `decide_models()` |
+| `... names a proxy that cannot be used` | a SOCKS proxy, or an address that is none, in the variable that the message names | use an `http://host:port` proxy, or put the host in `NO_PROXY` |
 | `... answered HTTP 200 but not with JSON (an HTML page)` | the endpoint or path is not a System One server (a login or error page) | check the endpoint and path in `decide_models()` |
 | `endpoint '<x>' contains a path` / `has an invalid port` | an endpoint is only `scheme://host[:port]` | `MAP {'endpoint': 'https://host', 'path': '/v1/...'}` |
 
@@ -87,6 +88,7 @@ output of `decide_doctor()` and the failing call (without your key).
 | `candidate pairs exceed max_pairs` / `max_rows` exceeded | safety guardrail hit on `decide_join`, `decide_check`, or `decide_classify_tree` | add `block_on := [...]`, lower `top_k`, filter inputs, or raise `max_pairs := ...` / `max_rows := ...` |
 | `Parser Error: syntax error at or near "DECIDE"` | `DECIDE` PEG syntax used without enabling the DuckDB 2.0 dialect (or running on DuckDB 1.5.6) | on DuckDB 2.0+, run `SET current_dialect = 'decide';`; on DuckDB 1.5.6, use `decide_query(...)`, `decide_sql(...)`, `decide_check(...)`, `decide_map(...)`, `decide_join(...)`, `decide_plot(...)` |
 | `EXPLAIN` shows `Plan Calls: 0 (deferred to scan)` | expected behavior on scan/audit functions (`decide_sql`, `decide_compile_sql`, `decide_check`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`): `EXPLAIN` performs 0 model calls | run `EXPLAIN ANALYZE` (DuckDB 2.0+) or `SELECT * FROM decide_stats();` to inspect runtime calls, tokens, latency, and cost |
+| `EXPLAIN`, `DESCRIBE` or `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` or `decide_map` costs money | these functions ask the model while the query is planned, because its answer decides the columns | explain `decide_sql`, `decide_compile_sql`, `decide_plot` or `decide_map_columns` instead |
 
 ## Values and types
 

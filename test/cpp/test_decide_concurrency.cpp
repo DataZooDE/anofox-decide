@@ -191,6 +191,33 @@ TEST_CASE("the limit holds for the endpoint, across concurrent queries and datab
 	REQUIRE(server.peak >= 3);
 }
 
+TEST_CASE("the smallest limit holds for everybody, for decide_table too", "[anofox_decide][concurrency]") {
+	ConcurrencyServer server(30);
+	Session wide(server, "systemone"), narrow(server, "systemone");
+	wide.Run("SET anofox_decide_max_concurrency = 8");
+	narrow.Run("SET anofox_decide_max_concurrency = 1");
+	string wide_error, narrow_error;
+	std::thread scalars([&]() {
+		auto r = wide.con.Query("SELECT count(decide_probability(text, 'A refund is requested.', model := 'm')) FROM " + Tickets(64, 64));
+		wide_error = r->HasError() ? r->GetError() : "";
+	});
+	while (server.hits == 0) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	server.peak = 0;
+	std::thread lateral([&]() {
+		auto r = narrow.con.Query("SELECT count(*) FROM " + Tickets(12, 12) + " t, LATERAL (SELECT * FROM decide_table(t.text, "
+		                          "'[{\"id\":\"a\",\"kind\":\"binary\",\"instruction\":\"x\"}]', 'm')) dt");
+		narrow_error = r->HasError() ? r->GetError() : "";
+	});
+	lateral.join();
+	scalars.join();
+	CHECK(wide_error.empty());
+	CHECK(narrow_error.empty());
+	CHECK(server.hits == 64 + 12);
+	CHECK(server.peak <= 8); // before, decide_table came on top
+}
+
 TEST_CASE("the default is automatic: 8 for hosted providers, 1 for the local strands server",
           "[anofox_decide][concurrency]") {
 	{
@@ -519,96 +546,17 @@ TEST_CASE("a call with constant arguments is asked once per query, however many 
 	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.9));
 }
 
-//--- Cancellation, retry limits and the external-access switch ---------------------------------------
-
-namespace {
-
-const char *kAnswer = R"({"model":"m","answers":{"q":{"type":"noul","noul":0.9}}})";
-
-DecideHttpResponse HttpReply(int status, const string &body, const string &retry_after = "") {
-	DecideHttpResponse r;
-	r.transport_ok = true;
-	r.status = status;
-	r.body = body;
-	r.retry_after = retry_after;
-	return r;
-}
-
-// Jobs for DecideRemoteRunJobs with a scripted transport: reply(state's index) decides each answer. No sockets.
-struct FakeJobs {
-	FakeJobs(size_t n, const string &host) {
-		DecideQuestion q;
-		q.id = "q";
-		q.kind = "noul";
-		q.instruction = "x";
-		questions.push_back(q);
-		for (size_t i = 0; i < n; i++) {
-			states.push_back("row-" + std::to_string(i));
-		}
-		jobs.resize(n);
-		for (size_t i = 0; i < n; i++) {
-			jobs[i].cfg.host = host; // its own gate per test
-			jobs[i].cfg.api_key = "k";
-			jobs[i].cfg.allow_remote = true;
-			jobs[i].cfg.max_concurrency = (int)n;
-			jobs[i].state = &states[i];
-			jobs[i].questions = &questions;
-		}
-	}
-	std::function<DecideHttpPost()> Factory(std::function<DecideHttpResponse(size_t)> reply) {
-		return [this, reply]() -> DecideHttpPost {
-			return [this, reply](const string &, int, bool, const string &, const DecideHeaderList &, const string &body,
-			                     int) {
-				for (size_t i = 0; i < states.size(); i++) {
-					if (body.find("\"" + states[i] + "\"") != string::npos) {
-						return reply(i);
-					}
-				}
-				throw std::runtime_error("unknown state");
-			};
-		};
-	}
-	vector<string> states;
-	vector<DecideQuestion> questions;
-	vector<DecideRemoteJob> jobs;
-};
-
-string ErrorText(const std::exception_ptr &error) {
-	try {
-		std::rethrow_exception(error);
-	} catch (const std::exception &e) {
-		return DecideCleanExceptionMessage(e);
-	}
-}
-
-} // namespace
-
-TEST_CASE("an interrupt ends a Retry-After wait at once", "[anofox_decide][concurrency][cancel]") {
-	FakeJobs fake(3, "cancel-backoff.test");
-	std::atomic<int> calls {0};
-	const auto start = std::chrono::steady_clock::now();
-	REQUIRE_THROWS_AS(DecideRemoteRunJobs(fake.jobs, [&]() { return Seconds(start) > 0.15; }, fake.Factory([&](size_t) {
-		calls++;
-		return HttpReply(429, "{}", "30");
-	})),
-	                  InterruptException);
-	const double took = Seconds(start);
-	REQUIRE(took >= 0.15);
-	REQUIRE(took < 1.0);
-	REQUIRE(calls >= 1);
-	REQUIRE(calls <= 3); // nothing was sent again
-}
+//--- Cancellation and the external-access switch -----------------------------------------------------
 
 TEST_CASE("an interrupted query stops waiting for a rate-limited service", "[anofox_decide][concurrency][cancel]") {
-	ConcurrencyServer server(0, /*rate_limited=*/1000);
-	server.retry_after = "30";
-	Session s(server, "systemone");
 	// A chunk of rows, and one constant call.
 	for (const string &sql :
 	     {"SELECT count(decide_probability(text, 'A refund is requested.', model := 'm')) FROM " + Tickets(6, 6),
 	      string("SELECT decide_probability('one text', 'A refund is requested.', model := 'm')")}) {
 		INFO(sql);
-		server.hits = 0;
+		ConcurrencyServer server(0, /*rate_limited=*/1000); // of its own: every query of the key keeps the pause of the first
+		server.retry_after = "30";
+		Session s(server, "systemone");
 		std::atomic<bool> done {false};
 		std::thread interrupter([&]() {
 			while (!done && server.hits == 0) {
@@ -627,106 +575,6 @@ TEST_CASE("an interrupted query stops waiting for a rate-limited service", "[ano
 		REQUIRE(result->HasError());
 		REQUIRE(result->GetErrorObject().Type() == ExceptionType::INTERRUPT);
 		REQUIRE(took < 1.5);
-	}
-}
-
-TEST_CASE("a waiting gate can be cancelled without losing a slot", "[anofox_decide][concurrency][cancel]") {
-	DecideInflightGate gate(1);
-	REQUIRE(gate.Acquire());
-	const auto start = std::chrono::steady_clock::now();
-	REQUIRE_FALSE(gate.Acquire([&]() { return Seconds(start) > 0.1; }));
-	REQUIRE(Seconds(start) >= 0.1);
-	REQUIRE(Seconds(start) < 1.0);
-	// The cancelled waiter took nothing and gave nothing back: the capacity is still exactly one.
-	auto full = [&]() {
-		const auto from = std::chrono::steady_clock::now();
-		return !gate.Acquire([from]() { return Seconds(from) > 0.06; });
-	};
-	REQUIRE(full());
-	gate.Release();
-	REQUIRE(gate.Acquire([]() { return false; }));
-	REQUIRE(full());
-
-	// A plain waiter still gets the slot when a cancelled one was waiting next to it.
-	std::atomic<bool> cancel {false};
-	std::atomic<bool> got {false};
-	std::thread cancelled([&]() { gate.Acquire([&]() { return cancel.load(); }); });
-	std::thread plain([&]() { got = gate.Acquire(); });
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
-	cancel = true;
-	cancelled.join();
-	gate.Release();
-	plain.join();
-	REQUIRE(got);
-	gate.Release();
-}
-
-TEST_CASE("a failing row stops later rows that wait, and earlier rows still finish", "[anofox_decide][concurrency][cancel]") {
-	FakeJobs fake(3, "peer-failure.test");
-	std::atomic<int> calls0 {0};
-	std::atomic<bool> waiting {false}; // row 2 has been told to wait 30 s
-	const auto start = std::chrono::steady_clock::now();
-	DecideRemoteRunJobs(fake.jobs, {}, fake.Factory([&](size_t i) {
-		if (i == 2) {
-			waiting = true;
-			return HttpReply(503, "busy", "30"); // not 429: that would shrink the gate to the slot row 1 holds
-		}
-		if (i == 1) {
-			while (!waiting || calls0 == 0) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			}
-			return HttpReply(422, R"({"detail":"cannot score this"})");
-		}
-		return ++calls0 == 1 ? HttpReply(503, "busy", "0") : HttpReply(200, kAnswer); // succeeds on its retry
-	}));
-	REQUIRE(Seconds(start) < 2.0);
-	REQUIRE(!fake.jobs[0].error);
-	REQUIRE(fake.jobs[0].answers.size() == 1);
-	REQUIRE(fake.jobs[1].error);
-	REQUIRE_THAT(ErrorText(fake.jobs[1].error), Contains("cannot score this"));
-	REQUIRE(!fake.jobs[2].error); // given up because of row 1, which is no error of its own
-	REQUIRE(fake.jobs[2].answers.empty());
-}
-
-TEST_CASE("retries end with the time budget and never undercut Retry-After", "[anofox_decide][concurrency][cancel]") {
-	SECTION("a wait that would exceed the budget is not started") {
-		FakeJobs fake(1, "budget.test");
-		fake.jobs[0].cfg.timeout_ms = 100;
-		fake.jobs[0].cfg.retry_budget_ms = 1000;
-		fake.jobs[0].cfg.max_retries = 10;
-		int calls = 0;
-		const auto start = std::chrono::steady_clock::now();
-		DecideRemoteRunJobs(fake.jobs, {}, fake.Factory([&](size_t) {
-			calls++;
-			return HttpReply(429, "{}", "30");
-		}));
-		REQUIRE(Seconds(start) < 1.0);
-		REQUIRE(calls == 1);
-		REQUIRE_THAT(ErrorText(fake.jobs[0].error), Contains("is rate limiting requests (HTTP 429)"));
-	}
-	SECTION("Retry-After is a lower bound") {
-		FakeJobs fake(1, "retry-after.test");
-		vector<double> at;
-		const auto start = std::chrono::steady_clock::now();
-		DecideRemoteRunJobs(fake.jobs, {}, fake.Factory([&](size_t) {
-			at.push_back(Seconds(start));
-			return at.size() == 1 ? HttpReply(429, "{}", "1") : HttpReply(200, kAnswer);
-		}));
-		REQUIRE(!fake.jobs[0].error);
-		REQUIRE(at.size() == 2);
-		REQUIRE(at[1] - at[0] >= 1.0);
-	}
-	SECTION("without Retry-After the wait is between half and all of the backoff") {
-		FakeJobs fake(1, "jitter.test");
-		vector<double> at;
-		const auto start = std::chrono::steady_clock::now();
-		DecideRemoteRunJobs(fake.jobs, {}, fake.Factory([&](size_t) {
-			at.push_back(Seconds(start));
-			return at.size() <= 2 ? HttpReply(503, "busy") : HttpReply(200, kAnswer);
-		}));
-		REQUIRE(at.size() == 3);
-		REQUIRE(at[1] - at[0] >= 0.1); // backoff 200 ms
-		REQUIRE(at[2] - at[1] >= 0.2); // backoff 400 ms
 	}
 }
 
