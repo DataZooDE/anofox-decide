@@ -53,7 +53,8 @@ class Peer:
     """A TLS server that misbehaves in one of these ways:
     awaited: reads the request, resets while the answer is awaited; early: resets right after the handshake;
     kept: answers well, keeps the connection, then resets; silent: never answers;
-    redirect: redirects to a URL with a query string, then resets that request while its answer is awaited."""
+    redirect: redirects to a URL with a query string, then resets that request while its answer is awaited;
+    untrusted: DuckDB does not trust its certificate, so no request may arrive."""
 
     def __init__(self, cert: str, key: str, kind: str) -> None:
         self.kind = kind
@@ -75,6 +76,8 @@ class Peer:
 
     def _serve(self, raw: socket.socket) -> None:
         try:
+            if self.kind == "untrusted":
+                self.asked.append(b"connection")
             tls = self.context.wrap_socket(raw, server_side=True)
             self.held.append(tls)
             if self.kind == "early":
@@ -82,6 +85,8 @@ class Peer:
                 reset(tls)
                 return
             head, body = read_request(tls)
+            if not head:
+                return
             self.asked.append(head.split(b"\r\n")[0])
             if self.kind == "awaited":
                 time.sleep(0.5)
@@ -139,6 +144,9 @@ CASES = [
     ("download: reset while the answer is awaited", "awaited", download_sql, "decide_download: "),
     ("download: reset right after the handshake", "early", download_sql, "decide_download: "),
     ("download: redirected to a signed URL, then reset", "redirect", download_sql, "decide_download: "),
+    ("a certificate that is not trusted", "untrusted", lambda url, work: scoring_sql(url, 1), "the secure connection to localhost:"),
+    # and it does not try the next source, which would hide it
+    ("download: a certificate that is not trusted", "untrusted", download_sql, "the TLS certificate of localhost"),
 ]
 
 
@@ -164,9 +172,10 @@ def main() -> int:
         for name, kind, sql, expected in CASES:
             peer = Peer(cert, key, kind)
             script = load + sql(peer.url, work) + "SELECT 'still' || ' here' AS after;\n"
+            case_env = {k: v for k, v in env.items() if kind != "untrusted" or k != "SSL_CERT_FILE"}
             try:
                 run = subprocess.run([duckdb, "-unsigned", "-no-init"], input=script, capture_output=True, text=True,
-                                     env=env, cwd=work, timeout=120)
+                                     env=case_env, cwd=work, timeout=120)
                 out = run.stdout + run.stderr
                 if run.returncode < 0:
                     problem = f"DuckDB was killed by {signal.Signals(-run.returncode).name}"
@@ -174,6 +183,8 @@ def main() -> int:
                     problem = f"the next statement was not answered (exit {run.returncode})"
                 elif not peer.asked:
                     problem = "the server was never asked"
+                elif kind == "untrusted" and set(peer.asked) != {b"connection"}:
+                    problem = "a request was sent to a server that is not trusted"
                 elif expected and expected not in out:
                     problem = f"the error does not say {expected!r}"
                 else:
