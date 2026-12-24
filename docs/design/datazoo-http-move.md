@@ -1,6 +1,6 @@
 # Moving Decide to datazoo-http
 
-Status: accepted, in work. Section 8 has the decisions.
+Status: done. Section 8 has the decisions, section 10 the measurements.
 
 Decide has two HTTP clients of its own: one on httplib for models, one on raw OpenSSL for downloads. This document says what
 depends on them, what replaces them, and what a user will notice.
@@ -248,3 +248,29 @@ proxy with a login. Most telling: a real 429, and whether a provider bills a req
 **Asynchronous requests on DuckDB 2.0**, a later step: a scalar function cannot give its thread back while it waits, so the
 `decide_*` scalars gain nothing. `decide_table`, `decide_check`, `decide_join` and `decide_taxonomy` are table functions and could
 wait without holding a thread; `Exchange::Advance` is made for that.
+
+## 10. Measured, old against new
+
+DuckDB 2.0.1, a TLS server on the same machine, nothing else building, medians of ten runs. Old is the build before the first package.
+
+| | Old | New |
+|---|---|---|
+| 2048 texts of 1 KB, 8 at a time, answered after 5 ms | 1.57 s | 1.58 s |
+| the same, 64 at a time | 0.33 s | 0.31 s |
+| the same, one after another, answered at once | 0.39 s | 0.53 s |
+| 256 texts of 1 MB, 8 at a time | 1.78 s, 934 MB | 0.77 s, 880 MB |
+| 512 texts of 1 MB, 8 DuckDB threads, 64 at a time | 1.06 s, 2542 MB, 478 connections | 0.78 s, 2503 MB, 70 connections |
+| download of 842 MB | 1.83 s, 140 MB | 1.85 s, 144 MB |
+
+So a request costs about 70 microseconds more. Models take many milliseconds.
+
+How many requests the server saw, one run each:
+
+| | Old | New |
+|---|---|---|
+| Ctrl-C after 96 of 2048 rows | 2048 requests, 25 s until the end | 96 requests, 0.03 s |
+| 8192 rows from 8 threads, a server that answers 429 above 4 at a time, default settings | failed after 1232 answers, 1972 times 429 | all answered, 24 times 429, 26 s |
+| the same with `max_retries = 10` | 10336 requests, 2144 times 429, 12 s | 8248 requests, 56 times 429, 30 s |
+
+The new limit recovers slowly after a 429 without `Retry-After`: this is the library's rule for all products. It takes longer than
+storming the server, but does not fail.
