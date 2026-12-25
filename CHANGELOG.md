@@ -6,6 +6,8 @@ All notable changes to `anofox_decide` are documented here. The format follows
 
 ## [Unreleased]
 
+## [2026.12.24] - 2026-12-24
+
 ### Changed
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
   while a request still used it).
@@ -33,6 +35,7 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - A `Retry-After` with a date is honoured. While a pause lasts, no other query sends to the same endpoint with the same key.
 - The user and password of a proxy no longer appear in errors.
 - `http://127.0.0.2` and `http://[::1]` went through `HTTP_PROXY`. All addresses of this machine are now reached directly.
+- On macOS, the loadable extension read a local model's weights although `enable_external_access = false` or `allowed_directories` forbade it (#98).
 - An answer that cannot be read is counted in `decide_stats()`.
 - `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different. `decide_classify_tree` scores 2048 rows per batch (was 64). `decide_check` and `decide_join` name the row in the error of a failing request.
 - `decide_download` of one model no longer waits for the download of another.

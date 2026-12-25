@@ -18,13 +18,13 @@ description: >
   data-quality checks, column mapping, messy or multilingual CSV/Parquet ingestion, entity
   resolution, fuzzy join, record linkage, deduplication, multi-level taxonomy or category tree
   classification, or generating a chart / visualization in DuckDB.
-version: 2026.12.22
+version: 2026.12.24
 user-invocable: false
 ---
 
 # Anofox Decide — Decision-Model SQL Primitives Suite
 
-**Extension:** `anofox_decide` v2026.12.22 | **DuckDB:** v2.0 (`DECIDE` PEG dialect + functions) & v1.5.6 (functions) | **Dual naming:** `decide_*` and `anofox_decide_*`
+**Extension:** `anofox_decide` v2026.12.24 | **DuckDB:** v2.0 (`DECIDE` PEG dialect + functions) & v1.5.6 (functions) | **Dual naming:** `decide_*` and `anofox_decide_*`
 
 Instead of letting an LLM hallucinate free-form SQL strings, `anofox_decide` decomposes every operation into **calibrated, bounded-choice decision-model calls** grounded in DuckDB's live catalog (`decide_catalog()`), bind-verified before execution.
 
