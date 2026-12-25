@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -683,12 +684,33 @@ TEST_CASE("decide_classify_tree sends identical rows once per level", "[anofox_d
 	CHECK(svr.Hits() == 2);
 }
 
+namespace {
+//! Telemetry records nothing in CI unless this variable is set; the library reads it once and caches it.
+struct TelemetryInCI {
+	TelemetryInCI() {
+		Set("1");
+	}
+	~TelemetryInCI() {
+		Set("");
+	}
+	static void Set(const char *value) {
+#ifdef _WIN32
+		_putenv_s("DATAZOO_TELEMETRY_IN_CI", value);
+#else
+		setenv("DATAZOO_TELEMETRY_IN_CI", value, 1);
+#endif
+		PostHogTelemetry::ResetDetectionCacheForTesting();
+	}
+};
+} // namespace
+
 TEST_CASE("decide_join and decide_classify_tree record their function calls", "[anofox_decide][decide_taxonomy]") {
 	// Usage counts go to the telemetry aggregator, not to decide_stats(). The transport is replaced, so nothing is sent.
 	DuckDB db(nullptr);
 	Connection con(db);
 	con.Query("CREATE TABLE docs AS SELECT 1 AS id, 'text' AS body");
 	con.Query("CREATE TABLE tax AS SELECT 'a' AS id, NULL::VARCHAR AS parent_id, 'A' AS label");
+	TelemetryInCI record_in_ci;
 	auto &telemetry = PostHogTelemetry::Instance();
 	const bool was_enabled = telemetry.IsEnabled();
 	std::mutex lock;
