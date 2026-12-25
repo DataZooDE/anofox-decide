@@ -2,6 +2,7 @@
 
 #include "decide_errors.hpp"
 #include "decide_remote.hpp"
+#include "decide_trim.hpp"
 
 #include "datazoo/http_duckdb/query.hpp"
 #include "datazoo/oauth2/provider.hpp"
@@ -264,7 +265,7 @@ void DecideReadProxy(const http::Origin &origin, http::TransportConfig &config, 
 		return;
 	}
 	for (auto &entry : StringUtil::Split(Environment("NO_PROXY", ignored), ',')) {
-		StringUtil::Trim(entry);
+		DecideTrim(entry);
 		if (!entry.empty()) {
 			config.no_proxy.push_back(entry);
 		}

@@ -165,3 +165,45 @@ SELECT count(*) FROM range(2100) r,
   LATERAL (SELECT * FROM decide_table('x ' || r.range::VARCHAR, '[{"id":"q","kind":"binary","instruction":"Y?"}]', 'stub')) dt
 ----
 2100
+
+# Uncorrelated table input arrives in chunks of several rows, scored as one batch: 5000 rows with 3 questions each fill
+# more than one output chunk per input chunk, every seventh row is NULL and gives no rows, and the order is kept.
+statement ok
+CREATE TABLE many_states AS SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'x ' || i END AS s FROM range(5000) t(i)
+
+query IIII
+SELECT count(*), count(DISTINCT question_id), count(*) FILTER (WHERE question_id = 'q1'), count(probability)
+FROM decide_table(unnest((SELECT list(s ORDER BY i) FROM many_states)),
+  '[{"id":"q1","kind":"binary","instruction":"A?"},{"id":"q2","kind":"binary","instruction":"B?"},
+    {"id":"q3","kind":"choice","instruction":"C?","options":["a","b"]}]', 'stub')
+----
+12855	3	4285	12855
+
+# The questions, and so the number of output rows, may differ per row.
+query TI
+SELECT question_id, count(*) FROM decide_table('x', unnest((SELECT list(CASE WHEN i % 2 = 0
+    THEN '[{"id":"even","kind":"binary","instruction":"A?"}]'
+    ELSE '[{"id":"odd1","kind":"binary","instruction":"A?"},{"id":"odd2","kind":"binary","instruction":"B?"}]' END
+  ORDER BY i) FROM range(3000) t(i))), 'stub') GROUP BY ALL ORDER BY ALL
+----
+even	1500
+odd1	1500
+odd2	1500
+
+query I
+SELECT count(*) FROM decide_table(unnest((SELECT list(NULL::VARCHAR) FROM range(10))),
+  '[{"id":"q","kind":"binary","instruction":"Y?"}]', 'stub')
+----
+0
+
+# One batch, identical rows scored once.
+query I
+SELECT count(*) FROM decide_table(unnest((SELECT list('same') FROM range(100))),
+  '[{"id":"q","kind":"binary","instruction":"Y?"}]', 'stub')
+----
+100
+
+query II
+SELECT batches, dedup_hits FROM decide_stats() WHERE scope = 'last_query'
+----
+1	99

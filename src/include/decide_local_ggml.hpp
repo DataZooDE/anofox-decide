@@ -34,6 +34,11 @@ shared_ptr<DecideGgmlModel> DecideGgmlOpenWeightFree(const void *graph, idx_t si
 //! The graph's inputs (initializers excluded), for the input-contract check.
 vector<string> DecideGgmlInputs(const DecideGgmlModel &model);
 
+//! Rows of the embedding table input_ids index (the model's vocabulary size), or 0 when the graph does not show it. The second form is
+//! for a graph a GPU plugin runs, which is not parsed here otherwise.
+int64_t DecideGgmlVocabRows(const DecideGgmlModel &model);
+int64_t DecideGraphVocabRows(const void *graph, idx_t size);
+
 //! Compare a graph's input names with the ones the local scorer feeds. Throws InvalidInputException naming the missing and the unused
 //! inputs when they differ (as sets); returns normally when they match.
 void DecideRequireGraphInputs(const vector<string> &actual, const vector<string> &expected, const string &function,

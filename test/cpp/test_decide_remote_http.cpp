@@ -97,6 +97,10 @@ string Run(const DecideRemoteConfig &cfg) {
 	return "";
 }
 
+double Seconds(std::chrono::steady_clock::time_point since) {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+}
+
 } // namespace
 
 TEST_CASE("remote 401: names the service, the server's message and where the key came from", "[anofox_decide][remote][http]") {
@@ -179,6 +183,45 @@ TEST_CASE("remote timeout: says how long it waited and how to change it", "[anof
 	REQUIRE_THAT(msg, Contains("SET anofox_decide_timeout_ms = 60000;"));
 	REQUIRE_THAT(msg, !Contains("max_retries")); // a time-out is not repeated: the request may have been billed
 	REQUIRE(server.hits == 1);
+}
+
+TEST_CASE("remote timeout below one second is not rounded up", "[anofox_decide][remote][http]") {
+	LoopbackServer server({200, "{}", "application/json", "", 1800});
+	auto cfg = Cfg(server.port);
+	cfg.max_retries = 0;
+	cfg.timeout_ms = 500;
+	const auto start = std::chrono::steady_clock::now();
+	auto msg = Run(cfg);
+	const double took = Seconds(start);
+	REQUIRE_THAT(msg, Contains("did not answer within 500 ms"));
+	REQUIRE(took < 1.4); // was 1.5 s
+}
+
+TEST_CASE("remote timeout on a reused connection does not send the request twice", "[anofox_decide][remote][http]") {
+	LoopbackServer server({200, R"({"model":"d1","answers":{"q":{"type":"noul","noul":0.9}}})"});
+	const string state = "I want my money back.";
+	const vector<DecideQuestion> questions = {Binary()};
+	vector<DecideRemoteJob> jobs(2);
+	for (auto &job : jobs) {
+		job.cfg = Cfg(server.port);
+		job.cfg.max_retries = 0;
+		job.cfg.timeout_ms = 500;
+		job.cfg.max_concurrency = 1; // one worker, so job 1 reuses the connection of job 0
+		job.state = &state;
+		job.questions = &questions;
+	}
+	std::atomic<int> received {0}; // hits counts only the requests that get past the stall
+	server.svr.set_pre_routing_handler([&](const duckdb_httplib_openssl::Request &, duckdb_httplib_openssl::Response &) {
+		if (++received > 1) { // the second request stalls
+			std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+		}
+		return duckdb_httplib_openssl::Server::HandlerResponse::Unhandled;
+	});
+	DecideRemoteRunJobs(jobs, DecideQueryScope());
+	REQUIRE(received == 2); // one per job
+	REQUIRE(!jobs[0].error);
+	REQUIRE(jobs[0].answers.size() == 1);
+	REQUIRE(jobs[1].error);
 }
 
 TEST_CASE("remote connection refused on loopback: start the server, and do not retry", "[anofox_decide][remote][http]") {

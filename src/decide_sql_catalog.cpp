@@ -3,6 +3,8 @@
 #include "anofox_function_alias.hpp"
 #include "decide_function_docs.hpp"
 #include "decide_guard.hpp"
+#include "decide_interrupt.hpp"
+#include "decide_source.hpp"
 #include "duckdb_compat.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -11,7 +13,6 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
@@ -20,6 +21,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 
@@ -251,6 +254,9 @@ bool IsProseStringColumn(const DecideSqlColumn &col) {
 			return true;
 		}
 	}
+	if (col.has_long_values) {
+		return true;
+	}
 	if (!col.sample_values.empty()) {
 		size_t total_len = 0;
 		for (const auto &sv : col.sample_values) {
@@ -461,51 +467,258 @@ string DecideSqlRelation::OptionDescription() const {
 	return os.str();
 }
 
+namespace {
+
+//! Longest sample that may be offered as a filter literal, in bytes. Samples are
+//! read one character past it, so a value cut by left() is always over the limit
+//! and can never be mistaken for a complete one.
+constexpr idx_t MAX_SAMPLE_BYTES = 256;
+constexpr idx_t SAMPLE_SCAN_ROWS = 4096;
+
+string SampleProjection(const DecideSqlColumn &col) {
+	return "left(CAST(" + QuoteIdent(col.name) + " AS VARCHAR), " + std::to_string(MAX_SAMPLE_BYTES + 1) + ")";
+}
+
+//! Reads the sample rows for `cols` in one scan of `rel` and stores the first
+//! `limit` distinct values per column in byte order. False when the query failed.
+bool SampleColumns(DecideReadSession &session, const DecideSqlRelation &rel, const vector<DecideSqlColumn *> &cols,
+                   idx_t limit) {
+	string projection;
+	for (const auto *col : cols) {
+		if (!projection.empty()) {
+			projection += ", ";
+		}
+		projection += SampleProjection(*col);
+	}
+	auto res = session.Query("SELECT " + projection + " FROM " + rel.qualified_sql + " LIMIT " +
+	                         std::to_string(SAMPLE_SCAN_ROWS));
+	if (!res || res->HasError()) {
+		return false;
+	}
+	vector<std::set<string>> distinct(cols.size());
+	vector<bool> has_long(cols.size(), false);
+	while (auto chunk = res->Fetch()) {
+		if (chunk->size() == 0) {
+			break;
+		}
+		for (idx_t c = 0; c < cols.size(); ++c) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				const Value v = chunk->GetValue(c, r);
+				if (v.IsNull()) {
+					continue;
+				}
+				const string &text = StringValue::Get(v);
+				if (text.size() > MAX_SAMPLE_BYTES) {
+					has_long[c] = true;
+					continue;
+				}
+				distinct[c].insert(text);
+				if (distinct[c].size() > limit) {
+					distinct[c].erase(std::prev(distinct[c].end()));
+				}
+			}
+		}
+	}
+	for (idx_t c = 0; c < cols.size(); ++c) {
+		cols[c]->sample_values.assign(distinct[c].begin(), distinct[c].end());
+		cols[c]->has_long_values = has_long[c];
+	}
+	return true;
+}
+
+} // namespace
+
 void DecidePopulateSampleValues(ClientContext &context, DecideSqlRelation &rel, idx_t limit) {
 	if (limit == 0 || !context.db || rel.qualified_sql.empty()) {
 		return;
 	}
+	if (DecideInterrupted(context)) {
+		throw InterruptException();
+	}
+	vector<DecideSqlColumn *> cols;
+	for (auto &col : rel.columns) {
+		if (col.category == "string") {
+			cols.push_back(&col);
+		}
+	}
+	if (cols.empty()) {
+		return;
+	}
+	// Sampling is best-effort: a relation that cannot be read is left without
+	// samples. Only an interrupt of the calling query gets out of here.
 	try {
-		Connection sample_conn(*context.db);
-		for (auto &col : rel.columns) {
-			if (col.category != "string") {
+		DecideReadSession session(context);
+		if (SampleColumns(session, rel, cols, limit) || cols.size() == 1) {
+			return;
+		}
+		// One bad column (a generated column that errors, say) fails the whole
+		// projection; give the others their samples one at a time.
+		for (auto *col : cols) {
+			SampleColumns(session, rel, {col}, limit);
+		}
+	} catch (InterruptException &) {
+		throw;
+	} catch (...) {
+	}
+}
+
+namespace {
+
+string DefaultCatalogName(ClientContext &context) {
+	try {
+		return ::duckdb_compat::Str(Catalog::GetCatalog(context, INVALID_CATALOG).GetName());
+	} catch (...) {
+		return "memory";
+	}
+}
+
+//! Everything about a table/view entry that is available without binding it.
+DecideSqlRelation DescribeEntryHeader(CatalogEntry &entry, SchemaCatalogEntry &schema, const string &default_catalog) {
+	const string cat_name = ::duckdb_compat::Str(schema.catalog.GetName());
+	const string sch_name = ::duckdb_compat::Str(schema.name);
+	const string entry_name = ::duckdb_compat::Str(entry.name);
+	DecideSqlRelation rel;
+	rel.catalog = cat_name;
+	rel.schema = sch_name;
+	rel.name = entry_name;
+	rel.qualified_sql = BuildQualifiedSql(cat_name, sch_name, entry_name);
+	rel.display_name = BuildDisplayName(cat_name, sch_name, entry_name, default_catalog);
+	rel.is_view = (entry.type == CatalogType::VIEW_ENTRY);
+	if (!entry.comment.IsNull()) {
+		rel.comment = entry.comment.ToString();
+	}
+	if (!schema.comment.IsNull()) {
+		rel.schema_comment = schema.comment.ToString();
+	}
+	rel.tags = ExtractEntryTags(entry);
+	return rel;
+}
+
+//! Columns and constraints. Binds the view when `entry` is one, so it can throw.
+void DescribeEntryColumns(ClientContext &context, CatalogEntry &entry, DecideSqlRelation &rel) {
+	const string &cat_name = rel.catalog;
+	const string &sch_name = rel.schema;
+	if (entry.type == CatalogType::TABLE_ENTRY) {
+		auto &table = entry.Cast<TableCatalogEntry>();
+		vector<string> pk_cols;
+		vector<string> unique_cols;
+		vector<string> not_null_cols;
+
+		for (const auto &constraint : table.GetConstraints()) {
+			if (!constraint) {
 				continue;
 			}
-			const string qcol = QuoteIdent(col.name);
-			const string sql = "SELECT DISTINCT CAST(" + qcol + " AS VARCHAR) FROM (SELECT " + qcol + " FROM " +
-			                   rel.qualified_sql + " LIMIT 4096) AS __anofox_sample WHERE " + qcol +
-			                   " IS NOT NULL ORDER BY 1 LIMIT " + std::to_string(limit);
-			try {
-				auto res = sample_conn.Query(sql);
-				if (!res || res->HasError()) {
-					continue;
+			if (constraint->type == ConstraintType::NOT_NULL) {
+				auto &nn = constraint->Cast<NotNullConstraint>();
+				not_null_cols.push_back(::duckdb_compat::Str(table.GetColumn(nn.index).GetName()));
+			} else if (constraint->type == ConstraintType::UNIQUE) {
+				auto &unique = constraint->Cast<UniqueConstraint>();
+				vector<string> key_cols;
+				if (unique.HasIndex()) {
+					key_cols.push_back(::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
+				} else {
+					key_cols = ::duckdb_compat::Strs(unique.GetColumnNames());
 				}
-				auto rows = ::duckdb_compat::FetchRows(*res);
-				col.sample_values.clear();
-				col.sample_values.reserve(rows.size());
-				for (const auto &row : rows) {
-					if (!row.empty() && !row[0].IsNull()) {
-						col.sample_values.push_back(row[0].ToString());
-					}
+				// A member of a composite key is not unique on its own.
+				if (key_cols.size() == 1) {
+					unique_cols.push_back(key_cols[0]);
 				}
-			} catch (...) {
-				// Sampling is best-effort; never abort introspection on a failing column query.
+				if (unique.IsPrimaryKey()) {
+					pk_cols = std::move(key_cols);
+				}
+			} else if (constraint->type == ConstraintType::CHECK) {
+				auto &chk = constraint->Cast<CheckConstraint>();
+				string expr_str = chk.expression ? chk.expression->ToString() : chk.ToString();
+				if (!expr_str.empty() &&
+				    std::find(rel.check_constraints.begin(), rel.check_constraints.end(), expr_str) ==
+				        rel.check_constraints.end()) {
+					rel.check_constraints.push_back(std::move(expr_str));
+				}
+			} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
+				auto &fk = constraint->Cast<ForeignKeyConstraint>();
+				auto fk_cols = ::duckdb_compat::Strs(fk.fk_columns);
+				auto ref_pk_cols = ::duckdb_compat::Strs(fk.pk_columns);
+				string other_schema = ::duckdb_compat::Str(fk.info.schema);
+				if (other_schema.empty()) {
+					other_schema = sch_name;
+				}
+				const string other_table = ::duckdb_compat::Str(fk.info.table);
+				const string other_qualified =
+				    BuildQualifiedSql(cat_name, other_schema, other_table);
+
+				DecideSqlForeignKey edge;
+				if (fk.info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
+					edge.from_relation = other_qualified;
+					edge.from_columns = std::move(fk_cols);
+					edge.to_relation = rel.qualified_sql;
+					edge.to_columns = std::move(ref_pk_cols);
+				} else {
+					edge.from_relation = rel.qualified_sql;
+					edge.from_columns = std::move(fk_cols);
+					edge.to_relation = other_qualified;
+					edge.to_columns = std::move(ref_pk_cols);
+				}
+				AppendUniqueFk(rel.foreign_keys, edge);
 			}
 		}
-	} catch (...) {
-		// Connection construction or DB access failed; leave sample_values untouched.
+
+		for (const auto &col_def : table.GetColumns().Logical()) {
+			DecideSqlColumn col;
+			col.name = ::duckdb_compat::Str(col_def.GetName());
+			col.type_name = col_def.GetType().ToString();
+			col.category = CategorizeType(col_def.GetType());
+			if (!col_def.Comment().IsNull()) {
+				col.comment = col_def.Comment().ToString();
+			}
+			col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
+			col.is_not_null = col.is_pk || ContainsCaseInsensitive(not_null_cols, col.name);
+			col.is_unique = ContainsCaseInsensitive(unique_cols, col.name);
+			col.has_default = col_def.HasDefaultValue();
+			if (col.has_default) {
+				col.default_sql = col_def.DefaultValue().ToString();
+			}
+			col.enum_values = ExtractEnumValues(col_def.GetType());
+			rel.columns.push_back(std::move(col));
+		}
+	} else {
+		auto &view = entry.Cast<ViewCatalogEntry>();
+		view.BindView(context, BindViewAction::FORCE_REBIND);
+		auto info = view.GetColumnInfo();
+		if (info) {
+			const idx_t col_count = std::min(info->names.size(), info->types.size());
+			for (idx_t i = 0; i < col_count; ++i) {
+				DecideSqlColumn col;
+				col.name = ::duckdb_compat::Str(info->names[i]);
+				col.type_name = info->types[i].ToString();
+				col.category = CategorizeType(info->types[i]);
+				auto cmt = view.GetColumnComment(i);
+				if (!cmt.IsNull()) {
+					col.comment = cmt.ToString();
+				}
+				col.enum_values = ExtractEnumValues(info->types[i]);
+				rel.columns.push_back(std::move(col));
+			}
+		}
 	}
+}
+
+} // namespace
+
+bool DecideDescribeCatalogEntry(ClientContext &context, CatalogEntry &entry, DecideSqlRelation &rel_out) {
+	if (entry.internal || (entry.type != CatalogType::TABLE_ENTRY && entry.type != CatalogType::VIEW_ENTRY)) {
+		return false;
+	}
+	auto rel = DescribeEntryHeader(entry, entry.ParentSchema(), DefaultCatalogName(context));
+	DescribeEntryColumns(context, entry, rel);
+	rel_out = std::move(rel);
+	return true;
 }
 
 vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const DecideSqlScope &scope,
                                                   vector<string> *skipped_notes) {
 	vector<DecideSqlRelation> relations;
 
-	string default_catalog = "memory";
-	try {
-		default_catalog = ::duckdb_compat::Str(Catalog::GetCatalog(context, INVALID_CATALOG).GetName());
-	} catch (...) {
-	}
+	const string default_catalog = DefaultCatalogName(context);
 
 	vector<reference<SchemaCatalogEntry>> schemas;
 	try {
@@ -565,125 +778,11 @@ vector<DecideSqlRelation> DecideIntrospectCatalog(ClientContext &context, const 
 		for (auto &entry_ref : entries) {
 			auto &entry = entry_ref.get();
 			try {
-				const string entry_name = ::duckdb_compat::Str(entry.name);
-				DecideSqlRelation rel;
-				rel.catalog = cat_name;
-				rel.schema = sch_name;
-				rel.name = entry_name;
-				rel.qualified_sql = BuildQualifiedSql(cat_name, sch_name, entry_name);
-				rel.display_name = BuildDisplayName(cat_name, sch_name, entry_name, default_catalog);
-				rel.is_view = (entry.type == CatalogType::VIEW_ENTRY);
-				if (!entry.comment.IsNull()) {
-					rel.comment = entry.comment.ToString();
-				}
-				if (!schema.comment.IsNull()) {
-					rel.schema_comment = schema.comment.ToString();
-				}
-				rel.tags = ExtractEntryTags(entry);
-
+				auto rel = DescribeEntryHeader(entry, schema, default_catalog);
 				if (!MatchesScopeTables(rel, scope.tables)) {
 					continue;
 				}
-
-				if (entry.type == CatalogType::TABLE_ENTRY) {
-					auto &table = entry.Cast<TableCatalogEntry>();
-					vector<string> pk_cols;
-					vector<string> unique_cols;
-					vector<string> not_null_cols;
-
-					for (const auto &constraint : table.GetConstraints()) {
-						if (!constraint) {
-							continue;
-						}
-						if (constraint->type == ConstraintType::NOT_NULL) {
-							auto &nn = constraint->Cast<NotNullConstraint>();
-							not_null_cols.push_back(::duckdb_compat::Str(table.GetColumn(nn.index).GetName()));
-						} else if (constraint->type == ConstraintType::UNIQUE) {
-							auto &unique = constraint->Cast<UniqueConstraint>();
-							vector<string> &target = unique.IsPrimaryKey() ? pk_cols : unique_cols;
-							if (unique.HasIndex()) {
-								target.push_back(
-								    ::duckdb_compat::Str(table.GetColumn(unique.GetIndex()).GetName()));
-							} else {
-								for (auto &c : ::duckdb_compat::Strs(unique.GetColumnNames())) {
-									target.push_back(c);
-								}
-							}
-						} else if (constraint->type == ConstraintType::CHECK) {
-							auto &chk = constraint->Cast<CheckConstraint>();
-							string expr_str = chk.expression ? chk.expression->ToString() : chk.ToString();
-							if (!expr_str.empty() &&
-							    std::find(rel.check_constraints.begin(), rel.check_constraints.end(), expr_str) ==
-							        rel.check_constraints.end()) {
-								rel.check_constraints.push_back(std::move(expr_str));
-							}
-						} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
-							auto &fk = constraint->Cast<ForeignKeyConstraint>();
-							auto fk_cols = ::duckdb_compat::Strs(fk.fk_columns);
-							auto ref_pk_cols = ::duckdb_compat::Strs(fk.pk_columns);
-							string other_schema = ::duckdb_compat::Str(fk.info.schema);
-							if (other_schema.empty()) {
-								other_schema = sch_name;
-							}
-							const string other_table = ::duckdb_compat::Str(fk.info.table);
-							const string other_qualified =
-							    BuildQualifiedSql(cat_name, other_schema, other_table);
-
-							DecideSqlForeignKey edge;
-							if (fk.info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
-								edge.from_relation = other_qualified;
-								edge.from_columns = std::move(fk_cols);
-								edge.to_relation = rel.qualified_sql;
-								edge.to_columns = std::move(ref_pk_cols);
-							} else {
-								edge.from_relation = rel.qualified_sql;
-								edge.from_columns = std::move(fk_cols);
-								edge.to_relation = other_qualified;
-								edge.to_columns = std::move(ref_pk_cols);
-							}
-							AppendUniqueFk(rel.foreign_keys, edge);
-						}
-					}
-
-					for (const auto &col_def : table.GetColumns().Logical()) {
-						DecideSqlColumn col;
-						col.name = ::duckdb_compat::Str(col_def.GetName());
-						col.type_name = col_def.GetType().ToString();
-						col.category = CategorizeType(col_def.GetType());
-						if (!col_def.Comment().IsNull()) {
-							col.comment = col_def.Comment().ToString();
-						}
-						col.is_pk = ContainsCaseInsensitive(pk_cols, col.name);
-						col.is_not_null = col.is_pk || ContainsCaseInsensitive(not_null_cols, col.name);
-						col.is_unique = col.is_pk || ContainsCaseInsensitive(unique_cols, col.name);
-						col.has_default = col_def.HasDefaultValue();
-						if (col.has_default) {
-							col.default_sql = col_def.DefaultValue().ToString();
-						}
-						col.enum_values = ExtractEnumValues(col_def.GetType());
-						rel.columns.push_back(std::move(col));
-					}
-				} else {
-					auto &view = entry.Cast<ViewCatalogEntry>();
-					view.BindView(context, BindViewAction::FORCE_REBIND);
-					auto info = view.GetColumnInfo();
-					if (info) {
-						const idx_t col_count = std::min(info->names.size(), info->types.size());
-						for (idx_t i = 0; i < col_count; ++i) {
-							DecideSqlColumn col;
-							col.name = ::duckdb_compat::Str(info->names[i]);
-							col.type_name = info->types[i].ToString();
-							col.category = CategorizeType(info->types[i]);
-							auto cmt = view.GetColumnComment(i);
-							if (!cmt.IsNull()) {
-								col.comment = cmt.ToString();
-							}
-							col.enum_values = ExtractEnumValues(info->types[i]);
-							rel.columns.push_back(std::move(col));
-						}
-					}
-				}
-
+				DescribeEntryColumns(context, entry, rel);
 				relations.push_back(std::move(rel));
 			} catch (const std::exception &ex) {
 				if (skipped_notes) {

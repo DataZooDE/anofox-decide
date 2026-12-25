@@ -37,6 +37,7 @@ output of `decide_doctor()` and the failing call (without your key).
 | `... is not reachable: nothing is listening on 127.0.0.1:<port>` | a local server (strands-decider, Kev) is not running | start it; connection refused on loopback is not retried |
 | `... did not answer within N ms` | a slow model or server | `SET anofox_decide_timeout_ms = 60000;`. A timeout is not retried: the provider may already have billed the request (`http_unanswered` in `decide_stats()` counts these) |
 | `calling model '<id>' is not allowed because enable_external_access is off` | DuckDB's own setting forbids requests, also to servers on this machine | open the database without `enable_external_access = false` (it cannot be switched on again), or use a local model |
+| `... sent too much (...)` | the endpoint sends something other than decisions; answers are a few KB, the limit is 100 MB | check the endpoint in `decide_models()` |
 | `... names a proxy that cannot be used` | a SOCKS proxy, or an address that is none, in the variable that the message names | use an `http://host:port` proxy, or put the host in `NO_PROXY` |
 | `... answered HTTP 200 but not with JSON (an HTML page)` | the endpoint or path is not a System One server (a login or error page) | check the endpoint and path in `decide_models()` |
 | `endpoint '<x>' contains a path` / `has an invalid port` | an endpoint is only `scheme://host[:port]` | `MAP {'endpoint': 'https://host', 'path': '/v1/...'}` |

@@ -87,9 +87,9 @@ struct DecideSqlFixture {
 		REQUIRE_FALSE(res->HasError());
 	}
 
-	void RegisterMockRemote(const std::string &id, const DecideSqlLoopback &srv) {
+	void RegisterMockRemote(const std::string &id, const DecideSqlLoopback &srv, const std::string &more_options = "") {
 		Exec("SELECT decide_register_model('" + id + "', 'liquid', options := MAP {'endpoint': '" + srv.Endpoint() +
-		     "', 'key_env': 'ANOFOX_TEST_DUMMY_KEY'})");
+		     "', 'key_env': 'ANOFOX_TEST_DUMMY_KEY'" + more_options + "})");
 	}
 };
 
@@ -1150,4 +1150,81 @@ TEST_CASE("decide_sql CHOOSE and PARTS validation and mock HTTP execution", "[an
 		};
 		REQUIRE_THROWS(ExecuteDecideSql(*fx.con.context, opts_p));
 	}
+}
+
+TEST_CASE("?slot(SELECT ...) scores every value in evenly sized rounds within the provider limit",
+          "[anofox_decide][decide_sql]") {
+	DecideSqlFixture fx;
+	// Like the local models: a choice question takes 2 to 20 options. Prefers zone33 wherever it is offered.
+	std::atomic<int> rejected {0};
+	std::atomic<int> questions {0};
+	DecideSqlLoopback srv([&](const std::string &body) {
+		auto *doc = duckdb_yyjson::yyjson_read(body.c_str(), body.size(), 0);
+		auto *qs = duckdb_yyjson::yyjson_obj_get(duckdb_yyjson::yyjson_doc_get_root(doc), "questions");
+		std::string answers;
+		duckdb_yyjson::yyjson_obj_iter iter;
+		duckdb_yyjson::yyjson_obj_iter_init(qs, &iter);
+		while (auto *k = duckdb_yyjson::yyjson_obj_iter_next(&iter)) {
+			auto *criteria = duckdb_yyjson::yyjson_obj_get(duckdb_yyjson::yyjson_obj_iter_get_val(k), "criteria");
+			const auto n = duckdb_yyjson::yyjson_obj_size(criteria);
+			questions++;
+			if (n < 2 || n > 20) {
+				rejected++;
+			}
+			std::string chosen;
+			std::string probabilities;
+			duckdb_yyjson::yyjson_obj_iter oiter;
+			duckdb_yyjson::yyjson_obj_iter_init(criteria, &oiter);
+			while (auto *ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) {
+				const std::string opt = duckdb_yyjson::yyjson_get_str(ok);
+				if (chosen.empty() || opt == "zone33") {
+					chosen = opt;
+				}
+			}
+			duckdb_yyjson::yyjson_obj_iter_init(criteria, &oiter);
+			while (auto *ok = duckdb_yyjson::yyjson_obj_iter_next(&oiter)) {
+				const std::string opt = duckdb_yyjson::yyjson_get_str(ok);
+				const double p = opt == chosen ? 0.9 : 0.1 / static_cast<double>(n - 1);
+				probabilities += (probabilities.empty() ? "\"" : ",\"") + opt + "\":" + std::to_string(p);
+			}
+			answers += (answers.empty() ? "\"" : ",\"") + std::string(duckdb_yyjson::yyjson_get_str(k)) +
+			           "\":{\"type\":\"choice\",\"choice\":\"" + chosen + "\",\"probabilities\":{" + probabilities +
+			           "}}";
+		}
+		duckdb_yyjson::yyjson_doc_free(doc);
+		return "{\"answers\":{" + answers + "}}";
+	});
+	SetTestEnv("ANOFOX_TEST_DUMMY_KEY", "test-key");
+	fx.RegisterMockRemote("mock_zone", srv, ", 'max_options': '20'");
+
+	for (const char *order : {"ASC", "DESC"}) {
+		for (int n : {20, 21, 40, 41, 100}) {
+			const std::string tbl = std::string("zones_") + order + std::to_string(n);
+			fx.Exec("CREATE TABLE " + tbl + " AS SELECT 'zone' || i AS z FROM range(" + std::to_string(34 - std::min(n, 34)) +
+			        ", " + std::to_string(34 - std::min(n, 34) + n) + ") t(i) ORDER BY i " + order);
+			DecideSqlOptions opts;
+			opts.prompt = "count orders in the far north";
+			opts.template_sql = "SELECT count(*) FROM " + tbl + " WHERE z = ?zone(SELECT z FROM " + tbl + ")";
+			opts.model = "mock_zone";
+			opts.verify = false;
+			INFO("table " << tbl);
+			auto res = ExecuteDecideSql(*fx.con.context, opts);
+			CHECK(res.status == "ok");
+			CHECK(res.sql.find("'zone33'") != std::string::npos);
+		}
+	}
+	CHECK(rejected.load() == 0);
+	CHECK(questions.load() > 0);
+
+	// A value that the prompt names needs no model at all.
+	const int hits = srv.Hits();
+	DecideSqlOptions opts;
+	opts.prompt = "count orders in zone7";
+	opts.template_sql = "SELECT count(*) FROM zones_ASC100 WHERE z = ?zone(SELECT z FROM zones_ASC100)";
+	opts.model = "mock_zone";
+	opts.verify = false;
+	auto res = ExecuteDecideSql(*fx.con.context, opts);
+	CHECK(res.status == "ok");
+	CHECK(res.sql.find("'zone7'") != std::string::npos);
+	CHECK(srv.Hits() == hits);
 }

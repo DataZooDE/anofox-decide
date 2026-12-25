@@ -9,10 +9,13 @@
 #include "decide_stats.hpp"
 
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/file_system.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <unordered_map>
@@ -158,6 +161,15 @@ string DecideReadLocalFile(ClientContext &context, const string &path, const cha
 	return raw;
 }
 
+// 2 to DECIDE_REMOTE_MAX_OPTIONS, or 0 for anything else ("" included).
+static idx_t ParseMaxOptions(const string &text) {
+	if (text.empty() || text.size() > 3 || text.find_first_not_of("0123456789") != string::npos) {
+		return 0;
+	}
+	const idx_t value = std::stoul(text);
+	return value >= 2 && value <= DECIDE_REMOTE_MAX_OPTIONS ? value : 0;
+}
+
 void DecideRegistry::RegisterModel(ClientContext &context, const string &id, const string &provider,
                                    const string &graph_path, const string &tokenizer_path,
                                    const string &profile, const DecideRegisterOptions &options) {
@@ -190,10 +202,10 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 	}
 	const bool has_options = !options.endpoint.empty() || !options.path.empty() || !options.wire_model.empty() ||
 	                         !options.key_env.empty() || !options.criteria.empty() || !options.account_id.empty() ||
-	                         !options.input_mode.empty() || options.prompt_cache_key_set;
+	                         !options.input_mode.empty() || options.prompt_cache_key_set || !options.max_options.empty();
 	if (has_options && !remote_profile) {
 		throw InvalidInputException(DecideMsg(
-		    fn, "the options MAP (endpoint, path, model, key_env, criteria, account_id, input, prompt_cache_key) only "
+		    fn, "the options MAP (endpoint, path, model, key_env, criteria, account_id, input, prompt_cache_key, max_options) only "
 		        "applies to remote providers, but "
 		        "the provider is '" + provider + "'",
 		    "drop the MAP, or use a remote provider: SELECT decide_register_model('" + id + "', 'typesafe', "
@@ -241,6 +253,13 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 			    fn, "option 'input' must be 'auto', 'text' or 'json', got '" + options.input_mode + "'",
 			    "'auto' (the default) sends a state that is a JSON object or array as structured data and anything "
 			    "else as text; 'text' always sends text; 'json' requires JSON state, e.g. to_json({ticket: body})"));
+		}
+		if (!options.max_options.empty() && ParseMaxOptions(options.max_options) == 0) {
+			throw InvalidInputException(DecideMsg(
+			    fn, "option 'max_options' must be a whole number from 2 to " + std::to_string(DECIDE_REMOTE_MAX_OPTIONS) +
+			            ", got '" + options.max_options + "'",
+			    "set it to the most options your server takes in one choice question, e.g. MAP {'max_options': '20'}; "
+			    "longer option lists are then decided in several rounds"));
 		}
 		if (!options.criteria.empty() && options.criteria != "null" && options.criteria != "name") {
 			throw InvalidInputException(DecideMsg(
@@ -341,6 +360,7 @@ void DecideRegistry::RegisterModel(ClientContext &context, const string &id, con
 	entry.input_mode = options.input_mode;
 	entry.prompt_cache_key = options.prompt_cache_key;
 	entry.prompt_cache_key_set = options.prompt_cache_key_set;
+	entry.max_options = ParseMaxOptions(options.max_options);
 	if (provider == "local") {
 		string tokenizer_hint;
 		if (!tokenizer_path.empty()) {
@@ -601,7 +621,12 @@ DecideModelStatus DecideDescribeModel(ClientContext &context, const DecideModelE
 		return status;
 	}
 	if (DecideFindRemoteProfile(entry.provider)) {
-		// Same order as a call: the opt-in gate first, then endpoint and key.
+		// Same order as a call: external access, the opt-in gate, then endpoint and key.
+		if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+			status.detail = "remote calls are not allowed because enable_external_access is off";
+			status.fix = "use a local model, or start DuckDB with enable_external_access = true";
+			return status;
+		}
 		Value allow_v;
 		bool allow = false;
 		if (context.TryGetCurrentSetting("anofox_decide_allow_remote", allow_v) && !allow_v.IsNull()) {
@@ -794,7 +819,7 @@ static string BatchRequestKey(const DecideBatchRequest &request) {
 	key += request.state;
 	for (auto &q : request.questions) {
 		key += '\x1e';
-		key += request.ids_are_numbers ? string() : q.id;
+		key += q.id;
 		key += '\x1f';
 		key += q.kind;
 		key += '\x1f';
@@ -807,8 +832,22 @@ static string BatchRequestKey(const DecideBatchRequest &request) {
 	return key;
 }
 
+// Rethrows `error` with its type kept and `subject` ("row 'E5'") added; an interrupt passes unchanged.
+[[noreturn]] static void RethrowForSubject(const std::exception_ptr &error, const string &subject) {
+	ErrorData data;
+	try {
+		std::rethrow_exception(error);
+	} catch (const std::exception &e) {
+		data = ErrorData(e);
+	}
+	if (subject.empty() || data.Type() == ExceptionType::INTERRUPT) {
+		std::rethrow_exception(error);
+	}
+	throw Exception(data.Type(), data.RawMessage() + " (at " + subject + ")");
+}
+
 vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const vector<DecideBatchRequest> &requests,
-                                                 const char *function) {
+                                                 const char *function, const std::function<string(idx_t)> &describe) {
 	const idx_t n = requests.size();
 	vector<vector<DecideAnswer>> out(n);
 	if (n == 0) {
@@ -930,16 +969,256 @@ vector<vector<DecideAnswer>> DecideEvaluateBatch(ClientContext &context, const v
 	}
 	for (idx_t k = 0; k < u; k++) {
 		if (errors[k]) {
-			std::rethrow_exception(errors[k]);
+			RethrowForSubject(errors[k], describe ? describe(firsts[k]) : string());
 		}
 	}
 	for (idx_t i = 0; i < n; i++) {
 		out[i] = answers[unique_of[i]];
-		for (idx_t q = 0; requests[i].ids_are_numbers && q < out[i].size() && q < requests[i].questions.size(); q++) {
-			out[i][q].id = requests[i].questions[q].id;
-		}
 	}
 	return out;
+}
+
+//--- Choices among more options than one question may carry ----------------------------------------
+
+idx_t DecideMaxOptions(const DecideModelEntry &entry) {
+	if (entry.max_options > 0) {
+		return entry.max_options;
+	}
+	if (entry.provider == "local") {
+		return entry.profile == "julia-2" ? DECIDE_JULIA2_MAX_OPTIONS : DECIDE_LOCAL_MAX_OPTIONS;
+	}
+	auto profile = DecideFindRemoteProfile(entry.provider);
+	return profile ? static_cast<idx_t>(profile->max_options) : DECIDE_REMOTE_MAX_OPTIONS;
+}
+
+vector<idx_t> DecideTournamentGroupSizes(idx_t n, idx_t max_options) {
+	if (max_options < 2) {
+		throw InternalException("decide: a choice question needs room for at least 2 options");
+	}
+	const idx_t groups = (n + max_options - 1) / max_options;
+	vector<idx_t> sizes;
+	for (idx_t g = 0; g < groups; g++) {
+		sizes.push_back(n / groups + (g < n % groups ? 1 : 0));
+	}
+	return sizes;
+}
+
+static idx_t TournamentLimit(const DecideTournament &t) {
+	return t.max_options > 0 ? t.max_options : DecideMaxOptions(t.entry);
+}
+
+static DecideBatchRequest TournamentRequest(const DecideTournament &t, const vector<idx_t> &group) {
+	DecideBatchRequest request;
+	request.entry = t.entry;
+	request.local_only = t.local_only;
+	request.state = t.state_of ? t.state_of(group) : t.state;
+	DecideQuestion q;
+	q.id = t.question_id;
+	q.kind = "choice";
+	q.instruction = t.instruction;
+	q.options.reserve(group.size());
+	for (auto idx : group) {
+		q.options.push_back(t.options[idx]);
+	}
+	request.questions.push_back(std::move(q));
+	return request;
+}
+
+static DecideAnswer TournamentAnswer(const DecideTournament &t, const vector<idx_t> &group, vector<DecideAnswer> &answers,
+                                     const char *function) {
+	if (answers.empty()) {
+		throw InvalidInputException(DecideMsg(function, "model '" + t.entry.id + "' (" + t.entry.provider +
+		                                                    ") returned no answer to question '" + t.question_id + "'"));
+	}
+	auto answer = std::move(answers[0]);
+	if (!answer.refused && t.adjust) {
+		t.adjust(answer, group);
+	}
+	return answer;
+}
+
+// The group in order of preference: the chosen option, then the others by probability (ties in list order), with the
+// probability of each. False when the answer was refused or names an option that was not on offer.
+static bool RankTournamentGroup(const DecideTournament &t, const vector<idx_t> &group, const DecideAnswer &answer,
+                                vector<pair<idx_t, double>> &ranked) {
+	ranked.clear();
+	if (answer.refused) {
+		return false;
+	}
+	unordered_map<string, double> by_label;
+	for (auto &kv : answer.distribution) {
+		by_label.emplace(kv.first, std::isfinite(kv.second) ? kv.second : 0.0);
+	}
+	idx_t chosen = DConstants::INVALID_INDEX;
+	for (auto idx : group) {
+		auto it = by_label.find(t.options[idx]);
+		ranked.emplace_back(idx, it == by_label.end() ? 0.0 : it->second);
+		if (chosen == DConstants::INVALID_INDEX && t.options[idx] == answer.choice) {
+			chosen = idx;
+		}
+	}
+	for (idx_t i = 0; i < group.size() && chosen == DConstants::INVALID_INDEX; i++) {
+		if (StringUtil::CIEquals(t.options[group[i]], answer.choice)) {
+			chosen = group[i];
+		}
+	}
+	if (chosen == DConstants::INVALID_INDEX) {
+		return false;
+	}
+	std::stable_sort(ranked.begin(), ranked.end(), [&](const pair<idx_t, double> &a, const pair<idx_t, double> &b) {
+		if ((a.first == chosen) != (b.first == chosen)) {
+			return a.first == chosen;
+		}
+		return a.second > b.second;
+	});
+	return true;
+}
+
+vector<DecideTournamentResult> DecideShortlistOptions(ClientContext &context, const vector<DecideTournament> &tournaments,
+                                                      const char *function,
+                                                      const std::function<string(idx_t)> &describe) {
+	vector<DecideTournamentResult> results(tournaments.size());
+	for (idx_t i = 0; i < tournaments.size(); i++) {
+		for (idx_t o = 0; o < tournaments[i].options.size(); o++) {
+			results[i].finalists.push_back(o);
+		}
+	}
+	while (true) {
+		if (DecideInterrupted(context)) {
+			throw InterruptException();
+		}
+		struct Group {
+			idx_t tournament;
+			vector<idx_t> members;
+		};
+		vector<Group> groups;
+		vector<DecideBatchRequest> requests;
+		vector<vector<idx_t>> next(tournaments.size());
+		for (idx_t i = 0; i < tournaments.size(); i++) {
+			const auto limit = TournamentLimit(tournaments[i]);
+			const auto &left = results[i].finalists;
+			if (results[i].failed || left.size() <= limit) {
+				continue;
+			}
+			idx_t start = 0;
+			for (auto size : DecideTournamentGroupSizes(left.size(), limit)) {
+				vector<idx_t> members(left.begin() + start, left.begin() + start + size);
+				start += size;
+				if (size == 1) { // cannot happen with even groups; a question with one option would be rejected
+					next[i].push_back(members[0]);
+					continue;
+				}
+				requests.push_back(TournamentRequest(tournaments[i], members));
+				groups.push_back({i, std::move(members)});
+			}
+		}
+		if (requests.empty()) {
+			return results;
+		}
+		std::function<string(idx_t)> describe_group;
+		if (describe) {
+			describe_group = [&](idx_t g) { return describe(groups[g].tournament); };
+		}
+		auto answers = DecideEvaluateBatch(context, requests, function, describe_group);
+		vector<pair<idx_t, double>> ranked;
+		for (idx_t g = 0; g < groups.size(); g++) {
+			const auto i = groups[g].tournament;
+			auto &result = results[i];
+			if (result.failed) {
+				continue;
+			}
+			auto answer = TournamentAnswer(tournaments[i], groups[g].members, answers[g], function);
+			if (!RankTournamentGroup(tournaments[i], groups[g].members, answer, ranked)) {
+				result.failed = true;
+				result.refused = answer.refused;
+				result.answer = std::move(answer);
+				continue;
+			}
+			// At most limit / 2 per group: ceil(n / limit) groups then send on fewer than n options.
+			const auto limit = TournamentLimit(tournaments[i]);
+			const auto advance = std::max<idx_t>(1, std::min<idx_t>(tournaments[i].advance, limit / 2));
+			for (idx_t r = 0; r < ranked.size() && r < advance; r++) {
+				next[i].push_back(ranked[r].first);
+			}
+		}
+		for (idx_t i = 0; i < tournaments.size(); i++) {
+			if (!results[i].failed && !next[i].empty()) {
+				std::sort(next[i].begin(), next[i].end());
+				results[i].finalists = std::move(next[i]);
+			}
+		}
+	}
+}
+
+vector<DecideTournamentResult> DecideRunTournaments(ClientContext &context, const vector<DecideTournament> &tournaments,
+                                                    const char *function,
+                                                    const std::function<string(idx_t)> &describe) {
+	auto results = DecideShortlistOptions(context, tournaments, function, describe);
+	vector<idx_t> asked;
+	vector<DecideBatchRequest> requests;
+	for (idx_t i = 0; i < tournaments.size(); i++) {
+		auto &result = results[i];
+		if (result.failed || result.finalists.empty()) {
+			continue;
+		}
+		if (result.finalists.size() == 1) {
+			const auto only = result.finalists[0];
+			result.answer.id = tournaments[i].question_id;
+			result.answer.kind = "choice";
+			result.answer.model = tournaments[i].entry.id;
+			result.answer.choice = tournaments[i].options[only];
+			result.answer.probability = 1.0;
+			result.answer.distribution.emplace_back(result.answer.choice, 1.0);
+			continue;
+		}
+		requests.push_back(TournamentRequest(tournaments[i], result.finalists));
+		asked.push_back(i);
+	}
+	std::function<string(idx_t)> describe_final;
+	if (describe) {
+		describe_final = [&](idx_t r) { return describe(asked[r]); };
+	}
+	auto answers = DecideEvaluateBatch(context, requests, function, describe_final);
+	for (idx_t r = 0; r < asked.size(); r++) {
+		auto &result = results[asked[r]];
+		result.answer = TournamentAnswer(tournaments[asked[r]], result.finalists, answers[r], function);
+		result.refused = result.answer.refused;
+	}
+	vector<pair<idx_t, double>> ranked;
+	for (idx_t i = 0; i < tournaments.size(); i++) {
+		auto &result = results[i];
+		if (result.failed) {
+			continue;
+		}
+		for (auto &kv : result.answer.distribution) {
+			result.probabilities.emplace(kv.first, kv.second);
+		}
+		if (!RankTournamentGroup(tournaments[i], result.finalists, result.answer, ranked) || ranked.empty()) {
+			continue;
+		}
+		result.winner = ranked[0].first;
+		result.choice = tournaments[i].options[result.winner];
+		result.confidence = result.answer.probability;
+		result.margin = result.confidence;
+		if (ranked.size() > 1) {
+			result.runner_up = ranked[1].first;
+			result.margin -= ranked[1].second;
+		}
+	}
+	return results;
+}
+
+DecideTournamentResult DecideChooseTournament(ClientContext &context, const DecideModelEntry &entry, const string &state,
+                                              const string &instruction, const vector<string> &options, bool local_only,
+                                              const char *function, idx_t max_options) {
+	vector<DecideTournament> one(1);
+	one[0].entry = entry;
+	one[0].state = state;
+	one[0].instruction = instruction;
+	one[0].options = options;
+	one[0].local_only = local_only;
+	one[0].max_options = max_options;
+	return std::move(DecideRunTournaments(context, one, function)[0]);
 }
 
 } // namespace anofox

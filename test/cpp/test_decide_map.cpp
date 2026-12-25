@@ -314,9 +314,11 @@ TEST_CASE("decide_map missing_required, allow_partial, and guardrails", "[anofox
 	REQUIRE(err_res->HasError());
 	REQUIRE_THAT(err_res->GetError(), Contains("Fix:"));
 
-	// Invalid sample_rows bounds
-	auto bound_err = tdb.con.Query("SELECT * FROM decide_map_columns('small_src', 'strict_tgt', sample_rows := 0, model := 'stub');");
+	// sample_rows bounds; 0 is header-only mapping (F30)
+	tdb.Query("SELECT * FROM decide_map_columns('small_src', 'strict_tgt', sample_rows := 0, model := 'stub');");
+	auto bound_err = tdb.con.Query("SELECT * FROM decide_map_columns('small_src', 'strict_tgt', sample_rows := -1, model := 'stub');");
 	REQUIRE(bound_err->HasError());
+	REQUIRE_THAT(bound_err->GetError(), Contains("between 0 and 100"));
 
 	auto bound_err2 = tdb.con.Query("SELECT * FROM decide_map_columns('small_src', 'strict_tgt', sample_rows := 101, model := 'stub');");
 	REQUIRE(bound_err2->HasError());

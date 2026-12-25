@@ -7,6 +7,7 @@
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -32,7 +33,7 @@ constexpr idx_t MAX_COMPOSE_PARTS = 16;
 
 bool IsBlankString(const string &s) {
 	string copy = s;
-	StringUtil::Trim(copy);
+	DecideTrim(copy);
 	return copy.empty();
 }
 

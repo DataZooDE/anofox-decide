@@ -60,8 +60,11 @@ DecideSqlResult ExecuteDecideSql(ClientContext &context, const DecideSqlOptions 
 
 //! Verify that `sql` is a single SELECT_STATEMENT and binds cleanly against the live catalog
 //! without executing it. Returns the parsed SelectStatement on success, or sets `error_out` and
-//! returns nullptr.
-unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out);
+//! returns nullptr. `col_names_out` / `col_types_out` receive the bound result columns, so that a
+//! caller that needs the schema does not have to bind the statement a second time.
+unique_ptr<SelectStatement> VerifyDecideSqlBind(ClientContext &context, const string &sql, string &error_out,
+                                                vector<string> *col_names_out = nullptr,
+                                                vector<LogicalType> *col_types_out = nullptr);
 
 } // namespace anofox
 } // namespace duckdb

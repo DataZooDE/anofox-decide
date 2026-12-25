@@ -120,3 +120,83 @@ statement error
 SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', block_on := ['no_such_col'], model := 'stub');
 ----
 not found
+
+# 6. Text in any script is compared, not erased: the exact match is shortlisted from the last place
+query II
+SELECT right_id, lexical_score
+FROM decide_join('SELECT 1 AS id, ''Газпром'' AS name',
+                 'SELECT * FROM (VALUES (1, ''Лукойл''), (2, ''Роснефть''), (3, ''Газпром'')) t(id, name)',
+                 'Same company', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'],
+                 right_cols := ['name'], top_k := 2, review_threshold := 0.45, model := 'stub')
+WHERE candidate_rank = 1;
+----
+3	1.0
+
+# 7. block_on: different CJK keys are different blocks, NULL keys match nothing
+statement ok
+CREATE TABLE l_city AS SELECT * FROM (VALUES (1, 'a', '東京'), (2, 'a', '大阪'), (3, 'a', NULL)) t(id, name, city);
+
+statement ok
+CREATE TABLE r_city AS SELECT * FROM (VALUES (10, 'a', '東京'), (20, 'a', '大阪'), (30, 'a', NULL)) t(id, name, city);
+
+query IIT
+SELECT left_id, right_id, match_status
+FROM decide_join('l_city', 'r_city', 'Same', left_id_col := 'id', right_id_col := 'id', left_cols := ['name'],
+                 right_cols := ['name'], block_on := ['city'], review_threshold := 0.45, include_unmatched := true,
+                 model := 'stub')
+ORDER BY left_id;
+----
+1	10	review
+2	20	review
+3	NULL	no_match
+
+# ... also when only the end of the key differs
+query II
+SELECT left_id, right_id
+FROM decide_join('SELECT * FROM (VALUES (1, ''a'', ''x''), (2, ''a'', ''xé''), (3, ''a'', ''x東 '')) t(id, name, k)',
+                 'SELECT * FROM (VALUES (1, ''a'', ''x''), (2, ''a'', ''xé''), (3, ''a'', ''x東'')) t(id, name, k)', 'Same',
+                 left_id_col := 'id', right_id_col := 'id', left_cols := ['name'], right_cols := ['name'],
+                 block_on := ['k'], review_threshold := 0.45, model := 'stub')
+ORDER BY ALL;
+----
+1	1
+2	2
+3	3
+
+# 8. one_to_one + include_unmatched: the left row that lost gets no right row
+query IIII
+SELECT count(*), count(right_id), count(right_row), count(*) FILTER (WHERE match_status = 'no_match')
+FROM decide_join('SELECT * FROM (VALUES (1, ''Acme''), (2, ''Acme'')) t(id, name)', 'SELECT 10 AS id, ''Acme'' AS name',
+                 'Same', left_id_col := 'id', right_id_col := 'id', one_to_one := true, include_unmatched := true,
+                 review_threshold := 0.45, model := 'stub');
+----
+2	1	1	1
+
+# 9. max_pairs and max_rows are checked before scoring
+statement error
+SELECT * FROM decide_join('SELECT i AS id FROM range(1000) t(i)', 'SELECT i AS id FROM range(1000) t(i)', 'Same',
+                          top_k := 10, max_pairs := 50, model := 'stub');
+----
+candidate pairs exceed max_pairs (50): 10000 pairs to score
+
+statement error
+SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', max_rows := 4, model := 'stub');
+----
+left_source exceeds max_rows (4)
+
+statement error
+SELECT * FROM decide_join('crm_accounts', 'erp_vendors', 'Same', max_rows := 5, model := 'stub');
+----
+right_source exceeds max_rows (5)
+
+statement error
+SELECT * FROM anofox_decide_join('crm_accounts', 'erp_vendors', 'Same', max_rows := 0, model := 'stub');
+----
+max_rows must be >= 1
+
+# 10. max_rows survives decide_compile_sql
+query TI
+SELECT status, sql LIKE '%max_rows := 7%'
+FROM decide_compile_sql($$ SELECT left_id FROM decide_join('crm_accounts', 'erp_vendors', 'Same', max_rows := 7) $$);
+----
+ok	true

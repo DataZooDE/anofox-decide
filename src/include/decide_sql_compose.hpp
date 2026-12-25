@@ -79,13 +79,13 @@ struct DecideSqlOrderedJoin {
 struct DecideSqlComposePlan {
 	bool connected = true;
 	vector<string> disconnected_parts;
+	//! Two parts fan out from a shared parent (N:1:M): the composed SQL must not be run.
 	bool chasm_trap = false;
 	string chasm_detail;
 	string root_part;
 	vector<string> selected_parts;
 	vector<string> bridge_parts;
 	vector<DecideSqlOrderedJoin> ordered_joins;
-	vector<string> pre_agg_parts;
 	string composed_template_sql;
 	unordered_map<string, string> alias_to_table;
 	unordered_map<string, string> col_comments;

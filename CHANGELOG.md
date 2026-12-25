@@ -13,9 +13,18 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - `anofox_decide_max_concurrency` holds for all queries of the process that use the same endpoint and key, `decide_table` and `decide_sql` included. The smallest value holds. After a `429`, all of them slow down.
 - A proxy without `http://` in its address is used, and a SOCKS proxy is an error. Both were ignored, and the request went out directly.
 - Requests go through the HTTP library that the DataZoo extensions share.
+- `decide_table` scores a whole input chunk in one concurrent batch. A correlated `LATERAL` call still gets one row at a time from DuckDB; use `decide_answers` there.
+- `decide_join` compares `block_on` keys exactly, apart from case and surrounding spaces: `'München'` and `'Muenchen'` no longer share a block. Rows with a NULL key match nothing; they used to match each other.
+- `decide_join` with `one_to_one := true` and `include_unmatched := true` returns unmatched left rows as `no_match` with NULL right columns instead of their best candidate, which could belong to another left row.
+- `decide_join` checks `max_pairs` before it compares any text and can be interrupted at every stage. `one_to_one` solves each group of linked rows separately and rejects groups that need more than 4 million matrix cells.
+- `decide_sql` returns `needs_clarification` when the model refuses to pick a table; it used the first candidate before.
+- The weights of loaded local models count towards `memory_limit` (tag `EXTENSION` in `duckdb_memory()`). Under memory pressure DuckDB drops the model and the next call loads it again, so a limit below the model's size makes every query load it.
 
 ### Added
 - `decide_stats()` has the column `http_unanswered`: requests that went out and got no answer. The provider may have billed them.
+- `max_options` register option for remote models: the number of options the server takes in one choice question (2 to 255; default 255, `strands` 24).
+- `max_rows` (default 100000) in `decide_join`: the number of rows each side may have.
+- `sample_rows := 0` in `decide_map` / `decide_map_columns` / `DECIDE MAP`: maps on column names and types only and reads no source values.
 
 ### Fixed
 - Ctrl-C ends model calls and `decide_download`. The rest of the chunk, up to 2048 rows, was still sent and billed.
@@ -23,10 +32,19 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - The user and password of a proxy no longer appear in errors.
 - `http://127.0.0.2` and `http://[::1]` went through `HTTP_PROXY`. All addresses of this machine are now reached directly.
 - An answer that cannot be read is counted in `decide_stats()`.
-- `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different.
+- `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different. `decide_classify_tree` scores 2048 rows per batch (was 64). `decide_check` and `decide_join` name the row in the error of a failing request.
 - `decide_download` of one model no longer waits for the download of another.
 - Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
 - A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
+- On DuckDB 1.5.6, texts such as rules, labels, names and `block_on` keys lost their non-ASCII characters at the end (`café` became `caf`).
+- `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
+- Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
+- `decide_classify_tree` no longer adds the same child twice when a label is repeated under one parent.
+- Local models tokenize long text without spaces (base64, long ids) in milliseconds instead of 7 to 13 seconds per 20 to 32 KB, and Ctrl-C stops tokenizing.
+- `julia-2` no longer tokenizes a text that is far too long over and over, neither to cut it nor to report that it does not fit.
+- A local tokenizer could be freed while another query was still using it when DuckDB ran low on memory.
+- `anofox_decide_batch_tokens` includes the rows a GPU batch is padded with; a batch could exceed it by almost a factor of two.
+- A `tokenizer.json` with negative or far too large token ids is refused when it is loaded, and token ids beyond the model's vocabulary are refused before the model runs.
 
 ## [2026.12.22] - 2026-12-20
 

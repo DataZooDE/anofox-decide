@@ -688,7 +688,7 @@ TEST_CASE("DECIDE JOIN PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 		                      "SELECT left_id, right_id, match_p, match_status "
 		                      "FROM crm_accounts DECIDE JOIN erp_vendors "
 		                      "ON 'Same company or legal entity' "
-		                      "WITH (block_on = ['country'], top_k = 5, threshold = 0.80) "
+		                      "WITH (block_on = ['country'], top_k = 5, threshold = 0.80, max_rows := 7) "
 		                      "WHERE match_status = 'match'");
 		CHECK(sql.find("anofox_decide_join(") != string::npos);
 		CHECK(sql.find("'crm_accounts'") != string::npos);
@@ -697,6 +697,7 @@ TEST_CASE("DECIDE JOIN PEG dialect rules", "[decide_peg_dialect][anofox_decide]"
 		CHECK(sql.find("block_on :=") != string::npos);
 		CHECK(sql.find("'country'") != string::npos);
 		CHECK(sql.find("top_k := 5") != string::npos);
+		CHECK(sql.find("max_rows := 7") != string::npos);
 		CHECK(sql.find("threshold := 0.80") != string::npos);
 		CHECK(sql.find("match_status = 'match'") != string::npos);
 	}

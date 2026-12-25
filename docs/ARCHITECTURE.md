@@ -66,7 +66,20 @@ Every SQL-synthesizing primitive supports two symmetric modes:
 - **Bounded Sample Profiling**: When `sample_values := true` (up to `sample_limit`), bounded distinct samples are profiled to help disambiguate categorical columns and filter literals.
 
 > [!IMPORTANT]
-> **Why `TEMP` Tables Are Rejected**: While `DecideIntrospectCatalog` and `VerifyDecideSqlBind` run on the caller's `ClientContext` (so `decide_catalog()` can inspect `TEMP` tables), all runtime sampling, profiling, and scanning operations (`DecidePopulateSampleValues`, `?slot(SELECT ...)`, `decide_check`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`) open a **separate read-only secondary `Connection(*context.db)`** so they never mutate or deadlock the caller's transaction. Because DuckDB `TEMP` tables live exclusively in the caller's session-local `temp` catalog—and uncommitted `BEGIN` writes are isolated from other connections—`decide_check`, `decide_map` (source), `decide_join`, `decide_classify_tree`, and `decide_plot` reject `TEMP` tables early with an actionable `Fix:` hint to materialize a committed permanent (non-TEMP) table or pass a `SELECT` over committed non-TEMP tables / inline `VALUES`.
+> **Why `TEMP` Tables Are Rejected**: While `DecideIntrospectCatalog` and `VerifyDecideSqlBind` run on the caller's `ClientContext` (so `decide_catalog()` can inspect `TEMP` tables), all runtime sampling, profiling, and scanning operations (`DecidePopulateSampleValues`, `?slot(SELECT ...)`, `decide_check`, `decide_map`, `decide_join`, `decide_classify_tree`, `decide_plot`) read on a **separate secondary connection**, wrapped by `DecideReadSession` (`src/decide_source.cpp`), so they do not deadlock the caller's transaction. Because DuckDB `TEMP` tables live exclusively in the caller's session-local `temp` catalog—and uncommitted `BEGIN` writes are isolated from other connections—`decide_check`, `decide_map` (source), `decide_join`, `decide_classify_tree`, and `decide_plot` reject `TEMP` tables early with an actionable `Fix:` hint to materialize a committed permanent (non-TEMP) table or pass a `SELECT` over committed non-TEMP tables / inline `VALUES`.
+
+`DecideReadSession` behaves as follows:
+
+- **Session state**: it copies the caller's `search_path` (entries normalized to catalog and schema), `TimeZone` and every `anofox_decide_*` setting. A session-level `anofox_decide_allow_remote = false` therefore also binds model calls nested in a source. `TEMP` objects, uncommitted changes and `SET VARIABLE` values are not carried over.
+- **Transactions**: each query runs in its own `BEGIN TRANSACTION READ ONLY`, is read completely, and the transaction ends before any model scores a row.
+- **Interrupts**: an interrupt of the calling query cancels the source query.
+- **Schema check**: callers that index columns by position fail if names or types changed between bind and scan.
+
+> [!WARNING]
+> **`READ ONLY` is not a sandbox.** It stops writes that DuckDB tracks, including `nextval`. It does not stop functions with effects outside the database, for example a function from another extension that sends a request.
+
+> [!WARNING]
+> **Uncommitted changes are not seen, deletes included.** `BEGIN; DELETE FROM t WHERE ...; SELECT * FROM decide_check('t', ...)` still reads the deleted rows, because the delete is not committed, and sends them to the model, which may be remote. Commit a redaction before you score the table.
 
 ---
 
@@ -82,7 +95,8 @@ flowchart TD
     SStats --> TableFn["SELECT * FROM decide_stats()"]
 ```
 
-- **Zero Bind-Time Model Calls (Scan/Audit Functions)**: On scan/audit table functions (`decide_sql`, `decide_compile_sql`, `decide_check[_summary]`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`), `EXPLAIN` performs zero inference or HTTP calls and reports `Plan Calls: 0 (deferred to scan)` via `ToString` hooks (`DecidePlotToString` emits `Model`, `Provider`, `Device`; `Check`/`Join`/`Taxonomy` emit `Model` and `Provider/Device`; `Sql`/`Map` emit `Model` and `Local Only`). (`bind_replace` execute forms such as `decide_query`, `decide_map`, and `decide_plot_query` must resolve output schema at bind time.)
+- **Zero Bind-Time Model Calls (Scan/Audit Functions)**: On scan/audit table functions (`decide_sql`, `decide_compile_sql`, `decide_check[_summary]`, `decide_map_columns`, `decide_join`, `decide_classify_tree`, `decide_plot`), `EXPLAIN` performs zero inference or HTTP calls and reports `Plan Calls: 0 (deferred to scan)` via `ToString` hooks (`DecidePlotToString` emits `Model`, `Provider`, `Device`; `Check`/`Join`/`Taxonomy` emit `Model` and `Provider/Device`; `Sql`/`Map` emit `Model` and `Local Only`). This holds when the source is a regular table, a view over regular tables, or SQL over them.
+- **Nested Model Functions Run at Bind Time**: The `bind_replace` execute forms `decide_query`, `decide_map` and `decide_plot_query` must know their output schema at bind time, so binding them calls the model. This also applies inside a source string: `EXPLAIN SELECT * FROM decide_check('SELECT * FROM decide_query(...)', ...)` calls the model for the inner function although the outer one reports `Plan Calls: 0`, and a source can be bound more than once. To avoid it, materialize the inner result with `CREATE TABLE ... AS` and pass that table.
 - **Runtime Telemetry**: `DecideScopedStats` wraps execution and feeds `PopulateDecideExplainMetrics` (in `src/include/decide_stats.hpp`), surfacing `Model`, `Device`, `Model Calls` (`batches / questions / dedup hits`), `Inference Time`, `HTTP Retries`, `Tokens`, and `Estimated Cost` in `EXPLAIN ANALYZE` (`extra_info` on DuckDB 2.0+ when `HasDecideGetMetricsSupport()` is true), in the `decisions` JSON `metrics` object, and in `decide_stats()` (`'last_query'` and `'session'` scopes).
 
 ---
@@ -110,8 +124,8 @@ flowchart TD
 
 ### 5.5 `DECIDE JOIN` / `decide_join`
 - **Two-Stage Blocking & Shortlisting**:
-  - **Stage 1 (Lexical Blocking)**: Normalizes text (ASCII-folding), builds sorted unique padded 3-grams (`trigrams`) and tokens, optionally partitions on `block_on` columns, and computes token + 3-gram Jaccard (`SortedJaccard`) to shortlist the `top_k` (`[1, 50]`) candidates per left row. Enforces `max_pairs` before any model call.
-  - **Stage 2 (Batched Pairwise Reranking)**: Scores shortlisted pairs in batched `DecideEvaluate` calls against `criterion`, banding into `match` (`>= threshold`), `review` (`>= review_threshold`), and `no_match`. Optional `one_to_one := true` applies Hungarian 1:1 assignment; `include_unmatched := true` preserves unmatched left rows.
+  - **Stage 1 (Lexical Blocking)**: Loads at most `max_rows` rows per side, normalizes text (NFC, Unicode lowercase, Latin accents folded to ASCII, every other script kept), builds sorted unique padded codepoint 3-grams (packed into `uint64_t`) and tokens, optionally partitions on `block_on` columns (trimmed, case-insensitive, otherwise exact; a NULL key matches nothing), and computes token + 3-gram Jaccard (`SortedJaccard`) to shortlist the `top_k` (`[1, 50]`) candidates per left row. The number of pairs follows from `top_k` and the block sizes, so `max_pairs` is enforced before any scoring.
+  - **Stage 2 (Batched Pairwise Reranking)**: Scores shortlisted pairs in batched `DecideEvaluate` calls against `criterion`, banding into `match` (`>= threshold`), `review` (`>= review_threshold`), and `no_match`. Optional `one_to_one := true` applies Hungarian 1:1 assignment to each connected component of eligible pairs, up to 4M matrix cells per component; `include_unmatched := true` preserves unmatched left rows. All stages poll for interrupts.
 
 ### 5.6 `decide_classify_tree`
 - **Auto-Discovery & Cycle Guard**: Auto-discovers `id_col` (`PRIMARY KEY` or `id`/`node_id`), `parent_col` (self-referencing `FOREIGN KEY` or `parent_id`), `label_col` (`label`/`name`/`title`), and `desc_col` (`description`/`desc`). Runs a **3-color DFS cycle check** (`0=unvisited, 1=visiting, 2=visited`) and orphan check before scanning any source rows.

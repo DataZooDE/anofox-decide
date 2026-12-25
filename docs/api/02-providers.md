@@ -52,7 +52,7 @@ SELECT decide_probability('...', '...', model := 'd1.2');
 ```
 
 Per-model options go in a `MAP` (keys `endpoint`, `path`, `model`, `key_env`, `criteria`, `calibration`, `account_id`,
-and for OpenAI `input` and `prompt_cache_key`): a self-hosted
+`max_options`, and for OpenAI `input` and `prompt_cache_key`): a self-hosted
 server, a different model name on the wire, an explicit key variable for a custom endpoint, or
 `criteria: 'name'` for servers whose schema wants a string description per choice option instead of `null`, or a fitted `calibration` ([Calibration](../guides/03-evaluate-and-calibrate.md#calibration)):
 
@@ -61,6 +61,12 @@ SELECT decide_register_model('kev-latest', 'systemone', MAP {'endpoint': 'http:/
 SELECT decide_register_model('liquid-d1', 'liquid', MAP {'model': 'd1.2-ultra'});   -- another model name on the wire
 SELECT decide_register_model('mine', 'systemone', MAP {'endpoint': 'https://llm.internal', 'key_env': 'MY_KEY_VAR'});
 ```
+
+`max_options` (2 to 255) says how many options the server takes in one choice question. The default is 255, and 24 for
+`strands`; local models know theirs (20, `julia-2` 255). When `decide_sql`, inline `DECIDE`, `decide_plot`, `decide_map` or
+`decide_classify_tree` has more tables, columns, templates or labels to choose from, it asks in rounds: equal groups in
+one concurrent batch, then the winners against each other. The probabilities you see are those of the last round. The
+options you pass to `decide_choice` yourself are not split.
 
 An endpoint is only `scheme://host[:port]`; a path goes in `path`. Cleartext `http://` works for loopback
 hosts only. `decide_unregister_model('<id>')` removes a model so the id can be registered again, and
@@ -390,6 +396,27 @@ decide_probability: no API key for Gemini at generativelanguage.googleapis.com. 
 SECRET (TYPE anofox_decide, SERVICE 'gemini', API_KEY '<key>'); (2) export GEMINI_API_KEY=<key> before
 starting DuckDB
 ```
+
+**What `key_env` can reach.** `key_env` is not restricted to API keys: the name goes to `getenv` as it is, and the
+value is sent as the key to the endpoint registered with it. Anyone who can run SQL can therefore send any
+environment variable of the DuckDB process to a host of their choice. That fits the deployment this extension is
+built for, a trusted team without untrusted SQL authors
+([threat model](../REVIEW_FOLLOWUP.md#q1--deployment-threat-model-settled)). Where SQL authors are not trusted, turn
+remote calls off and lock the configuration:
+
+```sql
+-- no external access for all of DuckDB (files, extensions, HTTP) and no remote model calls
+SET enable_external_access = false;
+SET lock_configuration = true;
+
+-- or only this extension's remote model calls
+SET anofox_decide_allow_remote = false;
+SET lock_configuration = true;
+```
+
+`enable_external_access = false` blocks every remote model call before a key is looked up, whatever
+`anofox_decide_allow_remote` says. Servers on this machine (`strands`, `127.0.0.1`) are blocked too. DuckDB cannot
+turn the setting on again while the database is running.
 
 A key is never sent to a host it was not configured for. Cleartext `http://` works for loopback hosts only.
 Behind a proxy, see [Environment variables](05-settings.md#environment-variables). Hugging Face tokens are only

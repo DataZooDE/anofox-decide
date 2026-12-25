@@ -1,0 +1,157 @@
+# name: test/sql/decide_source_session.test
+# description: Offline SQL regression tests for how decide_check, decide_join, decide_map_columns,
+#              decide_classify_tree and decide_plot resolve and read their sources
+#              (compatible with DuckDB 1.5.6 and 2.0.1).
+# group: [anofox_decide]
+
+require anofox_decide
+
+statement ok
+LOAD anofox_decide
+
+statement ok
+CREATE TABLE t (id VARCHAR PRIMARY KEY, body VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('main-1', 'main body');
+
+statement ok
+CREATE SCHEMA s2;
+
+statement ok
+CREATE TABLE s2.t (body VARCHAR, code VARCHAR PRIMARY KEY);
+
+statement ok
+INSERT INTO s2.t VALUES ('s2 body', 's2-1');
+
+statement ok
+CREATE TABLE tax (id VARCHAR PRIMARY KEY, parent_id VARCHAR, label VARCHAR);
+
+statement ok
+INSERT INTO tax VALUES ('root', NULL, 'Root');
+
+# 1. A bare name means the relation the session would read, with that relation's own primary key
+query T
+SELECT row_id FROM decide_check('t', MAP {'r': 'ok'}, model := 'stub');
+----
+main-1
+
+statement ok
+SET schema = 's2';
+
+query T
+SELECT row_id FROM decide_check('t', MAP {'r': 'ok'}, model := 'stub');
+----
+s2-1
+
+query T
+SELECT row_id FROM decide_classify_tree('t', 'body', 'main.tax', model := 'stub');
+----
+s2-1
+
+query T
+SELECT source_col FROM decide_map_columns('t', 'main.t', model := 'stub') ORDER BY source_col;
+----
+body
+code
+
+query I
+SELECT data_sql LIKE '%"s2"."t"' FROM decide_plot('', source := 't', model := 'stub');
+----
+true
+
+# 2. The search path also applies inside a SELECT source
+query T
+SELECT row_id FROM decide_check('SELECT * FROM t', MAP {'r': 'ok'}, id_col := 'code', model := 'stub');
+----
+s2-1
+
+statement ok
+SET schema = 'main';
+
+# 3. A TEMP table that hides a permanent one is rejected instead of reading the permanent one
+statement ok
+CREATE TEMP TABLE t (id VARCHAR, body VARCHAR);
+
+statement error
+SELECT * FROM decide_check('t', MAP {'r': 'ok'}, model := 'stub');
+----
+TEMP table 't' is not visible
+
+statement error
+SELECT * FROM decide_join('SELECT * FROM t', 'tax', 'same', model := 'stub');
+----
+TEMP table 't' is not visible
+
+statement ok
+DROP TABLE temp.t;
+
+# 4. Sources cannot write
+statement ok
+CREATE SEQUENCE seq START 1;
+
+statement error
+SELECT * FROM decide_check('SELECT nextval(''seq'') AS id', MAP {'r': 'ok'}, model := 'stub');
+----
+read-only
+
+query I
+SELECT nextval('seq');
+----
+1
+
+# 5. max_rows is checked before scoring, past the first chunk too
+statement error
+SELECT * FROM decide_check('SELECT i AS id FROM range(5000) r(i)', MAP {'r': 'ok'}, model := 'stub', max_rows := 4999);
+----
+exceeds max_rows (4999)
+
+statement error
+SELECT * FROM decide_classify_tree('SELECT ''x'' AS body FROM range(5000)', 'body', 'tax', model := 'stub', max_rows := 4999);
+----
+exceeds max_rows (4999)
+
+query I
+SELECT count(*) FROM decide_stats() WHERE batches > 0 AND questions >= 4999;
+----
+0
+
+# 6. A trailing line comment in a SELECT source
+query I
+SELECT count(*) > 0 FROM decide_join('SELECT * FROM t -- left', 'SELECT * FROM t -- right', 'same', model := 'stub', include_unmatched := true);
+----
+true
+
+query I
+SELECT bind_ok FROM decide_plot('', source := 'SELECT id, 1.0 AS amount FROM t -- comment', model := 'stub');
+----
+true
+
+# 7. A taxonomy whose columns differ from the committed ones is an ordinary error
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE TABLE tax AS SELECT 1 AS pad, 'root' AS id, NULL::VARCHAR AS parent_id, 'Root' AS label;
+
+statement error
+SELECT * FROM decide_classify_tree('t', 'body', 'tax', id_col := 'id', parent_col := 'parent_id', label_col := 'label', model := 'stub');
+----
+schema mismatch
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT 1;
+----
+1
+
+# 8. A locked configuration still allows sources to be read
+statement ok
+SET lock_configuration = true;
+
+query T
+SELECT row_id FROM decide_check('t', MAP {'r': 'ok'}, model := 'stub');
+----
+main-1

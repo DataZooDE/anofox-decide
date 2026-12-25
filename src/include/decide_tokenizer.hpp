@@ -19,6 +19,7 @@
 // docs/julia-1-spec.json.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -64,7 +65,7 @@ public:
 	}
 
 	bool Loaded() const {
-		return !vocab.empty();
+		return vocab_size > 0;
 	}
 
 	const DecideSpecialIds &Specials() const {
@@ -75,19 +76,41 @@ public:
 		return vocab_size;
 	}
 
-	//! Encode without special tokens (data.sequence only needs this form).
-	std::vector<int32_t> Encode(const std::string &text) const;
+	//! Encode without special tokens (data.sequence only needs this form). `is_interrupted`, when given, is asked between
+	//! words and every few thousand steps inside a long one; once it says yes, Encode throws InterruptException.
+	std::vector<int32_t> Encode(const std::string &text, const std::function<bool()> &is_interrupted = {}) const;
 
 private:
-	std::string piece_to_id_token(const std::string &piece, bool &known) const;
-	std::vector<int32_t> BpeEncodeWord(const std::vector<std::string> &chars) const;
+	class InterruptPoll;
+	struct BpeScratch;
+	struct MergeTarget {
+		int32_t rank;    // lower merges first
+		uint32_t merged; // the symbol of left + right
+	};
+	//! A character that is neither in the vocabulary nor in a merge: it merges with nothing and encodes as <unk>.
+	static constexpr uint32_t NO_SYMBOL = UINT32_MAX;
+	static uint64_t PairKey(uint32_t left, uint32_t right) {
+		return (uint64_t(left) << 32) | uint64_t(right);
+	}
+	//! Mixes both halves of a PairKey: the standard library's hash of an integer is often the integer itself, and these keys then
+	//! pile up in few buckets.
+	struct PairHash {
+		size_t operator()(uint64_t key) const {
+			key = (key ^ (key >> 32)) * 0x9E3779B97F4A7C15ULL;
+			return (size_t)(key ^ (key >> 32));
+		}
+	};
+	uint32_t InternSymbol(const std::string &text);
+	uint32_t FindSymbol(const std::string &text) const;
+	//! Appends the ids of scratch.word (the symbols of one word) to `ids`.
+	void BpeEncodeWord(BpeScratch &scratch, InterruptPoll &poll, std::vector<int32_t> &ids) const;
 
-	// token -> id (UTF-8 encoded token strings as in tokenizer.json)
-	std::unordered_map<std::string, int32_t> vocab;
-	// "left\x1fright" -> merge rank (lower merges first)
-	std::unordered_map<std::string, int> merge_rank;
-	// byte (0-255) -> single-char unicode token (HF bytes encoder)
-	std::string byte_to_token[256];
+	// Every token of the vocabulary and every string a merge reads or makes has an internal symbol number, so that a merge
+	// is a lookup of two integers and builds no string.
+	std::unordered_map<std::string, uint32_t> symbols; // UTF-8 encoded strings as in tokenizer.json
+	std::vector<int32_t> symbol_ids;                   // symbol -> token id, -1 when it is not in the vocabulary
+	std::unordered_map<uint64_t, MergeTarget, PairHash> merges; // PairKey(left, right) -> what they become
+	uint32_t byte_symbol[256];                         // byte -> symbol of its token (HF bytes encoder)
 	// special content -> id (longest match wins at split time)
 	std::vector<std::pair<std::string, int32_t>> specials_by_content;
 	bool byte_fallback = true;
@@ -98,7 +121,8 @@ private:
 	bool byte_level = false;
 	std::vector<std::pair<std::string, int32_t>> added_raw;  // normalized=false, longest first
 	std::vector<std::pair<std::string, int32_t>> added_norm; // normalized=true, longest first
-	std::vector<int32_t> EncodeByteLevel(const std::string &text) const;
+	std::vector<int32_t> EncodeByteLevel(const std::string &text, InterruptPoll &poll) const;
+	std::vector<int32_t> EncodeSentencePiece(const std::string &text, InterruptPoll &poll) const;
 	DecideSpecialIds specials;
 	std::string unk_token = "<unk>";
 	size_t vocab_size = 0;

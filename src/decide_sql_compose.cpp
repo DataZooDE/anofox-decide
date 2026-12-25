@@ -372,6 +372,9 @@ bool IsProseStringCol(const DecideSqlColumn &col) {
 			return true;
 		}
 	}
+	if (col.has_long_values) {
+		return true;
+	}
 	if (!col.sample_values.empty()) {
 		size_t total_len = 0;
 		for (const auto &sv : col.sample_values) {
@@ -1324,6 +1327,7 @@ DecideSqlPartMeta AnalyzeTemplatePart(ClientContext &context, const DecideSqlTem
 				col.comment = cat_col->comment;
 				col.is_pk = cat_col->is_pk;
 				col.sample_values = cat_col->sample_values;
+				col.has_long_values = cat_col->has_long_values;
 			} else {
 				col.category = "other";
 			}
@@ -1787,8 +1791,9 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 			}
 		}
 
-		// Check fan-out safety and chasm-trap (N:1:M)
-		bool root_has_n1_branch = (n1_depth[root_idx] > 0);
+		// Check fan-out safety and chasm-trap (N:1:M). The root is on the N side, so every step from a parent to a child
+		// multiplies the rows of the parts joined so far, and an INNER join also drops the parents without a child. No
+		// aggregate over the joined rows is right then, whatever the columns of the child are.
 		for (const auto &te : tree_edges) {
 			idx_t u = te.first;
 			idx_t v = te.second;
@@ -1799,37 +1804,11 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 			bool safe = true;
 			if (e->from_is_child_many && StringUtil::CIEquals(e->to_part, parts_meta[u].name) &&
 			    StringUtil::CIEquals(e->from_part, parts_meta[v].name)) {
-				// Traversing parent (u) -> child (v): 1:M fan-out!
 				safe = false;
-				if (selected_set.count(v) && (root_has_n1_branch || tree_edges.size() >= 2)) {
-					// Determine if v can be safely pre-aggregated by its join key(s)
-					std::unordered_set<string> join_key_cols;
-					for (const auto &kp : e->key_pairs) {
-						join_key_cols.insert(StringUtil::Lower(kp.first));
-					}
-					bool has_numeric_measure = false;
-					bool has_non_key_dim = false;
-					for (const auto &col : parts_meta[v].columns) {
-						if (col.is_pk || join_key_cols.count(StringUtil::Lower(col.name))) {
-							continue;
-						}
-						if (col.category == "numeric" && !IsCategoricalNumericCol(parts_meta[v], col)) {
-							has_numeric_measure = true;
-						} else if (col.category == "string" || col.category == "temporal" || col.category == "boolean" ||
-						           IsCategoricalNumericCol(parts_meta[v], col)) {
-							has_non_key_dim = true;
-						}
-					}
-					if (has_numeric_measure && !has_non_key_dim && !join_key_cols.empty()) {
-						plan.pre_agg_parts.push_back(parts_meta[v].name);
-						safe = true;
-					} else {
-						plan.chasm_trap = true;
-						plan.chasm_detail = "Chasm trap (N:1:M): '" + parts_meta[root_idx].name + "' and '" +
-						                    parts_meta[v].name + "' both fan out from '" + parts_meta[u].name +
-						                    "'. Select one fact part at a time or aggregate one branch.";
-					}
-				}
+				plan.chasm_trap = true;
+				plan.chasm_detail = "Chasm trap (N:1:M): '" + parts_meta[root_idx].name + "' and '" +
+				                    parts_meta[v].name + "' both fan out from '" + parts_meta[u].name +
+				                    "', so joining them multiplies and drops rows. Ask about one fact part at a time.";
 			}
 			DecideSqlOrderedJoin oj;
 			oj.from_part = parts_meta[u].name;
@@ -1862,7 +1841,6 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 	}
 
 	// Build CTEs
-	std::unordered_set<string> pre_agg_set(plan.pre_agg_parts.begin(), plan.pre_agg_parts.end());
 	std::ostringstream with_os;
 	with_os << "WITH\n";
 	bool first_cte = true;
@@ -1911,32 +1889,6 @@ DecideSqlComposePlan ComposeTemplateParts(ClientContext &context, const vector<D
 			}
 			DecideSqlTemplatePart tmp_part{meta.name, meta.description, meta.join_on, meta.sql};
 			string cte_sql = BuildSelectedPartCteSql(context, tmp_part, missing_keys);
-			if (pre_agg_set.count(meta.name) && !dedup_keys.empty()) {
-				std::ostringstream pa;
-				pa << "SELECT ";
-				for (size_t k = 0; k < dedup_keys.size(); ++k) {
-					if (k > 0) {
-						pa << ", ";
-					}
-					pa << QuoteIdent(dedup_keys[k]);
-				}
-				for (const auto &col : meta.columns) {
-					if (col.is_pk || key_seen.count(StringUtil::Lower(col.name))) {
-						continue;
-					}
-					if (col.category == "numeric" && !IsCategoricalNumericCol(meta, col)) {
-						pa << ", SUM(" << QuoteIdent(col.name) << ") AS " << QuoteIdent(col.name);
-					}
-				}
-				pa << " FROM (" << cte_sql << ") AS _pre_agg GROUP BY ";
-				for (size_t k = 0; k < dedup_keys.size(); ++k) {
-					if (k > 0) {
-						pa << ", ";
-					}
-					pa << QuoteIdent(dedup_keys[k]);
-				}
-				cte_sql = pa.str();
-			}
 			with_os << "    " << meta.cte_name << " AS (\n        " << cte_sql << "\n    )";
 		} else {
 			// Bridge-only CTE: strip WHERE?/AND? and SELECT DISTINCT only required join keys

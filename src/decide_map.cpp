@@ -6,17 +6,17 @@
 #include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
 #include "telemetry.hpp"
 
@@ -33,10 +33,13 @@ namespace anofox {
 namespace {
 
 constexpr int64_t DEFAULT_SAMPLE_ROWS = 10;
-constexpr int64_t MIN_SAMPLE_ROWS = 1;
+constexpr int64_t MIN_SAMPLE_ROWS = 0; // 0: map on column names, types and comments only
 constexpr int64_t MAX_SAMPLE_ROWS = 100;
 constexpr double DEFAULT_MIN_CONFIDENCE = 0.70;
 constexpr double NEEDS_REVIEW_FLOOR = 0.40;
+//! With more targets than one question may carry: targets each group sends on, so that the 1:1 assignment has
+//! alternatives when two source columns prefer the same target.
+constexpr idx_t MAP_FINALISTS_PER_GROUP = 5;
 constexpr size_t MAX_SAMPLE_VALUE_BYTES = 40;
 constexpr size_t MAX_PREVIEW_BYTES = 80;
 
@@ -53,12 +56,16 @@ struct DecideMapRowOut {
 	string cast_sql;
 	string sample_preview;
 	string projected_sql;
+	//! needs_review because the samples do not tell day from month.
+	bool ambiguous_day_month = false;
 };
 
 struct DecideMapBindData : public TableFunctionData {
 	string source_raw;
 	string source_sql;
 	string source_from_sql;
+	vector<string> source_col_names;
+	vector<LogicalType> source_col_types;
 	string target_raw;
 	DecideSqlRelation target_rel;
 	vector<DecideSqlColumn> source_cols;
@@ -78,7 +85,7 @@ struct DecideMapGlobalState : public GlobalTableFunctionState {
 };
 
 string TrimCopy(string s) {
-	StringUtil::Trim(s);
+	DecideTrim(s);
 	return s;
 }
 
@@ -108,111 +115,8 @@ string SanitizeSampleValue(const string &s) {
 			cleaned.push_back(static_cast<char>(c));
 		}
 	}
-	StringUtil::Trim(cleaned);
+	DecideTrim(cleaned);
 	return TruncateUtf8(cleaned, MAX_SAMPLE_VALUE_BYTES);
-}
-
-bool EndsWithCI(const string &s, const string &suffix) {
-	if (s.size() < suffix.size()) {
-		return false;
-	}
-	return StringUtil::CIEquals(s.substr(s.size() - suffix.size()), suffix);
-}
-
-bool IsDataFilePath(const string &trimmed, string &reader_fn_out) {
-	if (EndsWithCI(trimmed, ".csv")) {
-		reader_fn_out = "read_csv";
-		return true;
-	}
-	if (EndsWithCI(trimmed, ".parquet")) {
-		reader_fn_out = "read_parquet";
-		return true;
-	}
-	if (EndsWithCI(trimmed, ".json") || EndsWithCI(trimmed, ".jsonl") || EndsWithCI(trimmed, ".ndjson")) {
-		reader_fn_out = "read_json";
-		return true;
-	}
-	return false;
-}
-
-bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
-	parts_out.clear();
-	string trimmed = TrimCopy(raw);
-	if (trimmed.empty()) {
-		return false;
-	}
-	size_t i = 0;
-	while (i < trimmed.size()) {
-		if (trimmed[i] == '"') {
-			i++;
-			string part;
-			bool closed = false;
-			while (i < trimmed.size()) {
-				if (trimmed[i] == '"') {
-					if (i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-						part.push_back('"');
-						i += 2;
-					} else {
-						closed = true;
-						i++;
-						break;
-					}
-				} else {
-					part.push_back(trimmed[i++]);
-				}
-			}
-			if (!closed || part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-				i++;
-			}
-			if (i < trimmed.size()) {
-				if (trimmed[i] != '.') {
-					return false;
-				}
-				i++;
-				while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-					i++;
-				}
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		} else {
-			string part;
-			while (i < trimmed.size() && trimmed[i] != '.') {
-				unsigned char c = static_cast<unsigned char>(trimmed[i]);
-				if (std::isspace(c) || c == ';' || c == '(' || c == ')' || c == '\'' || c == ',') {
-					return false;
-				}
-				part.push_back(trimmed[i++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			if (i < trimmed.size()) {
-				i++;
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		}
-	}
-	return !parts_out.empty() && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out.push_back('.');
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
 }
 
 string CategorizeLogicalType(const LogicalType &type) {
@@ -253,133 +157,38 @@ string CategorizeLogicalType(const LogicalType &type) {
 	}
 }
 
-bool LookupCatalogRelation(ClientContext &context, const vector<string> &parts, DecideSqlRelation &rel_out) {
-	DecideSqlScope scope;
-	if (parts.size() == 3) {
-		scope.catalog = parts[0];
-		scope.schema = parts[1];
-		scope.tables = {parts[2]};
-	} else if (parts.size() == 2) {
-		scope.schema = parts[0];
-		scope.tables = {parts[1]};
-	} else {
-		scope.tables = {parts[0]};
-	}
-	auto rels = DecideIntrospectCatalog(context, scope);
-	if (rels.empty() && parts.size() == 2) {
-		DecideSqlScope cat_scope;
-		cat_scope.catalog = parts[0];
-		cat_scope.tables = {parts[1]};
-		rels = DecideIntrospectCatalog(context, cat_scope);
-	}
-	if (rels.empty()) {
-		return false;
-	}
-	rel_out = std::move(rels[0]);
-	return true;
-}
-
-void ProbeSourceColumns(ClientContext &context, const string &source_sql, const string &fn_name,
-                        vector<DecideSqlColumn> &cols_out) {
-	const string probe_sql = "SELECT * FROM (" + source_sql + ") AS _decide_map_src LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source must be a file path, table/view name, or single SELECT query",
-		              "pass a file path like 'data.csv', a table name, or a SELECT query"));
-	}
-	cols_out.clear();
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			DecideSqlColumn col;
-			col.name = duckdb_compat::Str(bound.names[i]);
-			col.type_name = bound.types[i].ToString();
-			col.category = CategorizeLogicalType(bound.types[i]);
-			cols_out.push_back(std::move(col));
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (cols_out.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, "source returned zero columns"));
-	}
-}
-
 void ResolveSourceAndTarget(ClientContext &context, const string &raw_source, const string &raw_target,
                             const string &fn_name, DecideMapBindData &data) {
-	string src_trimmed = TrimCopy(raw_source);
-	if (src_trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "source cannot be empty",
-		              "pass a file path (.csv/.parquet/.json/.jsonl), table/view name, or SELECT query"));
-	}
-
-	string reader_fn;
-	vector<string> src_parts;
-	DecideSqlRelation src_rel;
-	bool has_src_rel = false;
-	if (IsDataFilePath(src_trimmed, reader_fn)) {
-		data.source_from_sql = reader_fn + "('" + EscapeSqlLiteral(src_trimmed) + "')";
-		data.source_sql = "SELECT * FROM " + data.source_from_sql;
-	} else if (ParseRelationParts(src_trimmed, src_parts)) {
-		const string quoted_rel = BuildQuotedRelation(src_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "invalid source '" + src_trimmed + "': " + bind_err,
-			              "pass an existing file path, table/view name, or single SELECT query"));
-		}
-		data.source_from_sql = quoted_rel;
-		data.source_sql = rel_sql;
-		has_src_rel = LookupCatalogRelation(context, src_parts, src_rel);
-		if (has_src_rel && StringUtil::CIEquals(src_rel.catalog, "temp")) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name,
-			              "TEMP table '" + src_trimmed + "' is not visible to the separate read-only scan connection",
-			              "COMMIT or materialize into a non-TEMP table first"));
-		}
-	} else {
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, src_trimmed, bind_err);
-		if (!verified) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "invalid source '" + src_trimmed + "': " + bind_err,
-			              "pass a file path (.csv/.parquet/.json/.jsonl), table/view name, or single read-only SELECT"));
-		}
-		data.source_sql = verified->ToString();
-		data.source_from_sql = "(" + data.source_sql + ")";
-	}
-
-	ProbeSourceColumns(context, data.source_sql, fn_name, data.source_cols);
-
-	// Attach source column comments if source is a catalog relation (never leak into sample values).
-	if (has_src_rel) {
-		for (auto &sc : data.source_cols) {
-			for (const auto &rc : src_rel.columns) {
-				if (StringUtil::CIEquals(sc.name, rc.name)) {
-					sc.comment = rc.comment;
-					break;
-				}
+	auto source = ResolveDecideSource(context, raw_source, fn_name, "source", true);
+	data.source_sql = std::move(source.source_sql);
+	data.source_from_sql = std::move(source.from_sql);
+	data.source_col_names = std::move(source.col_names);
+	data.source_col_types = std::move(source.col_types);
+	for (idx_t i = 0; i < data.source_col_names.size(); i++) {
+		DecideSqlColumn col;
+		col.name = data.source_col_names[i];
+		col.type_name = data.source_col_types[i].ToString();
+		col.category = CategorizeLogicalType(data.source_col_types[i]);
+		// Column comments of a catalog relation help the matching (never leak them into sample values).
+		for (const auto &rc : source.rel.columns) {
+			if (StringUtil::CIEquals(col.name, rc.name)) {
+				col.comment = rc.comment;
+				break;
 			}
 		}
+		data.source_cols.push_back(std::move(col));
 	}
 
 	// Resolve target catalog table
 	string tgt_trimmed = TrimCopy(raw_target);
 	vector<string> tgt_parts;
-	if (!ParseRelationParts(tgt_trimmed, tgt_parts)) {
+	if (!ParseDecideRelationParts(tgt_trimmed, tgt_parts)) {
 		throw InvalidInputException(
 		    DecideMsg(fn_name, "target must be a valid table name (e.g. 'my_table' or 'main.my_table')",
 		              "pass an existing catalog table name"));
 	}
-	if (!LookupCatalogRelation(context, tgt_parts, data.target_rel) || data.target_rel.columns.empty()) {
+	if (!LookupDecideCatalogRelation(context, tgt_parts, data.target_rel) ||
+	    data.target_rel.columns.empty()) {
 		throw InvalidInputException(
 		    DecideMsg(fn_name, "target table '" + tgt_trimmed + "' not found in catalog",
 		              "CREATE TABLE " + tgt_trimmed + " (...) first or pass a catalog-qualified name"));
@@ -398,7 +207,41 @@ bool IsDigitsRange(const string &s, size_t start, size_t len) {
 	return true;
 }
 
+struct SlashDate {
+	int first = 0;
+	int second = 0;
+	bool four_digit_year = false;
+};
+
+//! NN/NN/YYYY or NN/NN/YY (one or two digits per part), optionally followed by a time.
+bool ParseSlashDate(const string &s, SlashDate &out) {
+	size_t pos = 0;
+	auto read_number = [&](size_t max_digits, int &value) {
+		const size_t start = pos;
+		value = 0;
+		while (pos < s.size() && pos - start < max_digits && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+			value = value * 10 + (s[pos++] - '0');
+		}
+		return pos - start;
+	};
+	int year = 0;
+	if (read_number(2, out.first) == 0 || pos >= s.size() || s[pos++] != '/' || read_number(2, out.second) == 0 ||
+	    pos >= s.size() || s[pos++] != '/') {
+		return false;
+	}
+	const size_t year_digits = read_number(4, year);
+	if (year_digits != 2 && year_digits != 4) {
+		return false;
+	}
+	out.four_digit_year = year_digits == 4;
+	return pos == s.size() || s[pos] == ' ' || s[pos] == 'T';
+}
+
 bool IsDateFormattedSample(const string &s) {
+	SlashDate slash;
+	if (ParseSlashDate(s, slash)) {
+		return true;
+	}
 	if (s.size() < 10) {
 		return false;
 	}
@@ -406,9 +249,8 @@ bool IsDateFormattedSample(const string &s) {
 	if (IsDigitsRange(s, 0, 4) && s[4] == '-' && IsDigitsRange(s, 5, 2) && s[7] == '-' && IsDigitsRange(s, 8, 2)) {
 		return s.size() == 10 || s[10] == ' ' || s[10] == 'T';
 	}
-	// DD.MM.YYYY or MM/DD/YYYY
-	if (IsDigitsRange(s, 0, 2) && (s[2] == '.' || s[2] == '/') && IsDigitsRange(s, 3, 2) && s[5] == s[2] &&
-	    IsDigitsRange(s, 6, 4)) {
+	// DD.MM.YYYY
+	if (IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' && IsDigitsRange(s, 6, 4)) {
 		return s.size() == 10 || s[10] == ' ' || s[10] == 'T';
 	}
 	return false;
@@ -438,28 +280,53 @@ bool IsNumericSample(const string &s) {
 	return has_digit;
 }
 
-string DetectNonIsoDateFormat(const DecideSqlColumn &src_col) {
+struct NonIsoDateFormat {
+	//! strptime formats to try in this order; empty when the samples are not in a known non-ISO format.
+	vector<string> formats;
+	//! Slash dates whose samples do not tell day from month (or contradict each other).
+	bool ambiguous_day_month = false;
+};
+
+NonIsoDateFormat DetectNonIsoDateFormat(const DecideSqlColumn &src_col) {
 	size_t dot_count = 0;
 	size_t slash_count = 0;
+	bool first_is_day = false;
+	bool second_is_day = false;
+	bool parts_differ = false;
+	bool two_digit_year = false;
+	bool four_digit_year = false;
 	for (const auto &s : src_col.sample_values) {
-		if (s.size() < 10) {
-			continue;
-		}
-		if (IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' &&
-		    IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
-			dot_count++;
-		} else if (IsDigitsRange(s, 0, 2) && s[2] == '/' && IsDigitsRange(s, 3, 2) && s[5] == '/' &&
-		           IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+		SlashDate slash;
+		if (ParseSlashDate(s, slash)) {
 			slash_count++;
+			first_is_day = first_is_day || slash.first > 12;
+			second_is_day = second_is_day || slash.second > 12;
+			parts_differ = parts_differ || slash.first != slash.second;
+			(slash.four_digit_year ? four_digit_year : two_digit_year) = true;
+		} else if (s.size() >= 10 && IsDigitsRange(s, 0, 2) && s[2] == '.' && IsDigitsRange(s, 3, 2) && s[5] == '.' &&
+		           IsDigitsRange(s, 6, 4) && (s.size() == 10 || s[10] == ' ' || s[10] == 'T')) {
+			dot_count++;
 		}
 	}
+	NonIsoDateFormat out;
 	if (dot_count > 0 && dot_count >= slash_count) {
-		return "%d.%m.%Y";
+		out.formats.push_back("%d.%m.%Y");
+	} else if (slash_count > 0) {
+		const string order = first_is_day && !second_is_day ? "%d/%m/" : "%m/%d/";
+		// %y first: it rejects a four-digit year, while %Y would read '24' as the year 24.
+		if (two_digit_year) {
+			out.formats.push_back(order + "%y");
+		}
+		if (four_digit_year) {
+			out.formats.push_back(order + "%Y");
+		}
+		out.ambiguous_day_month = first_is_day == second_is_day && parts_differ;
 	}
-	if (slash_count > 0) {
-		return "%m/%d/%Y";
-	}
-	return "";
+	return out;
+}
+
+bool HasAmbiguousDayMonth(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_col) {
+	return tgt_col.category == "temporal" && DetectNonIsoDateFormat(src_col).ambiguous_day_month;
 }
 
 string BuildCastExpr(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_col) {
@@ -467,10 +334,18 @@ string BuildCastExpr(const DecideSqlColumn &src_col, const DecideSqlColumn &tgt_
 	const string q_tgt = KeywordHelper::WriteQuoted(tgt_col.name, '"');
 	string cast_expr = "TRY_CAST(" + q_src + " AS " + tgt_col.type_name + ")";
 	if (tgt_col.category == "temporal") {
-		string fmt = DetectNonIsoDateFormat(src_col);
-		if (!fmt.empty()) {
-			cast_expr = "COALESCE(" + cast_expr + ", CAST(TRY_STRPTIME(CAST(" + q_src + " AS VARCHAR), '" + fmt +
-			            "') AS " + tgt_col.type_name + "))";
+		const auto detected = DetectNonIsoDateFormat(src_col);
+		auto parse_with = [&](const string &fmt) {
+			return "CAST(TRY_STRPTIME(CAST(" + q_src + " AS VARCHAR), '" + fmt + "') AS " + tgt_col.type_name + ")";
+		};
+		if (detected.formats.size() == 1 && StringUtil::EndsWith(detected.formats[0], "%Y")) {
+			cast_expr = "COALESCE(" + cast_expr + ", " + parse_with(detected.formats[0]) + ")";
+		} else if (!detected.formats.empty()) {
+			// Two-digit years: no plain cast, which reads '03/04/24' as the year 3.
+			cast_expr = parse_with(detected.formats[0]);
+			if (detected.formats.size() > 1) {
+				cast_expr = "COALESCE(" + cast_expr + ", " + parse_with(detected.formats[1]) + ")";
+			}
 		}
 	}
 	return cast_expr + " AS " + q_tgt;
@@ -529,23 +404,9 @@ string BuildSamplePreview(const vector<string> &samples) {
 
 void PopulateSourceSamples(ClientContext &context, const DecideMapBindData &bind, const char *fn_name,
                            vector<DecideSqlColumn> &src_cols) {
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
-	}
-	Connection conn(*context.db);
-	const string sample_sql =
-	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_map_sample LIMIT " + std::to_string(bind.sample_rows);
-	auto res = conn.Query(sample_sql);
-	if (!res || res->HasError()) {
-		const string err = res ? res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(
-			    DecideMsg(fn_name, "failed to sample source: " + err,
-			              "TEMP tables and uncommitted transaction tables are not visible to a separate read-only "
-			              "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to sample source: " + err));
-	}
+	auto res = DecideReadSession(context).QueryValidated(
+	    DecideSourceScanSql(bind.source_sql, static_cast<idx_t>(bind.sample_rows)), bind.source_col_names,
+	    bind.source_col_types, fn_name);
 
 	vector<unordered_set<string>> seen(src_cols.size());
 	while (true) {
@@ -571,7 +432,9 @@ void PopulateSourceSamples(ClientContext &context, const DecideMapBindData &bind
 vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideMapBindData &bind, const char *fn_name,
                                            DecideStatsCollector *stats_out) {
 	vector<DecideSqlColumn> src_cols = bind.source_cols;
-	PopulateSourceSamples(context, bind, fn_name, src_cols);
+	if (bind.sample_rows > 0) {
+		PopulateSourceSamples(context, bind, fn_name, src_cols);
+	}
 
 	DecideModelEntry entry = DecideResolveModel(context, fn_name, bind.model, bind.model_from_setting, bind.local_only);
 	const auto &tgt_cols = bind.target_rel.columns;
@@ -591,57 +454,68 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		question_instruction += " Target table: " + bind.target_rel.comment;
 	}
 
-	vector<DecideBatchRequest> requests;
-	requests.reserve(M);
-	for (size_t i = 0; i < M; i++) {
-		DecideBatchRequest req;
-		req.entry = entry;
-		req.state = BuildSourceStateText(src_cols[i]);
-		req.local_only = bind.local_only;
-		DecideQuestion q;
-		q.id = "col_" + std::to_string(i);
-		q.kind = "choice";
-		q.instruction = question_instruction;
-		q.options = options;
-		req.questions.push_back(std::move(q));
-		requests.push_back(std::move(req));
-	}
-
-	vector<vector<DecideAnswer>> batch_answers;
-	{
-		DecideScopedStats scoped(stats_out);
-		batch_answers = DecideEvaluateBatch(context, requests, fn_name);
-	}
-
 	const bool is_stub = StringUtil::CIEquals(entry.provider, "stub");
-	vector<vector<double>> prob_matrix(M, vector<double>(N + 1, 0.0));
+	unordered_map<string, size_t> option_index;
+	for (size_t j = 0; j < N + 1; j++) {
+		option_index.emplace(options[j], j);
+	}
+	// The answer as one probability per target plus NONE, 0 for what was not on offer; false without a usable answer.
+	auto read_distribution = [&](const DecideAnswer &ans, vector<double> &probs) {
+		probs.assign(N + 1, 0.0);
+		double sum = 0.0;
+		for (const auto &kv : ans.distribution) {
+			auto it = option_index.find(kv.first);
+			if (it != option_index.end() && std::isfinite(kv.second) && kv.second > 0.0) {
+				probs[it->second] = kv.second;
+				sum += kv.second;
+			}
+		}
+		return sum > 0.0;
+	};
+
+	vector<DecideTournament> tournaments(M);
 	for (size_t i = 0; i < M; i++) {
-		vector<double> raw(N + 1, 0.0);
-		bool has_valid_dist = false;
-		if (i < batch_answers.size() && !batch_answers[i].empty() && !batch_answers[i][0].refused &&
-		    !batch_answers[i][0].distribution.empty()) {
-			const auto &ans = batch_answers[i][0];
-			double raw_sum = 0.0;
-			for (const auto &kv : ans.distribution) {
-				for (size_t j = 0; j < N + 1; j++) {
-					if (kv.first == options[j]) {
-						double v = (std::isfinite(kv.second) && kv.second > 0.0) ? kv.second : 0.0;
-						raw[j] = v;
-						raw_sum += v;
-						break;
+		auto &t = tournaments[i];
+		t.entry = entry;
+		t.local_only = bind.local_only;
+		t.question_id = "col_" + std::to_string(i);
+		t.instruction = question_instruction;
+		t.state = BuildSourceStateText(src_cols[i]);
+		t.options = options;
+		t.advance = MAP_FINALISTS_PER_GROUP;
+		if (!is_stub) {
+			// Type and ENUM priors count in every round, so that a compatible target is not cut early.
+			t.adjust = [&, i](DecideAnswer &ans, const vector<idx_t> &group) {
+				vector<double> probs;
+				if (!read_distribution(ans, probs)) {
+					return;
+				}
+				probs = ApplyMapTypeEnumPrior(src_cols[i], tgt_cols, probs);
+				ans.distribution.clear();
+				idx_t best = group[0];
+				for (auto j : group) {
+					ans.distribution.emplace_back(options[j], probs[j]);
+					if (probs[j] > probs[best]) {
+						best = j;
 					}
 				}
-			}
-			has_valid_dist = (raw_sum > 0.0);
+				ans.choice = options[best];
+				ans.probability = probs[best];
+			};
 		}
-		if (!has_valid_dist) {
-			raw.assign(N + 1, 0.0);
-			raw[N] = 1.0;
-			prob_matrix[i] = std::move(raw);
-		} else if (!is_stub) {
-			prob_matrix[i] = ApplyMapTypeEnumPrior(src_cols[i], tgt_cols, raw);
-		} else {
-			prob_matrix[i] = std::move(raw);
+	}
+
+	vector<DecideTournamentResult> matched;
+	{
+		DecideScopedStats scoped(stats_out);
+		matched = DecideRunTournaments(context, tournaments, fn_name);
+	}
+
+	vector<vector<double>> prob_matrix(M, vector<double>(N + 1, 0.0));
+	for (size_t i = 0; i < M; i++) {
+		if (matched[i].failed || matched[i].refused || !read_distribution(matched[i].answer, prob_matrix[i])) {
+			prob_matrix[i].assign(N + 1, 0.0);
+			prob_matrix[i][N] = 1.0;
 		}
 	}
 
@@ -661,7 +535,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 		}
 		double p = prob_matrix[i][static_cast<size_t>(tgt_idx)];
 		src_conf[i] = p;
-		if (p >= bind.min_confidence) {
+		if (p >= bind.min_confidence && !HasAmbiguousDayMonth(src_cols[i], tgt_cols[static_cast<size_t>(tgt_idx)])) {
 			src_status[i] = "mapped";
 			target_to_src[static_cast<size_t>(tgt_idx)] = static_cast<int>(i);
 		} else if (p >= NEEDS_REVIEW_FLOOR) {
@@ -719,6 +593,7 @@ vector<DecideMapRowOut> RunMappingPipeline(ClientContext &context, const DecideM
 			row.target_col = tc.name;
 			row.target_type = tc.type_name;
 			row.cast_sql = BuildCastExpr(src_cols[i], tc);
+			row.ambiguous_day_month = HasAmbiguousDayMonth(src_cols[i], tc);
 		} else {
 			row.has_target = false;
 		}
@@ -765,7 +640,8 @@ void ParseNamedParams(const TableFunctionBindInput &input, const char *fn_name, 
 			data.sample_rows = kv.second.GetValue<int64_t>();
 			if (data.sample_rows < MIN_SAMPLE_ROWS || data.sample_rows > MAX_SAMPLE_ROWS) {
 				throw InvalidInputException(
-				    DecideMsg(fn_name, "sample_rows must be between 1 and 100", "pass sample_rows := 10"));
+				    DecideMsg(fn_name, "sample_rows must be between 0 and 100",
+				              "pass sample_rows := 10, or 0 to map on column names and types without sending any values"));
 			}
 		} else if (key == "min_confidence") {
 			data.min_confidence = kv.second.GetValue<double>();
@@ -901,6 +777,7 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 
 	vector<string> missing_required;
 	vector<string> needs_review;
+	bool ambiguous_dates = false;
 	idx_t mapped_count = 0;
 	string projected_sql;
 
@@ -912,7 +789,9 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 			missing_required.push_back(r.target_col);
 		} else if (r.status == "needs_review") {
 			needs_review.push_back(r.source_col + " -> " + r.target_col + " (" +
-			                       StringUtil::Format("%.2f", r.confidence) + ")");
+			                       StringUtil::Format("%.2f", r.confidence) +
+			                       (r.ambiguous_day_month ? ", day/month order is ambiguous" : "") + ")");
+			ambiguous_dates = ambiguous_dates || r.ambiguous_day_month;
 		} else if (r.status == "mapped") {
 			mapped_count++;
 		}
@@ -927,8 +806,11 @@ unique_ptr<TableRef> DecideMapBindReplace(ClientContext &context, TableFunctionB
 	}
 	if (!data.allow_partial && !needs_review.empty()) {
 		throw InvalidInputException(DecideMsg(
-		    "decide_map", "column(s) need review below min_confidence: " + StringUtil::Join(needs_review, ", "),
-		    "inspect with decide_map_columns(...), lower min_confidence, or pass allow_partial := true"));
+		    "decide_map", "column(s) need review: " + StringUtil::Join(needs_review, ", "),
+		    ambiguous_dates
+		        ? "parse the date in the source, e.g. SELECT strptime(col, '%d/%m/%Y')::DATE AS col, or pass "
+		          "allow_partial := true to read it month-first"
+		        : "inspect with decide_map_columns(...), lower min_confidence, or pass allow_partial := true"));
 	}
 	if (mapped_count == 0) {
 		throw InvalidInputException(

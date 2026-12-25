@@ -1,4 +1,5 @@
 #include "decide_peg_dialect.hpp"
+#include "decide_trim.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -198,14 +199,14 @@ vector<string> SplitCommaOptions(const string &joined) {
 		auto comma = joined.find(',', start);
 		if (comma == string::npos) {
 			auto item = joined.substr(start);
-			StringUtil::Trim(item);
+			DecideTrim(item);
 			if (!item.empty()) {
 				out.push_back(std::move(item));
 			}
 			break;
 		}
 		auto item = joined.substr(start, comma - start);
-		StringUtil::Trim(item);
+		DecideTrim(item);
 		if (!item.empty()) {
 			out.push_back(std::move(item));
 		}
@@ -2152,14 +2153,14 @@ vector<string> SplitTopLevelComma(const vector<SqlToken> &toks, idx_t start, idx
 				bracket--;
 			} else if (toks[i].text == "," && paren == 0 && bracket == 0) {
 				auto s = JoinTokensRange(toks, cur, i);
-				StringUtil::Trim(s);
+				DecideTrim(s);
 				parts.push_back(std::move(s));
 				cur = i + 1;
 			}
 		}
 	}
 	auto tail = JoinTokensRange(toks, cur, end);
-	StringUtil::Trim(tail);
+	DecideTrim(tail);
 	if (!tail.empty()) {
 		parts.push_back(std::move(tail));
 	}
@@ -2202,7 +2203,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 					vector<SqlToken> sub_toks(toks.begin() + static_cast<std::ptrdiff_t>(k2 + 1),
 					                          toks.begin() + static_cast<std::ptrdiff_t>(rp));
 					auto inner_sql = DesugarTokens(sub_toks);
-					StringUtil::Trim(inner_sql);
+					DecideTrim(inner_sql);
 					out += "SELECT * FROM anofox_decide_compile_sql(" + EscapeSqlStringLiteral(inner_sql) + ")";
 					i = rp + 1;
 					continue;
@@ -2258,7 +2259,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 								vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(on_start),
 								                     toks.begin() + static_cast<std::ptrdiff_t>(on_end));
 								on_sql = DesugarTokens(sub);
-								StringUtil::Trim(on_sql);
+								DecideTrim(on_sql);
 								cur = NextSig(toks, on_end);
 							}
 						}
@@ -2270,7 +2271,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 						vector<SqlToken> inner(toks.begin() + static_cast<std::ptrdiff_t>(cur + 1),
 						                       toks.begin() + static_cast<std::ptrdiff_t>(rb));
 						string inner_s = DesugarTokens(inner);
-						StringUtil::Trim(inner_s);
+						DecideTrim(inner_s);
 						opts_sql = "list_value(" + inner_s + ")";
 						cur = NextSig(toks, rb + 1);
 					}
@@ -2307,7 +2308,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 								}
 							}
 							string w_str = DesugarTokens(w_toks);
-							StringUtil::Trim(w_str);
+							DecideTrim(w_str);
 							if (!w_str.empty()) {
 								with_args_sql = ", " + w_str;
 							}
@@ -2456,7 +2457,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 						vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(cond_start),
 						                     toks.begin() + static_cast<std::ptrdiff_t>(cond_end));
 						auto cond_sql = DesugarTokens(sub);
-						StringUtil::Trim(cond_sql);
+						DecideTrim(cond_sql);
 						out += cond_sql + ") ";
 						i = cond_end;
 						break;
@@ -2508,7 +2509,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(i),
 				                     toks.begin() + static_cast<std::ptrdiff_t>(expr_end));
 				auto expr_sql = DesugarTokens(sub);
-				StringUtil::Trim(expr_sql);
+				DecideTrim(expr_sql);
 				out += string(is_where ? SENTINEL_OPT_WHERE : SENTINEL_OPT_AND) + "(" + expr_sql + ") ";
 				i = expr_end;
 				continue;
@@ -2548,7 +2549,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				vector<SqlToken> sub(toks.begin() + static_cast<std::ptrdiff_t>(i),
 				                     toks.begin() + static_cast<std::ptrdiff_t>(expr_end));
 				auto expr_sql = DesugarTokens(sub);
-				StringUtil::Trim(expr_sql);
+				DecideTrim(expr_sql);
 				out += string(SENTINEL_OPT_LIMIT) + "(" + expr_sql + ")";
 				i = expr_end;
 				continue;
@@ -2575,7 +2576,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				}
 				if (in_order_by && order_paren_depth == 0) {
 					string order_expr = out.substr(order_expr_start_out);
-					StringUtil::Trim(order_expr);
+					DecideTrim(order_expr);
 					bool all_dirs = !items.empty();
 					for (const auto &d : items) {
 						if (!IsOrderDirectionToken(d)) {
@@ -2611,7 +2612,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 					vector<SqlToken> arg_toks(toks.begin() + static_cast<std::ptrdiff_t>(after_rb + 1),
 					                          toks.begin() + static_cast<std::ptrdiff_t>(rp));
 					auto args_sql = DesugarTokens(arg_toks);
-					StringUtil::Trim(args_sql);
+					DecideTrim(args_sql);
 					out += string(SENTINEL_SLOT_CALL) + "(" + EscapeSqlStringLiteral(slot_name) + ", " +
 					       EscapeSqlStringLiteral(JoinOptionsComma(items));
 					if (!args_sql.empty()) {
@@ -2635,7 +2636,7 @@ string DesugarTokens(const vector<SqlToken> &toks) {
 				vector<SqlToken> sub_toks(toks.begin() + static_cast<std::ptrdiff_t>(cur + 1),
 				                          toks.begin() + static_cast<std::ptrdiff_t>(rp));
 				auto sub_sql = DesugarTokens(sub_toks);
-				StringUtil::Trim(sub_sql);
+				DecideTrim(sub_sql);
 				out += string(SENTINEL_SLOT_SUBQUERY) + "(" + EscapeSqlStringLiteral(slot_name) + ", (" + sub_sql +
 				       "))";
 				i = rp + 1;

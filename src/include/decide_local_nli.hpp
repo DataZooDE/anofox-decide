@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,6 +81,10 @@ struct DecideCollatedRow {
 	DecideTruncation truncation;
 };
 
+//! Most options of one question: the marker read-out of the Julia-1 and Laya graphs, and the code read-out of Julia-2.
+constexpr size_t DECIDE_LOCAL_MAX_OPTIONS = 20;
+constexpr size_t DECIDE_JULIA2_MAX_OPTIONS = 255;
+
 // Collate one (state, question, options) row. options must hold 2 to 20
 // nonempty strings (upstream validate_row rule); qtype is 0/1/2. Errors name `function` (the
 // user-facing function) and `question_id` ("" or "q" for the single-question scalars).
@@ -87,16 +92,22 @@ DecideCollatedRow DecideCollateRow(const DecideTokenizer &tok, const string &sta
                                   const string &question, const vector<string> &options,
                                   int qtype, int64_t max_length, int64_t head_length,
                                   bool allow_empty_state_room = false, const string &function = "decide",
-                                  const string &question_id = "", const std::vector<int32_t> *state_ids = nullptr);
+                                  const string &question_id = "", const std::vector<int32_t> *state_ids = nullptr,
+                                  const std::function<bool()> &is_interrupted = {});
 // `state_ids`, when given, is `state` already encoded (DecideEncodeState): a text asked several questions is tokenised once.
-std::vector<int32_t> DecideEncodeState(const DecideTokenizer &tok, const string &state);
+// `is_interrupted` (here and below) is polled while tokenising, see DecideTokenizer::Encode.
+std::vector<int32_t> DecideEncodeState(const DecideTokenizer &tok, const string &state,
+                                       const std::function<bool()> &is_interrupted = {});
 
 //! One row for Julia-2 (runtime/julia2/prompt.py): a plain-text prompt, answered at its last token. `options` are the choice options, the
 //! score levels, or empty for yes/no (the model then reads "A. true: Yes", "B. false: No", so option 0 is yes). Every marker points at
-//! the last token; the graph reads option m from column m. `max_length` limits the prompt; what does not fit is cut at the end of the text.
+//! the last token; the graph reads option m from column m. `max_length` limits the prompt; what does not fit is cut at the end of the text,
+//! or, with `fail_on_truncate`, is refused with DecideTruncationMessage. For a text far beyond the limit, truncation.state_tokens counts
+//! only the part that was tokenised.
 DecideCollatedRow DecideCollateJulia2Row(const DecideTokenizer &tok, const string &state, const string &question, const string &kind,
                                          const vector<string> &options, int64_t max_length, const string &function = "decide",
-                                         const string &question_id = "");
+                                         const string &question_id = "", bool fail_on_truncate = false,
+                                         const std::function<bool()> &is_interrupted = {});
 
 // The project-style error for a row that collation had to cut ("" when nothing was cut). `laya` selects
 // the wording for models whose limits come from rl_agent_config.json instead of the settings.
@@ -110,7 +121,8 @@ int64_t DecideLocalTokenCount(ClientContext &context, const DecideModelEntry &en
 
 // Parse and cache the tokenizer / Laya config of a local model (same cache scoring uses), so registration
 // can reject a bad file and the first call does not pay for the parse. Throw named errors.
-void DecideEnsureTokenizer(ClientContext &context, const string &path, const string &function);
+// The tokenizer is shared: DuckDB may evict the cache at any time, and whoever holds the pointer keeps using it.
+shared_ptr<DecideTokenizer> DecideEnsureTokenizer(ClientContext &context, const string &path, const string &function);
 void DecideEnsureLayaConfig(ClientContext &context, const string &path, const string &function);
 
 //! The threads the ggml CPU engine runs a local model with: DuckDB's thread count, at most one per physical core (SMT siblings add
@@ -133,6 +145,15 @@ int64_t DecidePaddedLength(int64_t len, int64_t max_length, bool fine);
 //! compiles a graph per shape, so its shapes are bucketed (and a ggml GPU's rows padded to powers of two); MLX compiles nothing per shape,
 //! so it runs the exact shapes.
 DecideShapePolicy DecideShapePolicyFor(const string &backend);
+
+//! The rows a batch of `rows` runs with: the next power of two under `pow2_rows` (an all-padding row costs a GPU little, a new compiled
+//! shape a lot), else exactly `rows` (a padding row on the CPU costs as much as a real one).
+int64_t DecideBatchRows(const DecideShapePolicy &shapes, int64_t rows);
+
+//! Where the batch that starts at `begin` ends: `lengths` are the rows' token counts in ascending order, and the batch as it runs (rows
+//! and length padded by `shapes`) holds at most `batch_tokens` tokens. One row always fits.
+size_t DecideBatchEnd(const vector<int64_t> &lengths, size_t begin, const DecideShapePolicy &shapes, int64_t max_length,
+                      int64_t batch_tokens);
 
 class DecideLocalSession {
 public:
@@ -168,6 +189,10 @@ public:
 	int64_t Runs() const {
 		return runs.load();
 	}
+	//! Rows of the model's embedding table, 0 when the graph does not show it. Score refuses token ids beyond it.
+	int64_t VocabRows() const {
+		return vocab_rows;
+	}
 
 private:
 	DecideLocalSession(string path, string engine_p) : graph_path(std::move(path)), engine(std::move(engine_p)) {
@@ -175,6 +200,7 @@ private:
 	string graph_path;
 	string engine;
 	std::atomic<int64_t> runs {0};
+	int64_t vocab_rows = 0;
 	shared_ptr<DecideGgmlModel> ggml; // a CPU session's model; a GPU session has impl (its plugin) instead
 	struct Impl;
 	shared_ptr<Impl> impl;

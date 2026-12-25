@@ -1,6 +1,6 @@
 -- examples/10_semantic_join.sql
 -- Two-stage semantic joins & entity resolution with DECIDE JOIN (DuckDB 2.0 PEG dialect):
---   1. Blocking on country + ASCII-folded 3-gram/token shortlist (Stage 1)
+--   1. Blocking on country + accent-folded 3-gram/token shortlist (Stage 1)
 --   2. Calibrated batched pairwise reranking + 1:1 Hungarian assignment (Stage 2)
 --   3. DECIDE SQL (SELECT ... FROM a DECIDE JOIN b ON '...') to inspect auto-discovered IDs & columns
 --   4. Observability: EXPLAIN (0 model calls) and decide_stats()

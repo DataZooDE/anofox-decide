@@ -574,7 +574,8 @@ void DecideRegisterModelFun(DataChunk &args, ExpressionState &state, Vector &res
 	const bool has_map = ncols >= 3 && args.data[ncols - 1].GetType().id() == LogicalTypeId::MAP;
 	const idx_t positional_end = has_map ? ncols - 1 : ncols; // columns [1, positional_end) are positional
 	static const char *option_names[] = {"endpoint",    "path",       "model", "key_env",         "criteria",
-	                                     "calibration", "account_id", "input", "prompt_cache_key"};
+	                                     "calibration", "account_id", "input", "prompt_cache_key",
+	                                     "max_options"};
 	for (idx_t i = 0; i < count; i++) {
 		auto id_v = args.data[0].GetValue(i);
 		if (id_v.IsNull()) {
@@ -622,6 +623,8 @@ void DecideRegisterModelFun(DataChunk &args, ExpressionState &state, Vector &res
 				} else if (key == "prompt_cache_key") {
 					options.prompt_cache_key = value;
 					options.prompt_cache_key_set = true;
+				} else if (key == "max_options") {
+					options.max_options = value;
 				} else {
 					string what = "unknown option '" + key + "'";
 					const string close =
@@ -632,7 +635,7 @@ void DecideRegisterModelFun(DataChunk &args, ExpressionState &state, Vector &res
 					throw InvalidInputException(DecideMsg(
 					    "decide_register_model", what,
 					    "supported options: endpoint, path, model, key_env, criteria, calibration, account_id, input, "
-					    "prompt_cache_key, e.g. MAP "
+					    "prompt_cache_key, max_options, e.g. MAP "
 					    "{'endpoint': 'https://host', 'model': 'my-model'} (API keys go in CREATE SECRET or an env "
 					    "var, not here)"));
 				}
@@ -1024,7 +1027,8 @@ void RegisterDecideScalars(ExtensionLoader &loader) {
 		    "'gemini-decision-2' and 'gemini-decision-1', key GEMINI_API_KEY; a safety block is NULL), 'microsoft' (Microsoft Decision: your deployment's "
 		    "name and its endpoint), 'openrouter' (OpenRouter System One aggregator, key OPENROUTER_API_KEY, model ids "
 		    "'<author>/<model>' e.g. 'perplexity/pplx-decider-v1.3:free'), 'systemone' and 'strands' (optional "
-		    "options MAP with endpoint, path, model, key_env, criteria, account_id). The options MAP also takes "
+		    "options MAP with endpoint, path, model, key_env, criteria, account_id, and max_options, the most options "
+		    "the server takes in one choice question). The options MAP also takes "
 		    "calibration, 'platt:a,b', for any provider: it rescales that model's yes/no probabilities (fit a and b "
 		    "with decide_fit_calibration). Duplicate ids, unsupported providers and unreadable files raise "
 		    "actionable errors.";

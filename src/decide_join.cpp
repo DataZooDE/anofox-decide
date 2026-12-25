@@ -1,34 +1,38 @@
 #include "decide_join.hpp"
 
 #include "anofox_function_alias.hpp"
+#include "decide_ast_compat.hpp"
 #include "decide_errors.hpp"
 #include "decide_function_docs.hpp"
 #include "decide_guard.hpp"
+#include "decide_interrupt.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
+#include "decide_trim.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
+#include "telemetry.hpp"
+#include "utf8proc.hpp"
 #include "yyjson.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,16 +47,22 @@ constexpr int64_t MAX_TOP_K = 50;
 constexpr double DEFAULT_THRESHOLD = 0.80;
 constexpr double DEFAULT_REVIEW_THRESHOLD = 0.55;
 constexpr int64_t DEFAULT_MAX_PAIRS = 5000;
+constexpr int64_t DEFAULT_MAX_ROWS = 100000;
 constexpr size_t MAX_STATE_FIELD_BYTES = 512;
 constexpr idx_t EVAL_BATCH_CHUNK_SIZE = 256;
+//! Right rows scored between two interrupt checks.
+constexpr idx_t INTERRUPT_CHECK_ROWS = 4096;
+//! Per connected component of the 1:1 assignment. The solver holds two matrices of doubles: 64 MB.
+constexpr uint64_t MAX_HUNGARIAN_CELLS = 4000000;
 
 struct LoadedRow {
 	string id;
 	string block_key;
+	//! A NULL in any block_on column: like in SQL equality, the row matches nothing.
+	bool has_null_block_key = false;
 	string row_json;
-	string lexical_norm;
 	vector<string> tokens;
-	vector<string> trigrams;
+	vector<uint64_t> trigrams;
 };
 
 struct CandidatePair {
@@ -107,6 +117,7 @@ struct DecideJoinBindData : public TableFunctionData {
 	double threshold = DEFAULT_THRESHOLD;
 	double review_threshold = DEFAULT_REVIEW_THRESHOLD;
 	int64_t max_pairs = DEFAULT_MAX_PAIRS;
+	int64_t max_rows = DEFAULT_MAX_ROWS;
 	bool one_to_one = false;
 	bool include_unmatched = false;
 
@@ -128,7 +139,7 @@ struct DecideJoinGlobalState : public GlobalTableFunctionState {
 };
 
 string TrimCopy(string s) {
-	StringUtil::Trim(s);
+	DecideTrim(s);
 	return s;
 }
 
@@ -145,182 +156,6 @@ string TruncateUtf8(const string &s, size_t max_bytes) {
 		end--;
 	}
 	return s.substr(0, end) + "...";
-}
-
-bool ParseRelationParts(const string &raw, vector<string> &parts_out) {
-	parts_out.clear();
-	string trimmed = TrimCopy(raw);
-	if (trimmed.empty()) {
-		return false;
-	}
-	size_t i = 0;
-	while (i < trimmed.size()) {
-		if (trimmed[i] == '"') {
-			i++;
-			string part;
-			bool closed = false;
-			while (i < trimmed.size()) {
-				if (trimmed[i] == '"') {
-					if (i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-						part.push_back('"');
-						i += 2;
-					} else {
-						closed = true;
-						i++;
-						break;
-					}
-				} else {
-					part.push_back(trimmed[i++]);
-				}
-			}
-			if (!closed || part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-				i++;
-			}
-			if (i < trimmed.size()) {
-				if (trimmed[i] != '.') {
-					return false;
-				}
-				i++;
-				while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) {
-					i++;
-				}
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		} else {
-			string part;
-			while (i < trimmed.size() && trimmed[i] != '.') {
-				unsigned char c = static_cast<unsigned char>(trimmed[i]);
-				if (std::isspace(c) || c == ';' || c == '(' || c == ')' || c == '\'' || c == ',') {
-					return false;
-				}
-				part.push_back(trimmed[i++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-			parts_out.push_back(std::move(part));
-			if (i < trimmed.size()) {
-				i++; // skip '.'
-				if (i >= trimmed.size()) {
-					return false;
-				}
-			}
-		}
-	}
-	return !parts_out.empty() && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out.push_back('.');
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
-}
-
-void ProbeSourceSchema(ClientContext &context, const string &source_sql, const string &fn_name,
-                       vector<string> &col_names, vector<LogicalType> &col_types) {
-	const string probe_sql = "SELECT * FROM (" + source_sql + ") AS _decide_join_src LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(DecideMsg(fn_name, "source must be a valid table/view name or single SELECT query",
-		                                      "pass a table name like 'my_table' or a SELECT query"));
-	}
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		col_names.clear();
-		col_types.clear();
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			col_names.push_back(duckdb_compat::Str(bound.names[i]));
-			col_types.push_back(bound.types[i]);
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (col_names.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, "source query returned zero columns"));
-	}
-}
-
-void ValidateAndResolveSource(ClientContext &context, const string &raw_source, const string &fn_name,
-                              const string &side_label, string &source_sql_out, vector<string> &tables_out,
-                              vector<string> &col_names_out, vector<LogicalType> &col_types_out,
-                              DecideSqlRelation &matched_rel_out, bool &has_rel_out) {
-	has_rel_out = false;
-	string trimmed = TrimCopy(raw_source);
-	if (trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, side_label + " cannot be empty", "pass a table/view name or a single SELECT query"));
-	}
-
-	vector<string> rel_parts;
-	if (ParseRelationParts(trimmed, rel_parts)) {
-		const string quoted_rel = BuildQuotedRelation(rel_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(DecideMsg(fn_name, "invalid " + side_label + " '" + trimmed + "': " + bind_err,
-			                                      "pass an existing table/view name or a single SELECT query"));
-		}
-		source_sql_out = rel_sql;
-		tables_out.push_back(trimmed);
-		ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
-
-		DecideSqlScope scope;
-		if (rel_parts.size() == 3) {
-			scope.catalog = rel_parts[0];
-			scope.schema = rel_parts[1];
-			scope.tables = {rel_parts[2]};
-		} else if (rel_parts.size() == 2) {
-			scope.schema = rel_parts[0];
-			scope.tables = {rel_parts[1]};
-		} else {
-			scope.tables = {rel_parts[0]};
-		}
-		auto rels = DecideIntrospectCatalog(context, scope);
-		if (rels.empty() && rel_parts.size() == 2) {
-			DecideSqlScope cat_scope;
-			cat_scope.catalog = rel_parts[0];
-			cat_scope.tables = {rel_parts[1]};
-			rels = DecideIntrospectCatalog(context, cat_scope);
-		}
-		if (!rels.empty()) {
-			matched_rel_out = std::move(rels[0]);
-			has_rel_out = true;
-			if (StringUtil::CIEquals(matched_rel_out.catalog, "temp")) {
-				throw InvalidInputException(DecideMsg(
-				    fn_name,
-				    "TEMP table '" + trimmed + "' is not visible to the separate read-only scan connection",
-				    "COMMIT or materialize into a non-TEMP table first"));
-			}
-		}
-		return;
-	}
-
-	// Single read-only SELECT_STATEMENT
-	string bind_err;
-	auto verified = VerifyDecideSqlBind(context, trimmed, bind_err);
-	if (!verified) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, "invalid " + side_label + " SQL: " + bind_err,
-		              "pass a single read-only SELECT query or a table/view name"));
-	}
-	source_sql_out = trimmed;
-	ProbeSourceSchema(context, source_sql_out, fn_name, col_names_out, col_types_out);
 }
 
 idx_t FindColumnIndex(const vector<string> &col_names, const string &target) {
@@ -357,10 +192,10 @@ void ResolveSideColumns(const string &fn_name, const string &side_label, const v
                         const DecideSqlRelation &rel, bool has_rel, const vector<string> &explicit_cols,
                         string &id_col, idx_t &id_col_idx, vector<string> &selected_cols,
                         vector<idx_t> &selected_indices) {
-	// 1. Resolve id_col (or auto-detect from catalog PRIMARY KEY)
+	// 1. Resolve id_col (or auto-detect from single-column catalog PRIMARY KEY)
 	if (id_col.empty() && has_rel) {
 		for (const auto &col : rel.columns) {
-			if (col.is_pk) {
+			if (col.is_pk && col.is_unique) {
 				id_col = col.name;
 				break;
 			}
@@ -440,122 +275,178 @@ void ResolveSideColumns(const string &fn_name, const string &side_label, const v
 	}
 }
 
-// ASCII-fold + lowercase UTF-8 text, handling German umlauts (ä->ae, ö->oe, ü->ue, ß->ss)
-// and common Latin-1 accented characters cleanly.
-string FoldAsciiLower(const string &input) {
-	string out;
-	out.reserve(input.size() + 8);
-	for (size_t i = 0; i < input.size(); i++) {
-		unsigned char b = static_cast<unsigned char>(input[i]);
-		if (b < 0x80) {
-			if (std::isalnum(b)) {
-				out.push_back(static_cast<char>(std::tolower(b)));
-			} else {
-				if (!out.empty() && out.back() != ' ') {
-					out.push_back(' ');
-				}
-			}
-			continue;
-		}
-		if (b == 0xC3 && i + 1 < input.size()) {
-			unsigned char b2 = static_cast<unsigned char>(input[i + 1]);
-			i++;
-			switch (b2) {
-			case 0x84: // Ä
-			case 0xA4: // ä
-				out += "ae";
-				continue;
-			case 0x96: // Ö
-			case 0xB6: // ö
-				out += "oe";
-				continue;
-			case 0x9C: // Ü
-			case 0xBC: // ü
-				out += "ue";
-				continue;
-			case 0x9F: // ß
-				out += "ss";
-				continue;
-			case 0x80: case 0x81: case 0x82: case 0x83: case 0x85:
-			case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA5:
-				out.push_back('a');
-				continue;
-			case 0x87: case 0xA7:
-				out.push_back('c');
-				continue;
-			case 0x88: case 0x89: case 0x8A: case 0x8B:
-			case 0xA8: case 0xA9: case 0xAA: case 0xAB:
-				out.push_back('e');
-				continue;
-			case 0x8C: case 0x8D: case 0x8E: case 0x8F:
-			case 0xAC: case 0xAD: case 0xAE: case 0xAF:
-				out.push_back('i');
-				continue;
-			case 0x91: case 0xB1:
-				out.push_back('n');
-				continue;
-			case 0x92: case 0x93: case 0x94: case 0x95: case 0x98:
-			case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB8:
-				out.push_back('o');
-				continue;
-			case 0x99: case 0x9A: case 0x9B:
-			case 0xB9: case 0xBA: case 0xBB:
-				out.push_back('u');
-				continue;
-			case 0x9D: case 0xBD: case 0xBF:
-				out.push_back('y');
-				continue;
-			default:
-				break;
-			}
-		}
-		if (!out.empty() && out.back() != ' ') {
-			out.push_back(' ');
+//! The codepoints of `input` in NFC (so that composed and decomposed accents are equal), lowercased.
+vector<int32_t> LowerCodepoints(const string &input) {
+	const auto *bytes = reinterpret_cast<const utf8proc_uint8_t *>(input.data());
+	auto len = static_cast<utf8proc_ssize_t>(input.size());
+	utf8proc_uint8_t *nfc = nullptr;
+	const bool is_ascii =
+	    std::all_of(input.begin(), input.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+	if (!is_ascii) {
+		const auto nfc_len = utf8proc_map(bytes, len, &nfc,
+		                                  static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
+		if (nfc_len >= 0 && nfc) {
+			bytes = nfc;
+			len = nfc_len;
 		}
 	}
-	while (!out.empty() && out.back() == ' ') {
+
+	vector<int32_t> out;
+	out.reserve(static_cast<size_t>(len));
+	for (utf8proc_ssize_t pos = 0; pos < len;) {
+		utf8proc_int32_t cp = 0;
+		const auto n = utf8proc_iterate(bytes + pos, len - pos, &cp);
+		if (n <= 0) { // not UTF-8, which a VARCHAR never is
+			pos++;
+			continue;
+		}
+		pos += n;
+		cp = utf8proc_tolower(cp);
+		out.push_back(cp == 0x3C2 ? 0x3C3 : cp); // the final sigma is the same letter as the other one
+	}
+	free(nfc);
+	return out;
+}
+
+string CodepointsToUtf8(const int32_t *cps, size_t count) {
+	string out;
+	out.reserve(count);
+	for (size_t i = 0; i < count; i++) {
+		utf8proc_uint8_t buf[4];
+		const auto n = utf8proc_encode_char(cps[i], buf);
+		out.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
+	}
+	return out;
+}
+
+//! Appends the ASCII spelling of a lowercase non-ASCII Latin letter (ä -> ae, é -> e, ß -> ss, ł -> l).
+//! False for every other letter.
+bool AppendLatinFold(int32_t cp, vector<int32_t> &out) {
+	switch (cp) {
+	case 0xE4: // ä
+	case 0xE6: // æ
+		out.insert(out.end(), {'a', 'e'});
+		return true;
+	case 0xF6:  // ö
+	case 0x153: // œ
+		out.insert(out.end(), {'o', 'e'});
+		return true;
+	case 0xFC: // ü
+		out.insert(out.end(), {'u', 'e'});
+		return true;
+	case 0xDF: // ß
+		out.insert(out.end(), {'s', 's'});
+		return true;
+	case 0xF8: // ø
+		out.push_back('o');
+		return true;
+	case 0x111: // đ
+		out.push_back('d');
+		return true;
+	case 0x142: // ł
+		out.push_back('l');
+		return true;
+	default:
+		break;
+	}
+	const bool is_accented_latin_block = (cp >= 0xC0 && cp <= 0x24F) || (cp >= 0x1E00 && cp <= 0x1EFF);
+	if (!is_accented_latin_block) {
+		return false;
+	}
+	utf8proc_int32_t base[4];
+	int bound_class = 0;
+	const auto n = utf8proc_decompose_char(
+	    cp, base, 4, static_cast<utf8proc_option_t>(UTF8PROC_DECOMPOSE | UTF8PROC_STRIPMARK), &bound_class);
+	if (n != 1 || base[0] >= 0x80) {
+		return false;
+	}
+	out.push_back(base[0]);
+	return true;
+}
+
+//! Text for fuzzy comparison: lowercase words of letters and digits of any script, separated by
+//! single spaces. Accents are folded for Latin only; elsewhere marks are part of the spelling.
+vector<int32_t> NormalizeLexical(const string &input) {
+	vector<int32_t> out;
+	for (const int32_t cp : LowerCodepoints(input)) {
+		switch (utf8proc_category(cp)) {
+		case UTF8PROC_CATEGORY_LU:
+		case UTF8PROC_CATEGORY_LL:
+		case UTF8PROC_CATEGORY_LT:
+		case UTF8PROC_CATEGORY_LM:
+		case UTF8PROC_CATEGORY_LO:
+		case UTF8PROC_CATEGORY_ND:
+		case UTF8PROC_CATEGORY_NL:
+		case UTF8PROC_CATEGORY_NO:
+			if (cp < 0x80 || !AppendLatinFold(cp, out)) {
+				out.push_back(cp);
+			}
+			break;
+		case UTF8PROC_CATEGORY_MN:
+		case UTF8PROC_CATEGORY_MC:
+		case UTF8PROC_CATEGORY_ME:
+			// A vowel sign in Hindi or Thai, a leftover accent on a Latin letter
+			if (!out.empty() && out.back() >= 0x80) {
+				out.push_back(cp);
+			}
+			break;
+		case UTF8PROC_CATEGORY_CF: // invisible: soft hyphen, zero-width joiner
+			break;
+		default:
+			if (!out.empty() && out.back() != ' ') {
+				out.push_back(' ');
+			}
+			break;
+		}
+	}
+	if (!out.empty() && out.back() == ' ') {
 		out.pop_back();
 	}
 	return out;
 }
 
-void BuildTokensAndTrigrams(const string &norm, vector<string> &tokens_out, vector<string> &trigrams_out) {
+//! One block_on value as it is compared: trimmed and case-insensitive, otherwise unchanged. The
+//! length prefix keeps ('a', 'bc') and ('ab', 'c') apart.
+void AppendBlockKey(const string &value, string &key) {
+	const auto cps = LowerCodepoints(TrimCopy(value));
+	const string part = CodepointsToUtf8(cps.data(), cps.size());
+	key += std::to_string(part.size()) + ":" + part;
+}
+
+template <class T>
+void SortUnique(vector<T> &values) {
+	std::sort(values.begin(), values.end());
+	values.erase(std::unique(values.begin(), values.end()), values.end());
+}
+
+//! Sorted unique words, and sorted unique codepoint trigrams of the text padded with one space.
+void BuildTokensAndTrigrams(const vector<int32_t> &norm, vector<string> &tokens_out, vector<uint64_t> &trigrams_out) {
 	tokens_out.clear();
 	trigrams_out.clear();
 	if (norm.empty()) {
 		return;
 	}
 
-	// Sorted unique tokens
-	size_t i = 0;
-	while (i < norm.size()) {
-		while (i < norm.size() && norm[i] == ' ') {
-			i++;
-		}
-		size_t start = i;
-		while (i < norm.size() && norm[i] != ' ') {
-			i++;
-		}
-		if (i > start) {
-			tokens_out.push_back(norm.substr(start, i - start));
-		}
+	for (auto it = norm.begin(); it != norm.end();) {
+		const auto end = std::find(it, norm.end(), ' ');
+		tokens_out.push_back(CodepointsToUtf8(&*it, static_cast<size_t>(end - it)));
+		it = end == norm.end() ? end : end + 1;
 	}
-	std::sort(tokens_out.begin(), tokens_out.end());
-	tokens_out.erase(std::unique(tokens_out.begin(), tokens_out.end()), tokens_out.end());
+	SortUnique(tokens_out);
 
-	// Sorted unique padded 3-grams
-	const string padded = " " + norm + " ";
-	if (padded.size() >= 3) {
-		trigrams_out.reserve(padded.size() - 2);
-		for (size_t k = 0; k + 3 <= padded.size(); k++) {
-			trigrams_out.push_back(padded.substr(k, 3));
-		}
-		std::sort(trigrams_out.begin(), trigrams_out.end());
-		trigrams_out.erase(std::unique(trigrams_out.begin(), trigrams_out.end()), trigrams_out.end());
+	// A codepoint has 21 bits, so three of them fit into 64 bits without loss.
+	trigrams_out.reserve(norm.size());
+	uint64_t trigram = (uint64_t(' ') << 21) | uint64_t(norm[0]);
+	for (size_t i = 1; i <= norm.size(); i++) {
+		const uint64_t next = i < norm.size() ? uint64_t(norm[i]) : uint64_t(' ');
+		trigram = ((trigram << 21) | next) & ((uint64_t(1) << 63) - 1);
+		trigrams_out.push_back(trigram);
 	}
+	SortUnique(trigrams_out);
 }
 
-double SortedJaccard(const vector<string> &a, const vector<string> &b) {
+template <class T>
+double SortedJaccard(const vector<T> &a, const vector<T> &b) {
 	if (a.empty() && b.empty()) {
 		return 0.0;
 	}
@@ -668,24 +559,31 @@ string BuildPairText(const string &left_row_json, const string &right_row_json) 
 	return "Left: " + FormatRowJsonAsText(left_row_json) + ". Right: " + FormatRowJsonAsText(right_row_json) + ".";
 }
 
-vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const string &fn_name,
-                               const string &side_label, idx_t id_col_idx, const vector<string> &cols,
+void ThrowIfInterrupted(ClientContext &context) {
+	if (DecideInterrupted(context)) {
+		throw InterruptException();
+	}
+}
+
+vector<LoadedRow> LoadSideRows(ClientContext &context, DecideReadSession &session, const string &source_sql,
+                               const string &fn_name, const string &side_label, int64_t max_rows, const vector<string> &col_names,
+                               const vector<LogicalType> &col_types, idx_t id_col_idx, const vector<string> &cols,
                                const vector<idx_t> &col_indices, const vector<idx_t> &block_indices) {
-	auto res = conn.Query(source_sql);
-	if (!res || res->HasError()) {
-		const string err = res ? res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    fn_name, "failed to read " + side_label + ": " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to read " + side_label + ": " + err));
+	const idx_t row_limit = static_cast<idx_t>(max_rows);
+	idx_t row_count = 0;
+	auto res = session.QueryValidated(DecideSourceScanSql(source_sql, optional_idx(row_limit + 1)), col_names,
+	                                  col_types, fn_name, &row_count, side_label);
+	if (row_count > row_limit) {
+		throw InvalidInputException(
+		    DecideMsg(fn_name, side_label + " exceeds max_rows (" + std::to_string(max_rows) + ")",
+		              "pass max_rows := <N> or filter " + side_label + " with SELECT ... WHERE ..."));
 	}
 
 	vector<LoadedRow> rows;
+	rows.reserve(row_count);
 	idx_t row_num = 0;
 	while (true) {
+		ThrowIfInterrupted(context);
 		auto chunk = res->Fetch();
 		if (!chunk || chunk->size() == 0) {
 			break;
@@ -700,19 +598,13 @@ vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const
 				lr.id = std::to_string(row_num);
 			}
 
-			if (!block_indices.empty()) {
-				for (size_t bi = 0; bi < block_indices.size(); bi++) {
-					if (bi > 0) {
-						lr.block_key.push_back('\x1f');
-					}
-					idx_t ci = block_indices[bi];
-					if (ci < chunk->ColumnCount()) {
-						Value bv = chunk->GetValue(ci, r);
-						if (!bv.IsNull()) {
-							lr.block_key += FoldAsciiLower(bv.ToString());
-						}
-					}
+			for (const idx_t ci : block_indices) {
+				const Value bv = chunk->GetValue(ci, r);
+				if (bv.IsNull()) {
+					lr.has_null_block_key = true;
+					break;
 				}
+				AppendBlockKey(bv.ToString(), lr.block_key);
 			}
 
 			lr.row_json = FormatSingleRowJson(cols, col_indices, *chunk, r);
@@ -730,8 +622,7 @@ vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const
 					}
 				}
 			}
-			lr.lexical_norm = FoldAsciiLower(combined);
-			BuildTokensAndTrigrams(lr.lexical_norm, lr.tokens, lr.trigrams);
+			BuildTokensAndTrigrams(NormalizeLexical(combined), lr.tokens, lr.trigrams);
 			rows.push_back(std::move(lr));
 		}
 	}
@@ -741,7 +632,7 @@ vector<LoadedRow> LoadSideRows(Connection &conn, const string &source_sql, const
 // Exact Kuhn-Munkres (Hungarian) maximum-weight bipartite matching on a rectangular
 // n_rows x n_cols weight matrix (missing/forbidden edges have weight < 0).
 // Returns matched column index per row, or -1 if unmatched.
-vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
+vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights, ClientContext *context) {
 	const idx_t n_rows = weights.size();
 	if (n_rows == 0) {
 		return {};
@@ -774,6 +665,9 @@ vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
 	vector<idx_t> way(C + 1, 0);
 
 	for (idx_t i = 1; i <= R; i++) {
+		if (context) {
+			ThrowIfInterrupted(*context);
+		}
 		p[0] = i;
 		idx_t j0 = 0;
 		vector<double> minv(C + 1, std::numeric_limits<double>::infinity());
@@ -835,6 +729,7 @@ vector<int64_t> SolveHungarianMaxWeight(const vector<vector<double>> &weights) {
 unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBindInput &input,
                                         vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
 	const char *fn_name = "decide_join";
+	PostHogTelemetry::Instance().RecordFunctionCall(fn_name);
 	auto data = make_uniq<DecideJoinBindData>();
 
 	if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() ||
@@ -877,6 +772,8 @@ unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBin
 			data->review_threshold = kv.second.GetValue<double>();
 		} else if (StringUtil::CIEquals(pname, "max_pairs")) {
 			data->max_pairs = kv.second.GetValue<int64_t>();
+		} else if (StringUtil::CIEquals(pname, "max_rows")) {
+			data->max_rows = kv.second.GetValue<int64_t>();
 		} else if (StringUtil::CIEquals(pname, "one_to_one")) {
 			data->one_to_one = BooleanValue::Get(kv.second);
 		} else if (StringUtil::CIEquals(pname, "include_unmatched")) {
@@ -902,6 +799,9 @@ unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBin
 	if (data->max_pairs < 1) {
 		throw InvalidInputException(DecideMsg(fn_name, "max_pairs must be >= 1"));
 	}
+	if (data->max_rows < 1) {
+		throw InvalidInputException(DecideMsg(fn_name, "max_rows must be >= 1", "pass e.g. max_rows := 100000"));
+	}
 
 	if (data->model.empty()) {
 		data->model = DecideDefaultModel(context);
@@ -914,20 +814,19 @@ unique_ptr<FunctionData> DecideJoinBind(ClientContext &context, TableFunctionBin
 		// Leave provider as "unresolved" for EXPLAIN if model/remote resolution is deferred or fails
 	}
 
-	vector<string> dummy_tables;
-	DecideSqlRelation left_rel;
-	bool has_left_rel = false;
-	ValidateAndResolveSource(context, data->left_raw, fn_name, "left_source", data->left_sql, dummy_tables,
-	                         data->left_col_names, data->left_col_types, left_rel, has_left_rel);
+	auto left = ResolveDecideSource(context, data->left_raw, fn_name, "left_source");
+	data->left_sql = std::move(left.source_sql);
+	data->left_col_names = std::move(left.col_names);
+	data->left_col_types = std::move(left.col_types);
 
-	DecideSqlRelation right_rel;
-	bool has_right_rel = false;
-	ValidateAndResolveSource(context, data->right_raw, fn_name, "right_source", data->right_sql, dummy_tables,
-	                         data->right_col_names, data->right_col_types, right_rel, has_right_rel);
+	auto right = ResolveDecideSource(context, data->right_raw, fn_name, "right_source");
+	data->right_sql = std::move(right.source_sql);
+	data->right_col_names = std::move(right.col_names);
+	data->right_col_types = std::move(right.col_types);
 
-	ResolveSideColumns(fn_name, "left", data->left_col_names, left_rel, has_left_rel, explicit_left_cols,
+	ResolveSideColumns(fn_name, "left", data->left_col_names, left.rel, left.has_rel, explicit_left_cols,
 	                   data->left_id_col, data->left_id_col_idx, data->left_cols, data->left_col_indices);
-	ResolveSideColumns(fn_name, "right", data->right_col_names, right_rel, has_right_rel, explicit_right_cols,
+	ResolveSideColumns(fn_name, "right", data->right_col_names, right.rel, right.has_rel, explicit_right_cols,
 	                   data->right_id_col, data->right_id_col_idx, data->right_cols, data->right_col_indices);
 
 	for (auto &bcol : data->block_on) {
@@ -975,15 +874,13 @@ unique_ptr<GlobalTableFunctionState> DecideJoinInitGlobal(ClientContext &context
 
 void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJoinGlobalState &gstate) {
 	const char *fn_name = "decide_join";
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg(fn_name, "no database instance available"));
-	}
-
-	Connection conn(*context.db);
-	auto left_rows = LoadSideRows(conn, bind.left_sql, fn_name, "left_source", bind.left_id_col_idx, bind.left_cols,
+	DecideReadSession session(context);
+	auto left_rows = LoadSideRows(context, session, bind.left_sql, fn_name, "left_source", bind.max_rows,
+	                              bind.left_col_names, bind.left_col_types, bind.left_id_col_idx, bind.left_cols,
 	                              bind.left_col_indices, bind.left_block_indices);
-	auto right_rows = LoadSideRows(conn, bind.right_sql, fn_name, "right_source", bind.right_id_col_idx,
-	                               bind.right_cols, bind.right_col_indices, bind.right_block_indices);
+	auto right_rows = LoadSideRows(context, session, bind.right_sql, fn_name, "right_source", bind.max_rows,
+	                               bind.right_col_names, bind.right_col_types, bind.right_id_col_idx, bind.right_cols,
+	                               bind.right_col_indices, bind.right_block_indices);
 
 	if (left_rows.empty()) {
 		gstate.scan_finished.store(true, std::memory_order_relaxed);
@@ -992,30 +889,56 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 
 	// Stage 1: Blocking & Lexical Candidate Shortlist
 	unordered_map<string, vector<idx_t>> right_blocks;
-	if (!bind.block_on.empty()) {
+	vector<idx_t> all_rights;
+	if (bind.block_on.empty()) {
+		all_rights.resize(right_rows.size());
+		std::iota(all_rights.begin(), all_rights.end(), idx_t(0));
+	} else {
 		for (idx_t ri = 0; ri < right_rows.size(); ri++) {
-			right_blocks[right_rows[ri].block_key].push_back(ri);
+			if (!right_rows[ri].has_null_block_key) {
+				right_blocks[right_rows[ri].block_key].push_back(ri);
+			}
 		}
+	}
+	const vector<idx_t> no_rights;
+	auto rights_for = [&](const LoadedRow &left) -> const vector<idx_t> & {
+		if (bind.block_on.empty()) {
+			return all_rights;
+		}
+		if (left.has_null_block_key) {
+			return no_rights;
+		}
+		auto it = right_blocks.find(left.block_key);
+		return it == right_blocks.end() ? no_rights : it->second;
+	};
+
+	// The size of the shortlist is known without scoring a single pair.
+	uint64_t planned_pairs = 0;
+	for (const auto &left : left_rows) {
+		planned_pairs += std::min<uint64_t>(static_cast<uint64_t>(bind.top_k), rights_for(left).size());
+	}
+	if (planned_pairs > static_cast<uint64_t>(bind.max_pairs)) {
+		throw InvalidInputException(DecideMsg(
+		    fn_name,
+		    "candidate pairs exceed max_pairs (" + std::to_string(bind.max_pairs) + "): " +
+		        std::to_string(planned_pairs) + " pairs to score",
+		    "add block_on := [...], lower top_k, filter inputs, or raise max_pairs := ..."));
 	}
 
 	vector<CandidatePair> candidates;
+	candidates.reserve(planned_pairs);
 	vector<vector<idx_t>> left_to_cands(left_rows.size());
 
 	for (idx_t li = 0; li < left_rows.size(); li++) {
+		ThrowIfInterrupted(context);
+		const auto &rights = rights_for(left_rows[li]);
 		vector<std::pair<double, idx_t>> scored;
-		if (!bind.block_on.empty()) {
-			auto it = right_blocks.find(left_rows[li].block_key);
-			if (it != right_blocks.end()) {
-				scored.reserve(it->second.size());
-				for (idx_t ri : it->second) {
-					scored.emplace_back(ComputeLexicalScore(left_rows[li], right_rows[ri]), ri);
-				}
+		scored.reserve(rights.size());
+		for (idx_t i = 0; i < rights.size(); i++) {
+			if (i > 0 && i % INTERRUPT_CHECK_ROWS == 0) {
+				ThrowIfInterrupted(context);
 			}
-		} else {
-			scored.reserve(right_rows.size());
-			for (idx_t ri = 0; ri < right_rows.size(); ri++) {
-				scored.emplace_back(ComputeLexicalScore(left_rows[li], right_rows[ri]), ri);
-			}
+			scored.emplace_back(ComputeLexicalScore(left_rows[li], right_rows[rights[i]]), rights[i]);
 		}
 
 		if (scored.empty()) {
@@ -1032,12 +955,6 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		                  });
 
 		for (idx_t k = 0; k < keep; k++) {
-			if (candidates.size() >= static_cast<size_t>(bind.max_pairs)) {
-				throw InvalidInputException(DecideMsg(
-				    fn_name,
-				    "candidate pairs exceed max_pairs (" + std::to_string(bind.max_pairs) + ")",
-				    "add block_on := [...], lower top_k, filter inputs, or raise max_pairs := ..."));
-			}
 			CandidatePair cp;
 			cp.left_idx = li;
 			cp.right_idx = scored[k].second;
@@ -1052,6 +969,7 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 
 	// Stage 2: Chunked Batched Pairwise Calibrated Reranking
 	for (idx_t offset = 0; offset < candidates.size(); offset += EVAL_BATCH_CHUNK_SIZE) {
+		ThrowIfInterrupted(context);
 		const idx_t count = std::min<idx_t>(EVAL_BATCH_CHUNK_SIZE, candidates.size() - offset);
 		vector<DecideBatchRequest> requests;
 		requests.reserve(count);
@@ -1064,10 +982,9 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			breq.state = is_local_nli ? BuildPairText(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json)
 			                          : BuildPairJson(left_rows[cp.left_idx].row_json, right_rows[cp.right_idx].row_json);
 			breq.local_only = bind.local_only;
-			breq.ids_are_numbers = true;
 
 			DecideQuestion dq;
-			dq.id = "p" + std::to_string(offset + i);
+			dq.id = "match"; // no pair index, so that identical pairs are identical requests
 			dq.kind = "noul";
 			dq.instruction = bind.criterion;
 			breq.questions.push_back(std::move(dq));
@@ -1077,7 +994,11 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		vector<vector<DecideAnswer>> answers;
 		{
 			DecideScopedStats stats_scope(&gstate.stats);
-			answers = DecideEvaluateBatch(context, requests, fn_name);
+			answers = DecideEvaluateBatch(context, requests, fn_name, [&](idx_t i) {
+				const auto &cp = candidates[offset + i];
+				return "left row '" + left_rows[cp.left_idx].id + "', right row '" + right_rows[cp.right_idx].id +
+				       "'";
+			});
 		}
 
 		if (answers.size() != count) {
@@ -1112,64 +1033,24 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 		gstate.pairs_scored.fetch_add(count, std::memory_order_relaxed);
 	}
 
-	// Optional 1:1 Hungarian assignment
-	if (bind.one_to_one && !candidates.empty()) {
-		vector<idx_t> active_lefts;
-		unordered_map<idx_t, idx_t> left_map;
-		vector<idx_t> active_rights;
-		unordered_map<idx_t, idx_t> right_map;
-
-		for (const auto &cp : candidates) {
-			// Only include eligible pairs (match, review, or refusal); exclude no_match to avoid
-			// forcing true matches onto low-probability edges in unbalanced blocks.
+	// Only match, review and refused pairs are eligible: a no_match pair is never emitted, and offering
+	// it to the 1:1 assignment could push a true match onto a low-probability edge.
+	if (bind.one_to_one) {
+		vector<DecideAssignmentEdge> edges;
+		vector<idx_t> edge_to_cand;
+		for (idx_t ci = 0; ci < candidates.size(); ci++) {
+			const auto &cp = candidates[ci];
 			if (cp.has_match_p && cp.match_p < bind.review_threshold) {
 				continue;
 			}
-			if (left_map.find(cp.left_idx) == left_map.end()) {
-				left_map[cp.left_idx] = active_lefts.size();
-				active_lefts.push_back(cp.left_idx);
-			}
-			if (right_map.find(cp.right_idx) == right_map.end()) {
-				right_map[cp.right_idx] = active_rights.size();
-				active_rights.push_back(cp.right_idx);
-			}
+			// Tiny lexical tie-breaker so semantic match_p always dominates; refused pairs get a small positive sentinel
+			const double weight =
+			    cp.has_match_p ? (cp.match_p + 1e-5 * cp.lexical_score) : (1e-3 + 1e-6 * cp.lexical_score);
+			edges.push_back({cp.left_idx, cp.right_idx, weight});
+			edge_to_cand.push_back(ci);
 		}
-
-		const idx_t R_active = active_lefts.size();
-		const idx_t C_real = active_rights.size();
-		if (R_active > 0 && C_real > 0) {
-			// Widen with R_active dedicated per-row unmatched dummy columns of weight 0.0
-			vector<vector<double>> weights(R_active, vector<double>(C_real + R_active, -1.0));
-			vector<vector<idx_t>> pair_idx_matrix(R_active, vector<idx_t>(C_real, DConstants::INVALID_INDEX));
-			for (idx_t lr = 0; lr < R_active; lr++) {
-				weights[lr][C_real + lr] = 0.0;
-			}
-			for (idx_t ci = 0; ci < candidates.size(); ci++) {
-				const auto &cp = candidates[ci];
-				if (cp.has_match_p && cp.match_p < bind.review_threshold) {
-					continue;
-				}
-				const idx_t lr = left_map[cp.left_idx];
-				const idx_t rr = right_map[cp.right_idx];
-				// Tiny lexical tie-breaker so semantic match_p always dominates; refused pairs get a small positive sentinel
-				const double score =
-				    cp.has_match_p ? (cp.match_p + 1e-5 * cp.lexical_score) : (1e-3 + 1e-6 * cp.lexical_score);
-				if (score > weights[lr][rr]) {
-					weights[lr][rr] = score;
-					pair_idx_matrix[lr][rr] = ci;
-				}
-			}
-
-			auto assigned = SolveHungarianMaxWeight(weights);
-			for (idx_t lr = 0; lr < assigned.size(); lr++) {
-				if (assigned[lr] >= 0 && static_cast<idx_t>(assigned[lr]) < C_real) {
-					const idx_t rr = static_cast<idx_t>(assigned[lr]);
-					const idx_t ci = pair_idx_matrix[lr][rr];
-					if (ci != DConstants::INVALID_INDEX) {
-						candidates[ci].emit = true;
-					}
-				}
-			}
+		for (const idx_t ei : SolveDecideOneToOne(edges, MAX_HUNGARIAN_CELLS, &context)) {
+			candidates[edge_to_cand[ei]].emit = true;
 		}
 	} else {
 		for (auto &cp : candidates) {
@@ -1206,7 +1087,8 @@ void ExecuteJoin(ClientContext &context, const DecideJoinBindData &bind, DecideJ
 			DecideJoinRowOut out;
 			out.left_id = left_rows[li].id;
 			out.left_row = left_rows[li].row_json;
-			if (!left_to_cands[li].empty()) {
+			// Under one_to_one the best candidate may belong to another left row, so none is shown.
+			if (!bind.one_to_one && !left_to_cands[li].empty()) {
 				// Pick top-1 candidate (candidate_rank == 1)
 				const auto &cp = candidates[left_to_cands[li][0]];
 				out.right_id = right_rows[cp.right_idx].id;
@@ -1278,6 +1160,7 @@ InsertionOrderPreservingMap<string> DecideJoinToString(TableFunctionToStringInpu
 	result["Block On"] = block_str.empty() ? string("(none)") : block_str;
 	result["Top K"] = std::to_string(bind.top_k);
 	result["Max Pairs"] = std::to_string(bind.max_pairs);
+	result["Max Rows"] = std::to_string(bind.max_rows);
 	result["Plan Calls"] = "0 (deferred to scan)";
 	return result;
 }
@@ -1312,49 +1195,6 @@ double DecideJoinProgress(ClientContext &context, const FunctionData *bind_data,
 	return std::min(99.0, std::max(0.0, pct));
 }
 
-template <class FN>
-auto JoinGetFnNameImpl(const FN &fn, int) -> decltype(duckdb_compat::Str(fn.FunctionName())) {
-	return duckdb_compat::Str(fn.FunctionName());
-}
-template <class FN>
-string JoinGetFnNameImpl(const FN &fn, long) {
-	return duckdb_compat::Str(fn.function_name);
-}
-string JoinGetFnName(const FunctionExpression &fn) {
-	return JoinGetFnNameImpl(fn, 0);
-}
-
-template <class FN>
-auto JoinGetFnChildrenImpl(const FN &fn, int) -> decltype(fn.Children()) {
-	return fn.Children();
-}
-template <class FN>
-auto JoinGetFnChildrenImpl(const FN &fn, long) -> decltype((fn.children)) {
-	return fn.children;
-}
-auto JoinGetFnChildren(const FunctionExpression &fn) -> decltype(JoinGetFnChildrenImpl(fn, 0)) {
-	return JoinGetFnChildrenImpl(fn, 0);
-}
-
-template <class CE>
-auto JoinGetConstValueImpl(const CE &ce, int) -> decltype(ce.GetLiteral().ToValue()) {
-	return ce.GetLiteral().ToValue();
-}
-template <class CE>
-auto JoinGetConstValueImpl(const CE &ce, long) -> decltype(ce.value) {
-	return ce.value;
-}
-Value JoinGetConstValue(const ConstantExpression &ce) {
-	return JoinGetConstValueImpl(ce, 0);
-}
-
-const ParsedExpression &JoinDerefExpr(const ParsedExpression &e) {
-	return e;
-}
-const ParsedExpression &JoinDerefExpr(const unique_ptr<ParsedExpression> &e) {
-	return *e;
-}
-
 string FormatStringListSql(const vector<string> &items) {
 	string out = "[";
 	for (size_t i = 0; i < items.size(); i++) {
@@ -1368,6 +1208,85 @@ string FormatStringListSql(const vector<string> &items) {
 }
 
 } // namespace
+
+vector<idx_t> SolveDecideOneToOne(const vector<DecideAssignmentEdge> &edges, uint64_t max_cells,
+                                  ClientContext *context) {
+	// Union-find over the rows that occur in an edge
+	unordered_map<idx_t, idx_t> left_nodes;
+	unordered_map<idx_t, idx_t> right_nodes;
+	vector<idx_t> parent;
+	auto node_of = [&](unordered_map<idx_t, idx_t> &nodes, idx_t row) {
+		const auto inserted = nodes.emplace(row, parent.size());
+		if (inserted.second) {
+			parent.push_back(parent.size());
+		}
+		return inserted.first->second;
+	};
+	auto root_of = [&](idx_t node) {
+		while (parent[node] != node) {
+			parent[node] = parent[parent[node]];
+			node = parent[node];
+		}
+		return node;
+	};
+	for (const auto &edge : edges) {
+		const idx_t left_root = root_of(node_of(left_nodes, edge.left));
+		const idx_t right_root = root_of(node_of(right_nodes, edge.right));
+		parent[right_root] = left_root;
+	}
+
+	// Edges and matrix positions per component, all in order of first appearance
+	struct Component {
+		vector<idx_t> edges;
+		unordered_map<idx_t, idx_t> rows;
+		unordered_map<idx_t, idx_t> cols;
+	};
+	vector<Component> components;
+	unordered_map<idx_t, idx_t> component_of_root;
+	for (idx_t ei = 0; ei < edges.size(); ei++) {
+		const auto inserted = component_of_root.emplace(root_of(left_nodes[edges[ei].left]), components.size());
+		if (inserted.second) {
+			components.emplace_back();
+		}
+		auto &component = components[inserted.first->second];
+		component.edges.push_back(ei);
+		component.rows.emplace(edges[ei].left, component.rows.size());
+		component.cols.emplace(edges[ei].right, component.cols.size());
+	}
+	for (const auto &component : components) {
+		const uint64_t n_rows = component.rows.size();
+		const uint64_t n_cols = component.cols.size();
+		if (n_rows * (n_cols + n_rows) > max_cells) {
+			throw InvalidInputException(DecideMsg(
+			    "decide_join",
+			    "one_to_one assignment is too large: " + std::to_string(n_rows) + " left and " +
+			        std::to_string(n_cols) + " right rows are linked by candidate pairs",
+			    "add block_on := [...], lower top_k, or pass one_to_one := false"));
+		}
+	}
+
+	vector<idx_t> chosen;
+	for (const auto &component : components) {
+		const idx_t n_rows = component.rows.size();
+		const idx_t n_cols = component.cols.size();
+		// One dummy column of weight 0 per row, so that a row can stay unmatched
+		vector<vector<double>> weights(n_rows, vector<double>(n_cols + n_rows, -1.0));
+		for (idx_t row = 0; row < n_rows; row++) {
+			weights[row][n_cols + row] = 0.0;
+		}
+		for (const idx_t ei : component.edges) {
+			weights[component.rows.at(edges[ei].left)][component.cols.at(edges[ei].right)] = edges[ei].weight;
+		}
+		const auto assigned = SolveHungarianMaxWeight(weights, context);
+		for (const idx_t ei : component.edges) {
+			const auto col = static_cast<int64_t>(component.cols.at(edges[ei].right));
+			if (assigned[component.rows.at(edges[ei].left)] == col) {
+				chosen.push_back(ei);
+			}
+		}
+	}
+	return chosen;
+}
 
 bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, string &resolved_sql_out,
                              vector<string> &tables_out, string &error_out) {
@@ -1389,7 +1308,7 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 			return false;
 		}
 		const auto &fn = tfr.function->Cast<FunctionExpression>();
-		const string fn_name = StringUtil::Lower(JoinGetFnName(fn));
+		const string fn_name = StringUtil::Lower(GetFnName(fn));
 		if (fn_name != "anofox_decide_join" && fn_name != "decide_join") {
 			return false;
 		}
@@ -1404,8 +1323,8 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 		vector<string> named_args_sql;
 		idx_t positional_idx = 0;
 
-		for (const auto &ch_raw : JoinGetFnChildren(fn)) {
-			const auto &ch = JoinDerefExpr(ch_raw);
+		for (const auto &ch_raw : GetFnChildren(fn)) {
+			const auto &ch = DerefExpr(ch_raw);
 			const string ch_alias = duckdb_compat::Str(ch.GetAlias());
 			if (!ch_alias.empty()) {
 				if (StringUtil::CIEquals(ch_alias, "left_id_col")) {
@@ -1421,7 +1340,7 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 				continue;
 			}
 			if (ch.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-				const Value cv = JoinGetConstValue(ch.Cast<ConstantExpression>());
+				const Value cv = GetConstValue(ch.Cast<ConstantExpression>());
 				if (!cv.IsNull()) {
 					if (positional_idx == 0) {
 						left_raw = cv.ToString();
@@ -1439,34 +1358,27 @@ bool TryResolveDecideJoinSql(ClientContext &context, const string &raw_sql, stri
 			return false;
 		}
 
-		string left_sql;
-		vector<string> left_col_names;
-		vector<LogicalType> left_col_types;
-		DecideSqlRelation left_rel;
-		bool has_left_rel = false;
-		ValidateAndResolveSource(context, left_raw, fn_name, "left_source", left_sql, tables_out, left_col_names,
-		                         left_col_types, left_rel, has_left_rel);
-
-		string right_sql;
-		vector<string> right_col_names;
-		vector<LogicalType> right_col_types;
-		DecideSqlRelation right_rel;
-		bool has_right_rel = false;
-		ValidateAndResolveSource(context, right_raw, fn_name, "right_source", right_sql, tables_out, right_col_names,
-		                         right_col_types, right_rel, has_right_rel);
+		const auto left = ResolveDecideSource(context, left_raw, fn_name, "left_source");
+		if (left.is_relation_name) {
+			tables_out.push_back(TrimCopy(left_raw));
+		}
+		const auto right = ResolveDecideSource(context, right_raw, fn_name, "right_source");
+		if (right.is_relation_name) {
+			tables_out.push_back(TrimCopy(right_raw));
+		}
 
 		string left_id_col;
 		idx_t left_id_idx = DConstants::INVALID_INDEX;
 		vector<string> left_cols;
 		vector<idx_t> left_col_indices;
-		ResolveSideColumns(fn_name, "left", left_col_names, left_rel, has_left_rel, {}, left_id_col, left_id_idx,
+		ResolveSideColumns(fn_name, "left", left.col_names, left.rel, left.has_rel, {}, left_id_col, left_id_idx,
 		                   left_cols, left_col_indices);
 
 		string right_id_col;
 		idx_t right_id_idx = DConstants::INVALID_INDEX;
 		vector<string> right_cols;
 		vector<idx_t> right_col_indices;
-		ResolveSideColumns(fn_name, "right", right_col_names, right_rel, has_right_rel, {}, right_id_col,
+		ResolveSideColumns(fn_name, "right", right.col_names, right.rel, right.has_rel, {}, right_id_col,
 		                   right_id_idx, right_cols, right_col_indices);
 
 		vector<string> resolved_args;
@@ -1528,6 +1440,7 @@ void RegisterDecideJoin(ExtensionLoader &loader) {
 	duckdb_compat::AddNamedParameter(tf, "threshold", LogicalType::DOUBLE);
 	duckdb_compat::AddNamedParameter(tf, "review_threshold", LogicalType::DOUBLE);
 	duckdb_compat::AddNamedParameter(tf, "max_pairs", LogicalType::BIGINT);
+	duckdb_compat::AddNamedParameter(tf, "max_rows", LogicalType::BIGINT);
 	duckdb_compat::AddNamedParameter(tf, "one_to_one", LogicalType::BOOLEAN);
 	duckdb_compat::AddNamedParameter(tf, "include_unmatched", LogicalType::BOOLEAN);
 	duckdb_compat::AddNamedParameter(tf, "model", LogicalType::VARCHAR);

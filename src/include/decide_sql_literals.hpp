@@ -17,6 +17,7 @@ namespace duckdb {
 namespace anofox {
 
 struct DecideDateSpan {
+	//! Empty bound = open-ended ("since X" without a reference date has no to_iso).
 	string from_iso;
 	string to_iso;
 	string label;
@@ -29,6 +30,8 @@ struct DecideNumberCandidate {
 	bool is_integer = false;
 	bool looks_like_limit = false;
 	string context_hint;
+	//! Byte offset of `raw` in the prompt.
+	idx_t position = 0;
 };
 
 struct DecideStringCandidate {

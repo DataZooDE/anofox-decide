@@ -22,10 +22,14 @@ using Catch::Matchers::Contains;
 
 namespace {
 
+// The row index that question ids carried until F8 would defeat the de-duplication of identical rows, so a row is
+// recognized by its text: `rows` pairs a piece of the text with one probability per rule (question "q<rule>"); NaN is a
+// refusal. Texts that match no row get 0.5.
 class MockCheckServer {
 public:
-	explicit MockCheckServer(std::vector<double> probs_in_order, size_t rules_per_row = 2, bool refuse_r0 = false)
-	    : probs_(std::move(probs_in_order)), rules_per_row_(rules_per_row), refuse_r0_(refuse_r0) {
+	using Rows = std::vector<std::pair<std::string, std::vector<double>>>;
+
+	explicit MockCheckServer(Rows rows) : rows_(std::move(rows)) {
 		svr_.Post("/decisions/v1/systemone",
 		          [this](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
 			          hits_++;
@@ -48,20 +52,9 @@ public:
 					          yyjson_val *q = nullptr;
 					          yyjson_obj_foreach(qs, idx, max, key_val, q) {
 						          const char *qid = key_val ? yyjson_get_str(key_val) : "q0";
-						          double p = 0.5;
-						          if (!probs_.empty()) {
-							          size_t pi = 0;
-							          size_t r_idx = 0;
-							          size_t q_idx = 0;
-							          if (qid && std::sscanf(qid, "r%zu_q%zu", &r_idx, &q_idx) == 2 && rules_per_row_ > 0) {
-								          pi = (r_idx * rules_per_row_ + q_idx) % probs_.size();
-							          } else {
-								          pi = next_prob_idx_.fetch_add(1) % probs_.size();
-							          }
-							          p = probs_[pi];
-						          }
+						          const double p = Probability(yyjson_obj_get(in_root, "state"), qid);
 						          auto *ans = yyjson_mut_obj(out_doc);
-						          if (refuse_r0_ && qid && std::strncmp(qid, "r0_", 3) == 0) {
+						          if (std::isnan(p)) {
 							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
 							          yyjson_mut_obj_add_str(out_doc, ans, "reason", "policy");
 						          } else {
@@ -110,22 +103,10 @@ public:
 					          yyjson_arr_foreach(qs, idx, max, q) {
 						          auto *name_val = yyjson_obj_get(q, "name");
 						          const char *qid = name_val ? yyjson_get_str(name_val) : "q0";
-						          double p = 0.5;
-						          if (!probs_.empty()) {
-							          size_t pi = 0;
-							          size_t r_idx = 0;
-							          size_t q_idx = 0;
-							          if (qid && std::sscanf(qid, "r%zu_q%zu", &r_idx, &q_idx) == 2 &&
-							              rules_per_row_ > 0) {
-								          pi = (r_idx * rules_per_row_ + q_idx) % probs_.size();
-							          } else {
-								          pi = next_prob_idx_.fetch_add(1) % probs_.size();
-							          }
-							          p = probs_[pi];
-						          }
+						          const double p = Probability(yyjson_obj_get(in_root, "input"), qid);
 						          auto *ans = yyjson_mut_obj(out_doc);
 						          yyjson_mut_obj_add_strcpy(out_doc, ans, "name", qid);
-						          if (refuse_r0_ && qid && std::strncmp(qid, "r0_", 3) == 0) {
+						          if (std::isnan(p)) {
 							          yyjson_mut_obj_add_str(out_doc, ans, "type", "refusal");
 						          } else {
 							          yyjson_mut_obj_add_str(out_doc, ans, "type", "predicate");
@@ -165,10 +146,23 @@ public:
 	}
 
 private:
-	std::vector<double> probs_;
-	size_t rules_per_row_ = 2;
-	bool refuse_r0_ = false;
-	std::atomic<size_t> next_prob_idx_ {0};
+	double Probability(duckdb_yyjson::yyjson_val *state, const char *qid) const {
+		char *raw = duckdb_yyjson::yyjson_val_write(state, 0, nullptr); // OpenAI sends a JSON state as an object
+		const std::string text = raw ? raw : "";
+		free(raw);
+		size_t rule = 0;
+		if (!qid || std::sscanf(qid, "q%zu", &rule) != 1) {
+			return 0.5;
+		}
+		for (const auto &row : rows_) {
+			if (text.find(row.first) != std::string::npos && rule < row.second.size()) {
+				return row.second[rule];
+			}
+		}
+		return 0.5;
+	}
+
+	Rows rows_;
 	duckdb_httplib_openssl::Server svr_;
 	std::thread thread_;
 	std::atomic<int> hits_ {0};
@@ -263,7 +257,7 @@ TEST_CASE("decide_check verdict math (min_p, max_p, review_margin) and decide_ch
 	// row 1: min_p(0.85 -> pass), max_p(0.10 -> pass)
 	// row 2: min_p(0.65 -> review, since 0.70 - 0.10 = 0.60), max_p(0.30 -> review, since 0.25 + 0.10 = 0.35)
 	// row 3: min_p(0.40 -> fail), max_p(0.60 -> fail)
-	MockCheckServer server({0.85, 0.10, 0.65, 0.30, 0.40, 0.60});
+	MockCheckServer server({{"clean", {0.85, 0.10}}, {"wine", {0.65, 0.30}}, {"IBAN", {0.40, 0.60}}});
 
 	CheckTestDB tdb;
 	tdb.Query("SET anofox_decide_allow_remote = true;");
@@ -330,7 +324,7 @@ TEST_CASE("decide_check verdict math (min_p, max_p, review_margin) and decide_ch
 
 TEST_CASE("decide_check catalog-comment mode, ATTACHed table, and EXPLAIN/EXPLAIN ANALYZE",
           "[anofox_decide][decide_check]") {
-	MockCheckServer server({0.80, 0.90});
+	MockCheckServer server({{"", {0.80, 0.90}}});
 	CheckTestDB tdb;
 	tdb.Query("SET anofox_decide_allow_remote = true;");
 	tdb.Query("CREATE SECRET mock_chk2 (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
@@ -379,7 +373,7 @@ TEST_CASE("decide_check catalog-comment mode, ATTACHed table, and EXPLAIN/EXPLAI
 }
 
 TEST_CASE("decide_check max_rows guardrail and TEMP table rejection", "[anofox_decide][decide_check]") {
-	MockCheckServer server({0.9, 0.9, 0.9}, 1);
+	MockCheckServer server({{"", {0.9}}});
 	CheckTestDB tdb;
 	tdb.Query("SET anofox_decide_allow_remote = true;");
 	tdb.Query("CREATE SECRET mock_g (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
@@ -406,7 +400,7 @@ TEST_CASE("decide_check max_rows guardrail and TEMP table rejection", "[anofox_d
 
 TEST_CASE("decide_check refusal classifies as review with NULL probability and excludes from summary stats",
           "[anofox_decide][decide_check]") {
-	MockCheckServer server({0.10, 0.90}, 1, true);
+	MockCheckServer server({{"refused row", {std::nan("")}}, {"", {0.90}}});
 	CheckTestDB tdb;
 	tdb.Query("SET anofox_decide_allow_remote = true;");
 	tdb.Query("CREATE SECRET mock_ref (TYPE anofox_decide, SERVICE 'openai', API_KEY 'k', SCOPE '127.0.0.1');");
@@ -440,15 +434,72 @@ TEST_CASE("decide_check refusal classifies as review with NULL probability and e
 	CHECK(duckdb_compat::ResultValue(*sum, 6, 0).GetValue<double>() == Approx(0.90));
 }
 
-TEST_CASE("decide_check asks once about identical rows", "[anofox_decide][decide_check][concurrency][dedup]") {
-	MockCheckServer server({0.9}, 2);
+TEST_CASE("decide_check sends identical rows of a chunk once", "[anofox_decide][decide_check]") {
+	MockCheckServer server({{"", {0.9, 0.2}}});
 	CheckTestDB tdb;
-	tdb.Query("SET anofox_decide_allow_remote = true");
-	tdb.Query("CREATE SECRET same (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1')");
-	tdb.Query("SELECT decide_register_model('same', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" + std::to_string(server.Port()) + "'})");
-	tdb.Query("CREATE TABLE posts AS SELECT i AS id, CASE WHEN i = 7 THEN 'other' ELSE 'same text' END AS body FROM range(20) t(i)");
-	auto rows = tdb.Query("SELECT * FROM decide_check('posts', [{'name': 'a', 'rule': 'polite', 'min_p': 0.5, 'column': 'body'}, "
-	                      "{'name': 'b', 'rule': 'short', 'min_p': 0.5, 'column': 'body'}], id_col := 'id', model := 'same') WHERE verdict = 'pass'");
-	CHECK(rows->RowCount() == 40);
-	CHECK(server.Hits() == 2); // was 20
+	tdb.Query("SET anofox_decide_allow_remote = true;");
+	tdb.Query("CREATE SECRET mock_dup (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
+	tdb.Query("SELECT decide_register_model('mock-dup', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" +
+	          std::to_string(server.Port()) + "'});");
+	const auto stats = [&]() {
+		auto res = tdb.Query("SELECT batches, questions, dedup_hits FROM decide_stats() WHERE scope = 'last_query';");
+		REQUIRE(res->RowCount() == 1);
+		return std::vector<int64_t> {duckdb_compat::ResultValue(*res, 0, 0).GetValue<int64_t>(),
+		                             duckdb_compat::ResultValue(*res, 1, 0).GetValue<int64_t>(),
+		                             duckdb_compat::ResultValue(*res, 2, 0).GetValue<int64_t>()};
+	};
+
+	// The ids differ, the scored column does not.
+	tdb.Query("CREATE TABLE same100 AS SELECT i AS id, 'same text' AS body FROM range(100) t(i);");
+	auto res = tdb.Query("SELECT count(DISTINCT row_id), count(*) FILTER (WHERE verdict = 'pass') FROM decide_check("
+	                     "'same100', [{'name': 'ok', 'rule': 'Valid', 'column': 'body'}], model := 'mock-dup');");
+	CHECK(duckdb_compat::ResultValue(*res, 0, 0).GetValue<int64_t>() == 100);
+	CHECK(duckdb_compat::ResultValue(*res, 1, 0).GetValue<int64_t>() == 100);
+	CHECK(stats() == std::vector<int64_t> {1, 100, 99});
+	CHECK(server.Hits() == 1);
+
+	// Two rules on one text: one request with two questions, whose ids must stay distinct.
+	auto two = tdb.Query("SELECT rule_name, count(*), min(probability), max(probability) FROM decide_check('same100', "
+	                     "[{'name': 'a', 'rule': 'Valid', 'column': 'body'}, {'name': 'b', 'rule': 'Polite', 'column': 'body'}], "
+	                     "model := 'mock-dup') GROUP BY ALL ORDER BY 1;");
+	REQUIRE(two->RowCount() == 2);
+	CHECK(duckdb_compat::ResultValue(*two, 2, 0).GetValue<double>() == Approx(0.9));
+	CHECK(duckdb_compat::ResultValue(*two, 3, 0).GetValue<double>() == Approx(0.9));
+	CHECK(duckdb_compat::ResultValue(*two, 2, 1).GetValue<double>() == Approx(0.2));
+	CHECK(duckdb_compat::ResultValue(*two, 3, 1).GetValue<double>() == Approx(0.2));
+	CHECK(server.Hits() == 2);
+
+	// Sharing is per chunk of 2048 rows: ceil(5000 / 2048) = 3 model calls.
+	tdb.Query("CREATE TABLE same5000 AS SELECT i AS id, 'same text' AS body FROM range(5000) t(i);");
+	tdb.Query("SELECT count(*) FROM decide_check('same5000', [{'name': 'ok', 'rule': 'Valid', 'column': 'body'}], "
+	          "model := 'mock-dup');");
+	CHECK(stats() == std::vector<int64_t> {3, 5000, 4997});
+}
+
+TEST_CASE("decide_check names the row of a failing request", "[anofox_decide][decide_check]") {
+	duckdb_httplib_openssl::Server svr;
+	svr.Post(".*", [](const duckdb_httplib_openssl::Request &req, duckdb_httplib_openssl::Response &res) {
+		const bool bad = req.body.find("broken") != std::string::npos;
+		res.status = bad ? 422 : 200;
+		res.set_content(bad ? R"({"detail":"cannot score this"})" : R"({"answers":{"q0":{"type":"noul","noul":0.9}}})",
+		                "application/json");
+	});
+	const int port = svr.bind_to_any_port("127.0.0.1");
+	std::thread thread([&]() { svr.listen_after_bind(); });
+	svr.wait_until_ready();
+	std::string error;
+	{
+		CheckTestDB tdb;
+		tdb.Query("SET anofox_decide_allow_remote = true;");
+		tdb.Query("CREATE SECRET mock_err (TYPE anofox_decide, SERVICE 'liquid', API_KEY 'k', SCOPE '127.0.0.1');");
+		tdb.Query("SELECT decide_register_model('mock-err', 'liquid', MAP {'endpoint': 'http://127.0.0.1:" +
+		          std::to_string(port) + "'});");
+		tdb.Query("CREATE TABLE docs (id VARCHAR PRIMARY KEY, txt VARCHAR);");
+		tdb.Query("INSERT INTO docs VALUES ('R1', 'fine'), ('R2', 'broken'), ('R3', 'fine too');");
+		auto res = tdb.con.Query("SELECT * FROM decide_check('docs', MAP {'ok': 'Valid'}, model := 'mock-err');");
+		error = res->HasError() ? res->GetError() : "";
+	}
+	svr.stop();
+	thread.join();
+	CHECK_THAT(error, Contains("cannot score this") && Contains("row 'R2'"));
 }

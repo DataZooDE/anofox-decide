@@ -136,34 +136,34 @@ void SplitEndpoint(const string &endpoint, string &host, int &port, bool &ssl, c
 // Liquid D1 verified live against POST https://api.liquid.ai/decisions/v1/systemone (model "d1").
 constexpr DecideWire S1 = DecideWire::SYSTEM_ONE;
 const DecideRemoteProfile kRemoteProfiles[] = {
-    {"typesafe", "TypeSafe", "https://api.typesafe.ai", "/v1/systemone", "TYPESAFE_API_KEY", true, false, 8, 0, S1},
-    {"liquid", "Liquid AI", "https://api.liquid.ai", "/decisions/v1/systemone", "LIQUID_API_KEY", true, false, 8, 0, S1},
+    {"typesafe", "TypeSafe", "https://api.typesafe.ai", "/v1/systemone", "TYPESAFE_API_KEY", true, false, 8, 0, 255, S1},
+    {"liquid", "Liquid AI", "https://api.liquid.ai", "/decisions/v1/systemone", "LIQUID_API_KEY", true, false, 8, 0, 255, S1},
     // Cloudflare Clef on Workers AI: the URL carries the account id and the model ({account_id}, {model} are
     // filled in by DecideResolveConfig); the success body is wrapped in {"result": ...}; at most 64 questions.
     {"cloudflare", "Cloudflare Clef", "https://api.cloudflare.com",
-     "/client/v4/accounts/{account_id}/ai/run/@cf/cloudflare/{model}", "CLOUDFLARE_API_TOKEN", true, false, 8, 64, S1},
+     "/client/v4/accounts/{account_id}/ai/run/@cf/cloudflare/{model}", "CLOUDFLARE_API_TOKEN", true, false, 8, 64, 255, S1},
     // OpenAI Decisions (gpt-6-luna): its own wire format (questions array, predicate answers, refusals);
     // at most 400 questions per request.
-    {"openai", "OpenAI", "https://api.openai.com", "/v1/decisions", "OPENAI_API_KEY", true, false, 8, 400,
+    {"openai", "OpenAI", "https://api.openai.com", "/v1/decisions", "OPENAI_API_KEY", true, false, 8, 400, 255,
      DecideWire::OPENAI_DECISIONS},
     // Gemini Decisions (gemini-decision-2, gemini-decision-1): System One shapes with "input", neutral question ids,
     // the key in x-goog-api-key; at most 1000 questions per request.
     {"gemini", "Gemini", "https://generativelanguage.googleapis.com", "/v1beta/decisions", "GEMINI_API_KEY", true,
-     false, 8, 1000, DecideWire::GEMINI_DECISIONS},
+     false, 8, 1000, 255, DecideWire::GEMINI_DECISIONS},
     // Microsoft Decision in Foundry: System One shapes at the customer's own resource host (so no default endpoint and
     // no default env var), the deployment name as the model, the key in the api-key header. Microsoft documents choice
     // criteria only as name -> description strings, so every option is sent as its own description. Written from the
     // documentation (learn.microsoft.com, 2026-10-07); not verified against a live deployment.
-    {"microsoft", "Microsoft Decision", "", "/providers/microsoft/v1/systemone", "", true, true, 8, 0, S1},
+    {"microsoft", "Microsoft Decision", "", "/providers/microsoft/v1/systemone", "", true, true, 8, 0, 255, S1},
     // OpenRouter System One aggregator: routes decision models (<author>/<model>, e.g.
     // perplexity/pplx-decider-v1.3:free, cloudflare/clef-2) through one API key.
-    {"openrouter", "OpenRouter", "https://openrouter.ai", "/api/v1/systemone", "OPENROUTER_API_KEY", true, false, 8, 0,
+    {"openrouter", "OpenRouter", "https://openrouter.ai", "/api/v1/systemone", "OPENROUTER_API_KEY", true, false, 8, 0, 255,
      S1},
     // Generic System One-compatible server (e.g. Kev): the model supplies the endpoint.
-    {"systemone", "System One endpoint", "", "/v1/systemone", "", true, false, 8, 0, S1},
+    {"systemone", "System One endpoint", "", "/v1/systemone", "", true, false, 8, 0, 255, S1},
     // strands-decider (`strands-decider serve`): a local, keyless server on loopback whose schema
     // requires string criteria values for choice questions.
-    {"strands", "strands-decider", "http://127.0.0.1:8000", "/v1/systemone", "", false, true, 1, 0,
+    {"strands", "strands-decider", "http://127.0.0.1:8000", "/v1/systemone", "", false, true, 1, 0, 24,
      S1}, // one local model server: it serialises anyway
 };
 
@@ -313,9 +313,9 @@ static void ValidateRemoteQuestions(const vector<DecideQuestion> &questions) {
 			if (q.options.empty()) {
 				throw InvalidInputException("decide: choice question '%s' needs at least one option", q.id);
 			}
-			if (q.options.size() > 255) {
-				throw InvalidInputException("decide: choice question '%s' has %d options (API limit is 255)",
-				                            q.id, (int)q.options.size());
+			if (q.options.size() > DECIDE_REMOTE_MAX_OPTIONS) {
+				throw InvalidInputException("decide: choice question '%s' has %d options (API limit is %d)", q.id,
+				                            (int)q.options.size(), (int)DECIDE_REMOTE_MAX_OPTIONS);
 			}
 		} else if (q.kind == "score") {
 			DecideValidateScoreLevels("decide", q.id, q.options);
@@ -2203,7 +2203,9 @@ vector<DecideAnswer> DecideRemoteEvaluateOverHttp(const DecideRemoteConfig &cfg,
 
 DecideRemoteConfig DecideRemotePrepare(ClientContext &context, const DecideRemoteTarget &target,
                                        const string &function) {
-	// The opt-in comes first: it is the one thing every remote model needs, and a missing key
+	// The operator's switch comes before everything a session can set, and before any secret is read.
+	DecideModelQuery(context, function, target.registered_id.empty() ? target.wire_model : target.registered_id);
+	// The opt-in comes next: it is the one thing every remote model needs, and a missing key
 	// should not be the first thing a user hits only to meet the gate right after.
 	Value allow_v;
 	bool allow = false;

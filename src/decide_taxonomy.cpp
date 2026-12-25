@@ -6,6 +6,7 @@
 #include "decide_guard.hpp"
 #include "decide_provider.hpp"
 #include "decide_remote.hpp"
+#include "decide_source.hpp"
 #include "decide_sql_catalog.hpp"
 #include "decide_sql_engine.hpp"
 #include "decide_stats.hpp"
@@ -13,18 +14,13 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
-#include "duckdb/parser/keyword_helper.hpp"
-#include "duckdb/parser/parser.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb_compat.hpp"
+#include "telemetry.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
-#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,7 +38,8 @@ constexpr int64_t MIN_MAX_DEPTH = 1;
 constexpr int64_t MAX_MAX_DEPTH = 32;
 constexpr int64_t DEFAULT_MAX_ROWS = 10000;
 constexpr int64_t MAX_TAXONOMY_NODES = 10000;
-constexpr idx_t ROW_BATCH_SIZE = 64;
+//! Rows scored together, level by level: a whole chunk, since identical rows share requests only within one batch.
+constexpr idx_t ROW_BATCH_SIZE = 2048;
 
 string TrimCopy(const string &s) {
 	size_t start = 0;
@@ -54,167 +51,6 @@ string TrimCopy(const string &s) {
 		end--;
 	}
 	return s.substr(start, end - start);
-}
-
-bool IsIdentChar(char c) {
-	const auto uc = static_cast<unsigned char>(c);
-	return std::isalnum(uc) || c == '_';
-}
-
-bool ParseRelationParts(const string &input, vector<string> &parts_out) {
-	parts_out.clear();
-	const string s = TrimCopy(input);
-	if (s.empty() || s.size() > 256) {
-		return false;
-	}
-	size_t pos = 0;
-	while (pos < s.size()) {
-		string part;
-		if (s[pos] == '"') {
-			pos++;
-			while (pos < s.size()) {
-				if (s[pos] == '"') {
-					if (pos + 1 < s.size() && s[pos + 1] == '"') {
-						part.push_back('"');
-						pos += 2;
-						continue;
-					}
-					pos++;
-					break;
-				}
-				part.push_back(s[pos++]);
-			}
-			if (part.empty()) {
-				return false;
-			}
-		} else {
-			size_t start = pos;
-			while (pos < s.size() && IsIdentChar(s[pos])) {
-				pos++;
-			}
-			if (pos == start) {
-				return false;
-			}
-			part = s.substr(start, pos - start);
-		}
-		parts_out.push_back(std::move(part));
-		if (pos == s.size()) {
-			break;
-		}
-		if (s[pos] != '.') {
-			return false;
-		}
-		pos++;
-		if (pos == s.size()) {
-			return false;
-		}
-	}
-	return parts_out.size() >= 1 && parts_out.size() <= 3;
-}
-
-string BuildQuotedRelation(const vector<string> &parts) {
-	string out;
-	for (size_t i = 0; i < parts.size(); i++) {
-		if (i > 0) {
-			out += ".";
-		}
-		out += KeywordHelper::WriteQuoted(parts[i], '"');
-	}
-	return out;
-}
-
-void ProbeRelationSchema(ClientContext &context, const string &sql, const string &fn_name, const string &role,
-                         vector<string> &col_names_out, vector<LogicalType> &col_types_out) {
-	const string probe_sql = "SELECT * FROM (" + sql + ") AS _decide_tax_probe LIMIT 0";
-	auto stmts = duckdb_compat::ParseStatements(context, probe_sql);
-	if (stmts.size() != 1 || stmts[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException(DecideMsg(fn_name, role + " must be a single read-only SELECT statement",
-		                                      "pass a table name or a SELECT query"));
-	}
-	auto run_bind = [&]() {
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*stmts[0]);
-		col_names_out.clear();
-		col_types_out.clear();
-		for (idx_t i = 0; i < bound.names.size() && i < bound.types.size(); i++) {
-			col_names_out.push_back(duckdb_compat::Str(bound.names[i]));
-			col_types_out.push_back(bound.types[i]);
-		}
-	};
-	if (context.transaction.HasActiveTransaction()) {
-		run_bind();
-	} else {
-		context.RunFunctionInTransaction(run_bind);
-	}
-	if (col_names_out.empty()) {
-		throw InvalidInputException(DecideMsg(fn_name, role + " query returns zero columns"));
-	}
-}
-
-void ValidateAndResolveRelation(ClientContext &context, const string &raw_input, const string &fn_name,
-                                const string &role, string &sql_out, vector<string> &col_names_out,
-                                vector<LogicalType> &col_types_out, DecideSqlRelation &matched_rel_out,
-                                bool &has_rel_out) {
-	has_rel_out = false;
-	const string trimmed = TrimCopy(raw_input);
-	if (trimmed.empty()) {
-		throw InvalidInputException(
-		    DecideMsg(fn_name, role + " cannot be empty", "pass a table/view name or a single SELECT query"));
-	}
-
-	vector<string> rel_parts;
-	if (ParseRelationParts(trimmed, rel_parts)) {
-		const string quoted_rel = BuildQuotedRelation(rel_parts);
-		const string rel_sql = "SELECT * FROM " + quoted_rel;
-		string bind_err;
-		auto verified = VerifyDecideSqlBind(context, rel_sql, bind_err);
-		if (!verified) {
-			throw InvalidInputException(DecideMsg(fn_name, "invalid " + role + " '" + trimmed + "': " + bind_err,
-			                                      "pass an existing table/view name or a single SELECT query"));
-		}
-		sql_out = rel_sql;
-
-		DecideSqlScope scope;
-		if (rel_parts.size() == 3) {
-			scope.catalog = rel_parts[0];
-			scope.schema = rel_parts[1];
-			scope.tables = {rel_parts[2]};
-		} else if (rel_parts.size() == 2) {
-			scope.schema = rel_parts[0];
-			scope.tables = {rel_parts[1]};
-		} else {
-			scope.tables = {rel_parts[0]};
-		}
-		auto rels = DecideIntrospectCatalog(context, scope);
-		if (rels.empty() && rel_parts.size() == 2) {
-			DecideSqlScope cat_scope;
-			cat_scope.catalog = rel_parts[0];
-			cat_scope.tables = {rel_parts[1]};
-			rels = DecideIntrospectCatalog(context, cat_scope);
-		}
-		if (!rels.empty()) {
-			matched_rel_out = std::move(rels[0]);
-			has_rel_out = true;
-			if (StringUtil::CIEquals(matched_rel_out.catalog, "temp")) {
-				throw InvalidInputException(DecideMsg(
-				    fn_name,
-				    "TEMP table '" + trimmed + "' is not visible to the separate read-only scan connection",
-				    "COMMIT or materialize into a non-TEMP table first"));
-			}
-		}
-		ProbeRelationSchema(context, sql_out, fn_name, role, col_names_out, col_types_out);
-		return;
-	}
-
-	string bind_err;
-	auto verified = VerifyDecideSqlBind(context, trimmed, bind_err);
-	if (!verified) {
-		throw InvalidInputException(DecideMsg(
-		    fn_name, role + " must be a relation name or a single read-only SELECT statement (" + bind_err + ")",
-		    "pass a table/view name or a single SELECT query"));
-	}
-	sql_out = verified->ToString();
-	ProbeRelationSchema(context, sql_out, fn_name, role, col_names_out, col_types_out);
 }
 
 idx_t FindColumnCI(const vector<string> &cols, const string &target) {
@@ -339,10 +175,19 @@ struct DecideTaxonomyBindData : public TableFunctionData {
 	}
 };
 
+//! The choice question about one node's children.
+struct NodeChoice {
+	vector<idx_t> children;
+	string instruction;
+	vector<string> options; // one per child; a repeated label carries its [id]
+	vector<string> base_options;
+	unordered_map<string, idx_t> base_opt_to_first_child;
+};
+
 struct DecideTaxonomyGlobalState : public GlobalTableFunctionState {
 	TaxonomyGraph taxonomy;
+	unordered_map<int64_t, unique_ptr<NodeChoice>> node_choices;
 	DecideModelEntry pinned_model;
-	unique_ptr<Connection> conn;
 	unique_ptr<QueryResult> query_res;
 	idx_t global_row_idx = 0;
 	idx_t total_rows = 0;
@@ -357,20 +202,10 @@ struct DecideTaxonomyGlobalState : public GlobalTableFunctionState {
 	}
 };
 
-TaxonomyGraph LoadAndValidateTaxonomy(Connection &conn, const DecideTaxonomyBindData &bind, const char *fn_name) {
-	const string tax_sql = "SELECT * FROM (" + bind.taxonomy_sql + ") AS _decide_tax_tbl LIMIT " +
-	                       std::to_string(MAX_TAXONOMY_NODES + 1);
-	auto res = conn.Query(tax_sql);
-	if (!res || res->HasError()) {
-		const string err = res ? res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    fn_name, "failed to read taxonomy_table: " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg(fn_name, "failed to read taxonomy_table: " + err));
-	}
+TaxonomyGraph LoadAndValidateTaxonomy(DecideReadSession &session, const DecideTaxonomyBindData &bind,
+                                      const char *fn_name) {
+	auto res = session.QueryValidated(DecideSourceScanSql(bind.taxonomy_sql, MAX_TAXONOMY_NODES + 1),
+	                                  bind.tax_col_names, bind.tax_col_types, fn_name, nullptr, "taxonomy_table");
 
 	TaxonomyGraph graph;
 	while (true) {
@@ -526,12 +361,33 @@ string BuildChoiceInstruction(const TaxonomyGraph &tax, int64_t parent_idx, cons
 struct ExpandTask {
 	idx_t row_idx;
 	BeamCandidate parent;
-	vector<idx_t> children;
-	vector<string> options;
-	vector<string> base_options;
-	unordered_map<string, idx_t> opt_to_child;
-	unordered_map<string, idx_t> base_opt_to_first_child;
+	const NodeChoice *choice; // owned by the global state
 };
+
+//! The choice among the children of a node (-1: the roots), built once per query.
+const NodeChoice &ChildChoice(DecideTaxonomyGlobalState &gstate, int64_t node_idx, const string &taxonomy_comment) {
+	auto &slot = gstate.node_choices[node_idx];
+	if (!slot) {
+		const TaxonomyGraph &tax = gstate.taxonomy;
+		slot = make_uniq<NodeChoice>();
+		slot->children = node_idx < 0 ? tax.roots : tax.nodes[static_cast<idx_t>(node_idx)].children;
+		slot->instruction = BuildChoiceInstruction(tax, node_idx, taxonomy_comment);
+		unordered_set<string> used_opts;
+		for (idx_t cidx : slot->children) {
+			const auto &cnode = tax.nodes[cidx];
+			string base_opt = cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
+			slot->base_opt_to_first_child.emplace(base_opt, cidx);
+			string opt = base_opt;
+			if (!used_opts.insert(opt).second) {
+				opt += " [" + cnode.id + "]";
+				used_opts.insert(opt);
+			}
+			slot->options.push_back(std::move(opt));
+			slot->base_options.push_back(std::move(base_opt));
+		}
+	}
+	return *slot;
+}
 
 void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind, DecideTaxonomyGlobalState &gstate,
                       const vector<string> &row_ids, const vector<string> &texts, const vector<bool> &has_texts,
@@ -590,69 +446,39 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 				ExpandTask t;
 				t.row_idx = r;
 				t.parent = b;
-				t.children = children;
-				unordered_set<string> used_opts;
-				for (idx_t cidx : children) {
-					const auto &cnode = tax.nodes[cidx];
-					string base_opt =
-					    cnode.description.empty() ? cnode.label : (cnode.label + " — " + cnode.description);
-					t.base_opt_to_first_child.emplace(base_opt, cidx);
-					string opt = base_opt;
-					if (!used_opts.insert(opt).second) {
-						opt += " [" + cnode.id + "]";
-						used_opts.insert(opt);
-					}
-					t.opt_to_child.emplace(opt, cidx);
-					t.options.push_back(std::move(opt));
-					t.base_options.push_back(std::move(base_opt));
-				}
+				t.choice = &ChildChoice(gstate, b.node_idx, bind.taxonomy_comment);
 				tasks.push_back(std::move(t));
 			}
 		}
 
 		if (!tasks.empty()) {
-			vector<DecideBatchRequest> requests;
-			requests.reserve(tasks.size());
-			for (size_t ti = 0; ti < tasks.size(); ti++) {
-				const auto &t = tasks[ti];
-				DecideBatchRequest req;
-				req.entry = gstate.pinned_model;
-				req.local_only = bind.local_only;
-				req.ids_are_numbers = true;
-				req.state = texts[start_idx + t.row_idx];
-				DecideQuestion q;
-				q.id = "d" + std::to_string(depth) + "_t" + std::to_string(ti);
-				q.kind = "choice";
-				q.instruction = BuildChoiceInstruction(tax, t.parent.node_idx, bind.taxonomy_comment);
-				q.options = t.options;
-				req.questions.push_back(std::move(q));
-				requests.push_back(std::move(req));
+			vector<DecideTournament> tournaments;
+			tournaments.reserve(tasks.size());
+			for (const auto &t : tasks) {
+				DecideTournament choice;
+				choice.entry = gstate.pinned_model;
+				choice.local_only = bind.local_only;
+				choice.question_id = "node"; // no row or task index, so that identical rows are identical requests
+				choice.instruction = t.choice->instruction;
+				choice.state = texts[start_idx + t.row_idx];
+				choice.options = t.choice->options;
+				// The beam keeps up to beam_width children, which may all sit in one group.
+				choice.advance = static_cast<idx_t>(bind.beam_width);
+				tournaments.push_back(std::move(choice));
 			}
 
-			vector<vector<DecideAnswer>> answers;
+			vector<DecideTournamentResult> answers;
 			{
 				DecideScopedStats stats_scope(&gstate.stats);
-				answers = DecideEvaluateBatch(context, requests, "decide_classify_tree");
-			}
-
-			if (answers.size() != tasks.size()) {
-				throw InvalidInputException(
-				    DecideMsg("decide_classify_tree",
-				              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
-				                  ") returned " + std::to_string(answers.size()) + " answers for " +
-				                  std::to_string(tasks.size()) + " requests"));
+				answers = DecideRunTournaments(context, tournaments, "decide_classify_tree", [&](idx_t ti) {
+					return "row '" + row_ids[start_idx + tasks[ti].row_idx] + "'";
+				});
 			}
 
 			for (size_t ti = 0; ti < tasks.size(); ti++) {
 				const auto &t = tasks[ti];
-				if (answers[ti].empty()) {
-					throw InvalidInputException(
-					    DecideMsg("decide_classify_tree",
-					              "model '" + gstate.pinned_model.id + "' (" + gstate.pinned_model.provider +
-					                  ") returned empty answer vector for task " + std::to_string(ti)));
-				}
-				const DecideAnswer &ans = answers[ti][0];
-				if (ans.refused || ans.distribution.empty()) {
+				const DecideAnswer &ans = answers[ti].answer;
+				if (answers[ti].failed || ans.refused || ans.distribution.empty()) {
 					BeamCandidate abst = t.parent;
 					abst.abstained = true;
 					abst.terminal = true;
@@ -677,22 +503,21 @@ void ClassifyRowSlice(ClientContext &context, const DecideTaxonomyBindData &bind
 
 				double best_child_p = -1.0;
 				vector<std::pair<idx_t, std::pair<double, double>>> expanded; // (cidx, (p_new, p_child))
-				expanded.reserve(t.children.size());
+				expanded.reserve(answers[ti].finalists.size());
 				unordered_set<string> used_base_fallback;
-				for (size_t oi = 0; oi < t.options.size(); oi++) {
-					const auto &opt = t.options[oi];
-					auto oit = t.opt_to_child.find(opt);
+				for (idx_t oi : answers[ti].finalists) {
+					const auto &opt = t.choice->options[oi];
 					auto pit = prob_by_opt.find(opt);
-					idx_t target_cidx = 0;
-					if (oit != t.opt_to_child.end() && pit != prob_by_opt.end()) {
-						target_cidx = oit->second;
+					idx_t target_cidx = t.choice->children[oi];
+					if (pit != prob_by_opt.end()) {
+						used_base_fallback.insert(opt);
 					} else {
 						// Fallback: if duplicate sibling labels were [id]-suffixed and the model echoed
 						// the plain un-suffixed label, assign it deterministically to the first matching child.
-						const auto &base_opt = t.base_options[oi];
+						const auto &base_opt = t.choice->base_options[oi];
 						auto bpit = prob_by_opt.find(base_opt);
-						auto bcit = t.base_opt_to_first_child.find(base_opt);
-						if (bpit == prob_by_opt.end() || bcit == t.base_opt_to_first_child.end() ||
+						auto bcit = t.choice->base_opt_to_first_child.find(base_opt);
+						if (bpit == prob_by_opt.end() || bcit == t.choice->base_opt_to_first_child.end() ||
 						    !used_base_fallback.insert(base_opt).second) {
 							continue;
 						}
@@ -823,13 +648,6 @@ void ClassifyNextChunk(ClientContext &context, const DecideTaxonomyBindData &bin
 	}
 
 	const idx_t nrows = chunk->size();
-	if (gstate.global_row_idx + nrows > static_cast<idx_t>(bind.max_rows)) {
-		gstate.scan_finished.store(true, std::memory_order_relaxed);
-		throw InvalidInputException(
-		    DecideMsg("decide_classify_tree", "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
-		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
-	}
-
 	vector<string> row_ids(nrows);
 	vector<string> texts(nrows);
 	vector<bool> has_texts(nrows, false);
@@ -864,6 +682,7 @@ void ClassifyNextChunk(ClientContext &context, const DecideTaxonomyBindData &bin
 unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctionBindInput &input,
                                             vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
 	const char *fn_name = "decide_classify_tree";
+	PostHogTelemetry::Instance().RecordFunctionCall(fn_name);
 	if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
 		throw InvalidInputException(DecideMsg(
 		    fn_name, "source, text_col, and taxonomy_table are required and cannot be NULL",
@@ -957,10 +776,10 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 	}
 
 	// Validate source relation/query & resolve text_col + row_id_col.
-	DecideSqlRelation src_rel;
-	bool has_src_rel = false;
-	ValidateAndResolveRelation(context, data->source_raw, fn_name, "source", data->source_sql, data->source_col_names,
-	                           data->source_col_types, src_rel, has_src_rel);
+	auto source = ResolveDecideSource(context, data->source_raw, fn_name);
+	data->source_sql = std::move(source.source_sql);
+	data->source_col_names = std::move(source.col_names);
+	data->source_col_types = std::move(source.col_types);
 
 	data->text_col_idx = FindColumnCI(data->source_col_names, data->text_col);
 	if (data->text_col_idx == DConstants::INVALID_INDEX) {
@@ -969,9 +788,9 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 	}
 	data->text_col = data->source_col_names[data->text_col_idx];
 
-	if (data->row_id_col.empty() && has_src_rel) {
-		for (const auto &col : src_rel.columns) {
-			if (col.is_pk) {
+	if (data->row_id_col.empty() && source.has_rel) {
+		for (const auto &col : source.rel.columns) {
+			if (col.is_pk && col.is_unique) {
 				data->row_id_col = col.name;
 				break;
 			}
@@ -987,16 +806,17 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 	}
 
 	// Validate taxonomy_table & auto-discover PK / self-FK / label / description / table comment.
-	DecideSqlRelation tax_rel;
-	bool has_tax_rel = false;
-	ValidateAndResolveRelation(context, data->taxonomy_raw, fn_name, "taxonomy_table", data->taxonomy_sql,
-	                           data->tax_col_names, data->tax_col_types, tax_rel, has_tax_rel);
+	auto taxonomy = ResolveDecideSource(context, data->taxonomy_raw, fn_name, "taxonomy_table");
+	data->taxonomy_sql = std::move(taxonomy.source_sql);
+	data->tax_col_names = std::move(taxonomy.col_names);
+	data->tax_col_types = std::move(taxonomy.col_types);
+	const auto &tax_rel = taxonomy.rel;
 
-	if (has_tax_rel) {
+	if (taxonomy.has_rel) {
 		data->taxonomy_comment = TrimCopy(tax_rel.comment);
 		if (data->id_col.empty()) {
 			for (const auto &col : tax_rel.columns) {
-				if (col.is_pk) {
+				if (col.is_pk && col.is_unique) {
 					data->id_col = col.name;
 					break;
 				}
@@ -1016,10 +836,21 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 		}
 	}
 
-	// Fallback column discovery on taxonomy_table.
+	// Fallback column discovery on taxonomy_table (skip columns that belong to a composite PRIMARY KEY).
 	if (data->id_col.empty()) {
+		auto is_composite_pk_col = [&](const char *cand) {
+			if (!taxonomy.has_rel) {
+				return false;
+			}
+			for (const auto &col : tax_rel.columns) {
+				if (StringUtil::CIEquals(col.name, cand)) {
+					return col.is_pk && !col.is_unique;
+				}
+			}
+			return false;
+		};
 		for (const char *cand : {"id", "node_id"}) {
-			if (FindColumnCI(data->tax_col_names, cand) != DConstants::INVALID_INDEX) {
+			if (FindColumnCI(data->tax_col_names, cand) != DConstants::INVALID_INDEX && !is_composite_pk_col(cand)) {
 				data->id_col = cand;
 				break;
 			}
@@ -1057,7 +888,7 @@ unique_ptr<FunctionData> DecideTaxonomyBind(ClientContext &context, TableFunctio
 
 	if (data->id_col.empty()) {
 		throw InvalidInputException(DecideMsg(fn_name, "could not auto-discover id_col on taxonomy_table",
-		                                      "pass id_col := '<col>' or add a PRIMARY KEY"));
+		                                      "pass id_col := '<col>' or add a single-column PRIMARY KEY"));
 	}
 	data->id_col_idx = FindColumnCI(data->tax_col_names, data->id_col);
 	if (data->id_col_idx == DConstants::INVALID_INDEX) {
@@ -1126,60 +957,24 @@ unique_ptr<GlobalTableFunctionState> DecideTaxonomyInitGlobal(ClientContext &con
 	const auto &bind = input.bind_data->Cast<DecideTaxonomyBindData>();
 	auto gstate = make_uniq<DecideTaxonomyGlobalState>();
 
-	if (!context.db) {
-		throw InvalidInputException(DecideMsg("decide_classify_tree", "no database instance available"));
-	}
-	gstate->conn = make_uniq<Connection>(*context.db);
+	DecideReadSession session(context);
 
 	// Load & validate taxonomy graph first (fail fast on cycles/orphans/duplicates before scanning source).
-	gstate->taxonomy = LoadAndValidateTaxonomy(*gstate->conn, bind, "decide_classify_tree");
+	gstate->taxonomy = LoadAndValidateTaxonomy(session, bind, "decide_classify_tree");
 
 	// Pin model for this query (respecting local_only & DecideDefaultModel).
 	gstate->pinned_model = bind.ResolvePinnedModel(context, "decide_classify_tree");
 
-	const int64_t probe_limit =
-	    bind.max_rows < std::numeric_limits<int64_t>::max() ? (bind.max_rows + 1) : bind.max_rows;
-
-	// Bounded preflight count before scoring any rows so max_rows > 2048 fails with 0 model calls
-	// and DecideTaxonomyProgress reports against the actual row count.
-	const string count_sql = "SELECT count(*) FROM (SELECT 1 FROM (" + bind.source_sql +
-	                         ") AS _decide_tax_cnt LIMIT " + std::to_string(probe_limit) + ")";
-	auto cnt_res = gstate->conn->Query(count_sql);
-	if (!cnt_res || cnt_res->HasError()) {
-		const string err = cnt_res ? cnt_res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    "decide_classify_tree", "failed to read source: " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg("decide_classify_tree", "failed to read source: " + err));
-	}
-	int64_t cnt = 0;
-	if (auto cnt_chunk = cnt_res->Fetch()) {
-		if (cnt_chunk->size() > 0) {
-			cnt = cnt_chunk->GetValue(0, 0).GetValue<int64_t>();
-		}
-	}
-	if (cnt > bind.max_rows) {
+	// Reads one row past the limit, so an oversized source fails here, before any model call. The row
+	// count is also what DecideTaxonomyProgress reports against.
+	const idx_t max_rows = static_cast<idx_t>(bind.max_rows);
+	gstate->query_res =
+	    session.QueryValidated(DecideSourceScanSql(bind.source_sql, max_rows + 1), bind.source_col_names,
+	                           bind.source_col_types, "decide_classify_tree", &gstate->total_rows);
+	if (gstate->total_rows > max_rows) {
 		throw InvalidInputException(
 		    DecideMsg("decide_classify_tree", "source exceeds max_rows (" + std::to_string(bind.max_rows) + ")",
 		              "pass max_rows := <N> or filter source with SELECT ... WHERE ..."));
-	}
-	gstate->total_rows = static_cast<idx_t>(std::max<int64_t>(0, cnt));
-
-	const string exec_sql =
-	    "SELECT * FROM (" + bind.source_sql + ") AS _decide_tax_src LIMIT " + std::to_string(probe_limit);
-	gstate->query_res = gstate->conn->Query(exec_sql);
-	if (!gstate->query_res || gstate->query_res->HasError()) {
-		const string err = gstate->query_res ? gstate->query_res->GetError() : "unknown query error";
-		if (err.find("does not exist") != string::npos || err.find("Catalog Error") != string::npos) {
-			throw InvalidInputException(DecideMsg(
-			    "decide_classify_tree", "failed to read source: " + err,
-			    "TEMP tables and uncommitted transaction tables are not visible to a separate read-only scan "
-			    "connection; COMMIT or materialize into a non-TEMP table first"));
-		}
-		throw InvalidInputException(DecideMsg("decide_classify_tree", "failed to read source: " + err));
 	}
 
 	return std::move(gstate);

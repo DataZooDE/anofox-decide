@@ -4,6 +4,7 @@
 #include "catch.hpp"
 #include "anofox_decide_extension.hpp"
 #include "decide_errors.hpp"
+#include "decide_remote.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
@@ -42,7 +43,7 @@ public:
 			--inflight;
 			if (hit <= this->rate_limited) {
 				res.status = 429;
-				res.set_header("Retry-After", "0");
+				res.set_header("Retry-After", retry_after);
 				res.set_content(R"({"error":{"message":"slow down","type":"rate_limit_error"}})", "application/json");
 				return;
 			}
@@ -72,6 +73,7 @@ public:
 	}
 	int delay_ms;
 	int rate_limited;
+	std::string retry_after = "0"; // of the 429s; set it before the first request
 	duckdb_httplib_openssl::Server svr;
 	std::thread thread;
 	std::atomic<int> hits {0};
@@ -294,8 +296,8 @@ TEST_CASE("a rate limit shrinks the window and the query still finishes", "[anof
 
 TEST_CASE("decide_table in a LATERAL join is correct, and sends one request per row, one at a time",
           "[anofox_decide][concurrency]") {
-	// DuckDB gives an in-out function one row per call here, so this path cannot be concurrent; the
-	// scalar functions can (see the tests above). This pins both the result and that known limit.
+	// DuckDB gives an in-out function one row per call here, because it repeats the outer columns next to the
+	// output, so this path cannot be concurrent; the scalar functions can (see the tests above). This pins both the result and that known limit.
 	ConcurrencyServer server(10);
 	Session s(server, "systemone");
 	s.Run("SET anofox_decide_max_concurrency = 4");
@@ -310,6 +312,27 @@ TEST_CASE("decide_table in a LATERAL join is correct, and sends one request per 
 	}
 	REQUIRE(server.hits == 12);
 	REQUIRE(server.peak == 1);
+}
+
+TEST_CASE("decide_table scores an uncorrelated input chunk in one concurrent batch", "[anofox_decide][concurrency]") {
+	// Nothing of the outer query is carried through here, so DuckDB hands over whole chunks.
+	ConcurrencyServer server(50);
+	Session s(server, "systemone");
+	s.Run("SET anofox_decide_max_concurrency = 4");
+	s.Run("CREATE TABLE tickets AS SELECT * FROM " + Tickets(24, 12));
+	s.Run("INSERT INTO tickets VALUES (24, NULL)");
+	const string questions = "'[{\"id\":\"a\",\"kind\":\"binary\",\"instruction\":\"x\"},{\"id\":\"b\",\"kind\":\"binary\","
+	                         "\"instruction\":\"y\"}]'";
+	auto result = s.Run("SELECT question_id, probability > 0.5 AS yes FROM decide_table(unnest((SELECT list(text ORDER BY id) "
+	                    "FROM tickets)), " + questions + ", 'm')");
+	REQUIRE(result->RowCount() == 48); // two questions per ticket, none for the NULL
+	for (idx_t i = 0; i < 48; i++) {
+		REQUIRE(duckdb_compat::ResultValue(*result, 0, i).ToString() == (i % 2 ? "b" : "a"));
+		REQUIRE(duckdb_compat::ResultValue(*result, 1, i).GetValue<bool>() == ((i / 2) % 2 == 1));
+	}
+	REQUIRE(server.hits == 12); // identical rows are sent once
+	REQUIRE(server.peak > 1);
+	REQUIRE(server.peak <= 4);
 }
 
 TEST_CASE("decide_many uses the same chunk dispatch", "[anofox_decide][concurrency]") {
@@ -521,4 +544,78 @@ TEST_CASE("a call with constant arguments is asked once per query, however many 
 	REQUIRE(result->RowCount() == 1);
 	result = s.Run("SELECT " + call + ", count(*) FROM big");
 	REQUIRE(duckdb_compat::ResultValue(*result, 0, 0).GetValue<double>() == Approx(0.9));
+}
+
+//--- Cancellation and the external-access switch -----------------------------------------------------
+
+TEST_CASE("an interrupted query stops waiting for a rate-limited service", "[anofox_decide][concurrency][cancel]") {
+	// A chunk of rows, and one constant call.
+	for (const string &sql :
+	     {"SELECT count(decide_probability(text, 'A refund is requested.', model := 'm')) FROM " + Tickets(6, 6),
+	      string("SELECT decide_probability('one text', 'A refund is requested.', model := 'm')")}) {
+		INFO(sql);
+		ConcurrencyServer server(0, /*rate_limited=*/1000); // of its own: every query of the key keeps the pause of the first
+		server.retry_after = "30";
+		Session s(server, "systemone");
+		std::atomic<bool> done {false};
+		std::thread interrupter([&]() {
+			while (!done && server.hits == 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			if (!done) {
+				s.con.Interrupt();
+			}
+		});
+		const auto start = std::chrono::steady_clock::now();
+		auto result = s.con.Query(sql);
+		const double took = Seconds(start);
+		done = true;
+		interrupter.join();
+		REQUIRE(result->HasError());
+		REQUIRE(result->GetErrorObject().Type() == ExceptionType::INTERRUPT);
+		REQUIRE(took < 1.5);
+	}
+}
+
+TEST_CASE("enable_external_access = false blocks remote models, loopback included", "[anofox_decide][concurrency][access]") {
+	ConcurrencyServer server(0);
+	DuckDB db(nullptr);
+	Connection con(db);
+	db.LoadStaticExtension<AnofoxDecideExtension>();
+	auto run = [&](const string &sql) {
+		auto result = con.Query(sql);
+		INFO(sql << "\n" << (result->HasError() ? result->GetError() : ""));
+		REQUIRE(!result->HasError());
+	};
+	// Without persistent secrets the secret manager does not touch the file system: its own access error would
+	// otherwise hide a missing check here.
+	run("SET allow_persistent_secrets = false");
+	run("SET anofox_decide_allow_remote = true");
+	run("CREATE SECRET (TYPE anofox_decide, API_KEY 'test-key', SCOPE '127.0.0.1')");
+	run("SELECT decide_register_model('m', 'systemone', MAP {'endpoint': 'http://127.0.0.1:" +
+	    std::to_string(server.port) + "'})");
+	const string call = "SELECT decide_probability('a refund', 'A refund is requested.', model := 'm')";
+	run(call); // the very same call works before
+	REQUIRE(server.hits == 1);
+	server.hits = 0;
+	run("SET enable_external_access = false");
+	auto require_blocked = [&](const string &sql) {
+		auto result = con.Query(sql);
+		INFO(sql);
+		REQUIRE(result->HasError());
+		REQUIRE(result->GetErrorObject().Type() == ExceptionType::PERMISSION);
+		REQUIRE_THAT(result->GetErrorObject().RawMessage(), Contains("enable_external_access is off"));
+	};
+	require_blocked(call);
+	require_blocked("SELECT decide_probability(t, 'A refund is requested.', model := 'm') FROM (VALUES ('a'), ('b')) v(t)");
+	require_blocked("SELECT * FROM decide_table('a refund', '[{\"id\":\"q\",\"kind\":\"binary\",\"instruction\":\"x\"}]', 'm')");
+	// decide_doctor() does not call such a model ready.
+	auto doctor = con.Query("SELECT count(*) FROM decide_doctor() WHERE detail LIKE '%enable_external_access is off%'");
+	REQUIRE(!doctor->HasError());
+	REQUIRE(duckdb_compat::ResultValue(*doctor, 0, 0).GetValue<int64_t>() >= 1);
+	// It comes before the session's own opt-in, so turning that off does not change the answer.
+	run("SET anofox_decide_allow_remote = false");
+	require_blocked(call);
+	REQUIRE(server.hits == 0);
 }
