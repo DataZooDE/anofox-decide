@@ -7,6 +7,8 @@ All notable changes to `anofox_decide` are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
+  while a request still used it).
 - **Breaking: `enable_external_access = false` blocks every remote model**, a server on this machine included. Until now it only stopped downloads.
 - Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no longer ends the process.
 - **A timeout is no longer retried**, because the provider may have billed the request: the error comes after one timeout instead of four. A request whose answer was lost on the way is sent at most once more.
