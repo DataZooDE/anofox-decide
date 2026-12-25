@@ -33,12 +33,12 @@ All notable changes to `anofox_decide` are documented here. The format follows
 - A `Retry-After` with a date is honoured. While a pause lasts, no other query sends to the same endpoint with the same key.
 - The user and password of a proxy no longer appear in errors.
 - `http://127.0.0.2` and `http://[::1]` went through `HTTP_PROXY`. All addresses of this machine are now reached directly.
+- On macOS, the loadable extension read a local model's weights although `enable_external_access = false` or `allowed_directories` forbade it (#98).
 - An answer that cannot be read is counted in `decide_stats()`.
 - `decide_check`, `decide_join` and `decide_classify_tree` ask once about identical rows of a chunk. A row number in the question made each look different. `decide_classify_tree` scores 2048 rows per batch (was 64). `decide_check` and `decide_join` name the row in the error of a failing request.
 - `decide_download` of one model no longer waits for the download of another.
 - Documentation: `EXPLAIN`, `DESCRIBE` and `PREPARE` of `decide_query`, `decide_compile_query`, `decide_plot_query` and `decide_map` call the model.
 - A server that dropped a TLS connection ended DuckDB without a message (SIGPIPE on Linux and macOS). It is now an ordinary error, in model calls and in `decide_download`.
-- On macOS, the loadable extension read a local model's weights although `enable_external_access = false` or `allowed_directories` forbade it (#98).
 - On DuckDB 1.5.6, texts such as rules, labels, names and `block_on` keys lost their non-ASCII characters at the end (`café` became `caf`).
 - `decide_join` treated Cyrillic, Greek, Arabic, CJK and other non-Latin text as empty, so exact matches could be missed and different `block_on` keys shared a block.
 - Choices among more tables, templates, parts, columns, slot values, mapping targets or taxonomy children than the model takes in one question no longer fail or leave a group with a single option: they are asked in evenly split, batched rounds.
