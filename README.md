@@ -1,9 +1,12 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="Anofox Logo" width="80" height="80">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="anofox-decide — Calibrated natural-language decisions for DuckDB" src="docs/assets/logo-light.svg" width="450" height="90">
+  </picture>
 </p>
 
-<h1 align="center">Anofox Decide</h1>
-<p align="center"><strong>Natural-language decisions on your data, inside DuckDB</strong></p>
+<h3 align="center">Natural-Language Decisions on Your Data, Inside DuckDB</h3>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
@@ -11,6 +14,10 @@
   <a href="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/anofox-decide/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
   <a href="https://github.com/DataZooDE/anofox-decide/releases"><img src="https://img.shields.io/badge/release-v2026.12.24-0b5d5e.svg" alt="Release v2026.12.24"></a>
   <a href="#claude-code-skills"><img src="https://img.shields.io/badge/Claude_Code-plugin_%C2%B7_5_skills-8A2BE2.svg" alt="Claude Code plugin · 5 skills"></a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/architecture-overview.svg" alt="anofox-decide architecture: text, tables, catalog metadata, external files, and local or hosted decision models flow through the optional DuckDB 2.0 Decide SQL dialect or standard decide_* SQL functions into five core engine subsystems producing calibrated decisions, verified SQL and plots, policy audits and semantic joins, and calibration metrics and telemetry" width="880">
 </p>
 
 Ask a yes/no question, pick one of the options *you* define, or rate a text on an ordered scale — as a
